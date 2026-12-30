@@ -181,8 +181,17 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
     if (column->pg_type) {
         /* A PostgreSQL type's value: checked, and in its normal form. */
         db_status_t status;
-        status = db_pg_normal(db, column->pg_type, &source->u.basic.text, 0, normal, &bytes);
+        char *grown;
+        status = db_pg_normal(db, column->pg_type, &source->u.basic.text, 0, normal, &bytes, &grown);
         if (status != DB_OK) return status;
+        if (grown) {
+            /* A long multirange's normal text: the row's own as it is. */
+            db_value_clear(target);
+            target->type = DB_TEXT;
+            target->u.basic.text.data = grown;
+            target->u.basic.text.size = bytes;
+            return DB_OK;
+        }
         if (bytes != DB_NONE) {
             written = *source;
             written.u.basic.text.data = normal;

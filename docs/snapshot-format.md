@@ -123,9 +123,11 @@ On TEXT (or an array of TEXT), flags 4 and 8 together mark a column of a
 PostgreSQL type kept as text: one byte follows where a width would, 1
 for uuid, 2 for json, 3 for inet, 4 for cidr, 5 for macaddr, 6 for
 macaddr8, 7 for int4range, 8 for int8range, 9 for numrange, 10 for
-daterange, 11 for tsrange and 12 for tstzrange. Its cells are TEXT cells
-holding the type's normal form; the column has no width. A range
-column's collation is its type's and is not written. Table records, WAL
+daterange, 11 for tsrange, 12 for tstzrange, and 13 to 18 for their
+multiranges in the same order (int4multirange to tstzmultirange). Its
+cells are TEXT cells holding the type's normal form; the column has no
+width. A range or multirange column's collation is its type's and is
+not written. Table records, WAL
 column records and compacted tables use the encoding alike. Earlier
 readers reject a table record that has both flags.
 

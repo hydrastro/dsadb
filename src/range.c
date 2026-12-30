@@ -359,6 +359,185 @@ db_status_t db_range_normal(db_t *db, int kind, const db_text_t *in, size_t offs
     return DB_OK;
 }
 
+/* ---- multiranges ----------------------------------------------------- */
+
+static int overlaps(const range_t *a, const range_t *b);
+static int adjacent(const range_t *a, const range_t *b);
+
+/* A multirange read: its ranges, of one kind. Canonical (multi_settle)
+ * they are sorted, none empty, none overlapping or meeting another. */
+typedef struct multi {
+    int kind;                      /* The ranges' kind, DB_PG_INT4RANGE ... */
+    size_t count, capacity;
+    range_t *ranges;
+} multi_t;
+
+static void multi_init(multi_t *m, int kind)
+{
+    memset(m, 0, sizeof(*m));
+    m->kind = kind;
+}
+
+static void multi_free(db_t *db, multi_t *m)
+{
+    db_free(db, m->ranges);
+    m->ranges = NULL;
+    m->count = m->capacity = 0;
+}
+
+static db_status_t multi_push(db_t *db, multi_t *m, const range_t *r)
+{
+    range_t *grown;
+    size_t capacity;
+    if (m->count == m->capacity) {
+        capacity = m->capacity ? 2 * m->capacity : 8;
+        if (capacity > DB_NONE / sizeof(range_t)) return db_fail(db, DB_LIMIT, 0, "multirange too large");
+        grown = (range_t *)db_alloc(db, capacity * sizeof(range_t));
+        if (!grown) return db_alloc_error(db);
+        if (m->count) memcpy(grown, m->ranges, m->count * sizeof(range_t));
+        db_free(db, m->ranges);
+        m->ranges = grown;
+        m->capacity = capacity;
+    }
+    m->ranges[m->count++] = *r;
+    return DB_OK;
+}
+
+static int range_order(const void *x, const void *y)
+{
+    const range_t *a, *b;
+    int cmp;
+    a = (const range_t *)x;
+    b = (const range_t *)y;
+    cmp = compare_bounds(a, &a->lower, 0, &b->lower, 0);
+    return cmp ? cmp : compare_bounds(a, &a->upper, 1, &b->upper, 1);
+}
+
+/* PostgreSQL's canonical multirange: no empty ranges, the rest sorted,
+ * and those that overlap or meet made one. */
+static void multi_settle(multi_t *m)
+{
+    size_t i, n;
+    range_t *last;
+    for (i = n = 0; i < m->count; i++)
+        if (!m->ranges[i].empty) m->ranges[n++] = m->ranges[i];
+    m->count = n;
+    if (n < 2) return;
+    qsort(m->ranges, n, sizeof(range_t), range_order);
+    last = &m->ranges[0];
+    for (i = n = 1; i < m->count; i++) {
+        range_t *r;
+        r = &m->ranges[i];
+        if (overlaps(last, r) || adjacent(last, r)) {
+            if (compare_bounds(last, &r->upper, 1, &last->upper, 1) > 0) last->upper = r->upper;
+            continue;
+        }
+        m->ranges[n++] = *r;
+        last = &m->ranges[n - 1];
+    }
+    m->count = n;
+}
+
+static db_status_t malformed_multi(db_t *db, const db_text_t *in, size_t offset)
+{
+    char message[160];
+    sprintf(message, "malformed multirange literal: \"%.*s\"", (int)(in->size <= 80 ? in->size : 80), in->data);
+    return db_fail_state(db, "22P02", DB_TYPE, offset, message);
+}
+
+/* A multirange's text read as PostgreSQL's input reads it: { then ranges
+ * (each [ or ( to ] or ), quotes and backslashes kept for the range's
+ * own reading, or empty) separated by commas, then }; spaces around any
+ * part. Canonical after. */
+static db_status_t multi_parse(db_t *db, int kind, const db_text_t *in, size_t offset, multi_t *m)
+{
+    const char *s;
+    size_t n, i, start;
+    int quoted, escaped;
+    db_text_t part;
+    range_t r;
+    db_status_t status;
+    multi_init(m, kind);
+    s = in->data;
+    n = in->size;
+    i = 0;
+    while (i < n && space((unsigned char)s[i])) i++;
+    if (i >= n || s[i] != '{') return malformed_multi(db, in, offset);
+    i++;
+    while (i < n && space((unsigned char)s[i])) i++;
+    if (i < n && s[i] == '}') i++;
+    else {
+        for (;;) {
+            while (i < n && space((unsigned char)s[i])) i++;
+            start = i;
+            if (n - i >= 5 && word_at(s + i, "empty", 5)) i += 5;
+            else {
+                if (i >= n || (s[i] != '[' && s[i] != '(')) {
+                    multi_free(db, m);
+                    return malformed_multi(db, in, offset);
+                }
+                quoted = escaped = 0;
+                for (i++; i < n; i++) {
+                    if (escaped) escaped = 0;
+                    else if (s[i] == '\\') escaped = 1;
+                    else if (s[i] == '"') quoted = !quoted;
+                    else if (!quoted && (s[i] == ']' || s[i] == ')')) break;
+                }
+                if (i >= n) { multi_free(db, m); return malformed_multi(db, in, offset); }
+                i++;
+            }
+            part.data = s + start;
+            part.size = i - start;
+            status = parse(db, kind, &part, offset, &r);
+            if (status == DB_OK) status = multi_push(db, m, &r);
+            if (status != DB_OK) { multi_free(db, m); return status; }
+            while (i < n && space((unsigned char)s[i])) i++;
+            if (i < n && s[i] == ',') { i++; continue; }
+            if (i < n && s[i] == '}') { i++; break; }
+            multi_free(db, m);
+            return malformed_multi(db, in, offset);
+        }
+    }
+    while (i < n && space((unsigned char)s[i])) i++;
+    if (i != n) { multi_free(db, m); return malformed_multi(db, in, offset); }
+    multi_settle(m);
+    return DB_OK;
+}
+
+/* A multirange's text, {range,...} as PostgreSQL writes it, owned (the
+ * statement's text arena with s, else db_alloc). */
+static db_status_t multi_format(db_t *db, db_stmt_t *s, const multi_t *m, char **out, size_t *size)
+{
+    char *t;
+    size_t i, n, room;
+    if (m->count > (DB_NONE - 3) / DB_PG_TEXT) return db_fail(db, DB_LIMIT, 0, "multirange too large");
+    room = m->count * DB_PG_TEXT + 3;
+    t = s ? (char *)db_text_alloc(s, room) : (char *)db_alloc(db, room);
+    if (!t) return db_alloc_error(db);
+    n = 0;
+    t[n++] = '{';
+    for (i = 0; i < m->count; i++) {
+        if (i) t[n++] = ',';
+        n += format(db, &m->ranges[i], t + n);
+    }
+    t[n++] = '}';
+    t[n] = '\0';
+    *out = t;
+    *size = n;
+    return DB_OK;
+}
+
+db_status_t db_multirange_normal(db_t *db, int kind, const db_text_t *in, size_t offset, char **out, size_t *size)
+{
+    multi_t m;
+    db_status_t status;
+    status = multi_parse(db, db_range_of(kind), in, offset, &m);
+    if (status != DB_OK) return status;
+    status = multi_format(db, NULL, &m, out, size);
+    multi_free(db, &m);
+    return status;
+}
+
 /* ---- comparing and hashing stored ranges ---------------------------- */
 
 /* A range's text in its normal form, as format writes it, read without a
@@ -543,25 +722,126 @@ static int compare_view_bounds(int kind, const view_t *a, int ka, const view_t *
     return (x > y) - (x < y);
 }
 
+/* A multirange's normal text: {, its ranges' texts separated by commas,
+ * }. */
+static int multirange_text(const db_value_t *v)
+{
+    return v->type == DB_TEXT && v->u.basic.text.size >= 2 && v->u.basic.text.data[0] == '{' &&
+           v->u.basic.text.data[v->u.basic.text.size - 1] == '}';
+}
+
+/* The next range of a multirange's normal text from *at (0 at first): its
+ * text, as view_of reads one; 0 past the last. */
+static int next_part(const db_value_t *v, size_t *at, db_value_t *part)
+{
+    const char *s;
+    size_t n, i, start;
+    int quoted;
+    s = v->u.basic.text.data;
+    n = v->u.basic.text.size;
+    i = *at ? *at : 1;
+    if (i < n && s[i] == ',') i++;
+    if (i >= n - 1) return 0;
+    start = i;
+    quoted = 0;
+    for (; i < n - 1; i++) {
+        if (s[i] == '"') quoted = !quoted;
+        else if (!quoted && (s[i] == ']' || s[i] == ')')) { i++; break; }
+    }
+    db_value_clear(part);
+    part->type = DB_TEXT;
+    part->u.basic.text.data = s + start;
+    part->u.basic.text.size = i - start;
+    *at = i;
+    return 1;
+}
+
+static int view_relation(int kind, int op, const view_t *x, const view_t *y)
+{
+    if (x->empty || y->empty) return 0;
+    if (op == DB_EXCLUDE_OVERLAP)
+        return compare_view_bounds(kind, x, 0, y, 1) <= 0 && compare_view_bounds(kind, y, 0, x, 1) <= 0;
+    /* -|-: one's upper bound and the other's lower bound at one value,
+     * one of them inclusive. */
+    if (!x->infinite[1] && !y->infinite[0] && x->inclusive[1] != y->inclusive[0] &&
+        !compare_text(kind, x->text[1], x->size[1], y->text[0], y->size[0]))
+        return 1;
+    return !y->infinite[1] && !x->infinite[0] && y->inclusive[1] != x->inclusive[0] &&
+           !compare_text(kind, y->text[1], y->size[1], x->text[0], x->size[0]);
+}
+
+/* A multirange's span: from its first range's lower bound to its last's
+ * upper one; empty when it has none. */
+static int span_view(const db_value_t *v, view_t *w)
+{
+    db_value_t part;
+    view_t first, last;
+    size_t at;
+    int any;
+    memset(w, 0, sizeof(*w));
+    at = 0;
+    any = 0;
+    while (next_part(v, &at, &part)) {
+        if (!view_of(&part, &last)) return 0;
+        if (!any) first = last;
+        any = 1;
+    }
+    if (!any) {
+        w->empty = 1;
+        return 1;
+    }
+    *w = first;
+    w->inclusive[1] = last.inclusive[1];
+    w->infinite[1] = last.infinite[1];
+    w->text[1] = last.text[1];
+    w->size[1] = last.size[1];
+    return 1;
+}
+
 int db_range_relation(int kind, int op, const db_value_t *a, const db_value_t *b)
 {
     view_t x, y;
+    db_value_t p, q;
+    size_t i, j;
+    if (db_pg_multirange(kind)) {
+        /* Multiranges: && when two of their ranges overlap, -|- when
+         * their spans meet. */
+        kind = db_range_of(kind);
+        if (!multirange_text(a) || !multirange_text(b)) return 0;
+        if (op != DB_EXCLUDE_OVERLAP)
+            return span_view(a, &x) && span_view(b, &y) && view_relation(kind, op, &x, &y);
+        for (i = 0; next_part(a, &i, &p);)
+            for (j = 0; next_part(b, &j, &q);)
+                if (view_of(&p, &x) && view_of(&q, &y) && view_relation(kind, op, &x, &y)) return 1;
+        return 0;
+    }
     if (!db_pg_range(kind) || !view_of(a, &x) || !view_of(b, &y) || x.empty || y.empty) return 0;
-    if (op == DB_EXCLUDE_OVERLAP)
-        return compare_view_bounds(kind, &x, 0, &y, 1) <= 0 && compare_view_bounds(kind, &y, 0, &x, 1) <= 0;
-    /* -|-: one's upper bound and the other's lower bound at one value,
-     * one of them inclusive. */
-    if (!x.infinite[1] && !y.infinite[0] && x.inclusive[1] != y.inclusive[0] &&
-        !compare_text(kind, x.text[1], x.size[1], y.text[0], y.size[0]))
-        return 1;
-    return !y.infinite[1] && !x.infinite[0] && y.inclusive[1] != x.inclusive[0] &&
-           !compare_text(kind, y.text[1], y.size[1], x.text[0], x.size[0]);
+    return view_relation(kind, op, &x, &y);
+}
+
+/* Multiranges compare range by range, a shorter one first when it is the
+ * other's start (the empty one first of all), as PostgreSQL's do. */
+static int multirange_compare(int kind, const db_value_t *a, const db_value_t *b)
+{
+    db_value_t x, y;
+    size_t i, j;
+    int more_x, more_y, cmp;
+    if (!multirange_text(a) || !multirange_text(b)) return db_compare_values(a, b);
+    i = j = 0;
+    for (;;) {
+        more_x = next_part(a, &i, &x);
+        more_y = next_part(b, &j, &y);
+        if (!more_x || !more_y) return more_x - more_y;
+        cmp = db_range_compare(kind, &x, &y);
+        if (cmp) return cmp;
+    }
 }
 
 int db_range_compare(int kind, const db_value_t *a, const db_value_t *b)
 {
     view_t x, y;
     int cmp;
+    if (db_pg_multirange(kind)) return multirange_compare(db_range_of(kind), a, b);
     if (!view_of(a, &x) || !view_of(b, &y)) return db_compare_values(a, b);
     if (x.empty || y.empty) return (!x.empty) - (!y.empty);
     cmp = compare_view_bounds(kind, &x, 0, &y, 0);
@@ -575,6 +855,16 @@ unsigned long db_range_hash(int kind, const db_value_t *v)
     double seconds;
     long micros;
     char key[DB_PG_TEXT + 64];
+    if (db_pg_multirange(kind)) {
+        /* Its ranges' hashes, mixed in order. */
+        db_value_t part;
+        unsigned long hash;
+        if (!multirange_text(v)) return ds_hash_fnv1a32(v->u.basic.text.data, v->u.basic.text.size);
+        hash = 2166136261UL;
+        for (k = 0; next_part(v, &k, &part);)
+            hash = ((hash ^ db_range_hash(db_range_of(kind), &part)) * 16777619UL) & 0xFFFFFFFFUL;
+        return hash;
+    }
     if (!view_of(v, &w) || w.empty || (kind != DB_PG_NUMRANGE && kind != DB_PG_TSTZRANGE))
         return ds_hash_fnv1a32(v->u.basic.text.data, v->u.basic.text.size);
     /* Equal ranges' one text: numbers without trailing zeros (so a
@@ -754,7 +1044,7 @@ static int tagged_kind(const db_value_t *v)
 {
     int tag;
     tag = db_collation_tag(v) & 0x7F;
-    return tag > DB_COLLATE_RANGE && tag <= DB_COLLATE_RANGE + 6 ? DB_PG_INT4RANGE + tag - DB_COLLATE_RANGE - 1 : 0;
+    return tag > DB_COLLATE_RANGE && tag <= DB_COLLATE_RANGE + 12 ? DB_PG_INT4RANGE + tag - DB_COLLATE_RANGE - 1 : 0;
 }
 
 /* A bound as a value of the subtype: NULL for an unbounded one. */
@@ -763,6 +1053,343 @@ static void bound_result(const bound_t *b, int empty, db_value_t *out)
     db_value_clear(out);
     if (empty || b->infinite) return;
     *out = b->value;
+}
+
+/* ---- multirange operators and functions ------------------------------ */
+
+/* Whether an operand's text is a multirange's, {...}, rather than a
+ * range's. */
+static int multi_operand_text(const db_value_t *v)
+{
+    size_t i;
+    if (v->type != DB_TEXT) return 0;
+    for (i = 0; i < v->u.basic.text.size && space((unsigned char)v->u.basic.text.data[i]); i++) {}
+    return i < v->u.basic.text.size && v->u.basic.text.data[i] == '{';
+}
+
+/* An operand as a multirange: a multirange's text, or a range's (its one
+ * range, or none). */
+static db_status_t multi_operand(db_stmt_t *s, int kind, const db_value_t *v, size_t offset, multi_t *m)
+{
+    range_t r;
+    db_status_t status;
+    multi_init(m, kind);
+    if (v->type != DB_TEXT)
+        return db_fail_state(s->db, "42883", DB_TYPE, offset, "operator does not exist for these types");
+    if (multi_operand_text(v)) return multi_parse(s->db, kind, &v->u.basic.text, offset, m);
+    status = parse(s->db, kind, &v->u.basic.text, offset, &r);
+    if (status != DB_OK || r.empty) return status;
+    return multi_push(s->db, m, &r);
+}
+
+static db_status_t multi_result(db_stmt_t *s, multi_t *m, db_value_t *out)
+{
+    char *text;
+    size_t n;
+    db_status_t status;
+    status = multi_format(s->db, s, m, &text, &n);
+    if (status != DB_OK) return status;
+    db_value_clear(out);
+    out->type = DB_TEXT;
+    out->zone = (short)(DB_COLLATE_TAG | db_range_collation(db_multirange_of(m->kind)));
+    out->u.basic.text.data = text;
+    out->u.basic.text.size = n;
+    return DB_OK;
+}
+
+/* Its span: from its first range's lower bound to its last's upper. */
+static range_t span(const multi_t *m)
+{
+    range_t r;
+    memset(&r, 0, sizeof(r));
+    r.kind = m->kind;
+    if (!m->count) {
+        r.empty = 1;
+        return r;
+    }
+    r.lower = m->ranges[0].lower;
+    r.upper = m->ranges[m->count - 1].upper;
+    return r;
+}
+
+/* Every range of b within one of a's (a canonical, both sorted). */
+static int multi_contains(const multi_t *a, const multi_t *b)
+{
+    size_t i, j;
+    for (i = j = 0; j < b->count; j++) {
+        while (i < a->count && compare_bounds(&a->ranges[i], &a->ranges[i].upper, 1, &b->ranges[j].lower, 0) < 0) i++;
+        if (i == a->count || !contains(&a->ranges[i], &b->ranges[j])) return 0;
+    }
+    return 1;
+}
+
+static int multi_overlaps(const multi_t *a, const multi_t *b)
+{
+    size_t i, j;
+    for (i = j = 0; i < a->count && j < b->count;) {
+        if (overlaps(&a->ranges[i], &b->ranges[j])) return 1;
+        if (compare_bounds(&a->ranges[i], &a->ranges[i].upper, 1, &b->ranges[j].upper, 1) < 0) i++;
+        else j++;
+    }
+    return 0;
+}
+
+/* a * b: the overlaps of their ranges. */
+static db_status_t multi_intersect(db_t *db, const multi_t *a, const multi_t *b, multi_t *out)
+{
+    size_t i, j;
+    range_t c;
+    db_status_t status;
+    multi_init(out, a->kind);
+    for (i = j = 0; i < a->count && j < b->count;) {
+        const range_t *x, *y;
+        x = &a->ranges[i];
+        y = &b->ranges[j];
+        if (overlaps(x, y)) {
+            c = *x;
+            if (compare_bounds(x, &y->lower, 0, &x->lower, 0) > 0) c.lower = y->lower;
+            if (compare_bounds(x, &y->upper, 1, &x->upper, 1) < 0) c.upper = y->upper;
+            status = multi_push(db, out, &c);
+            if (status != DB_OK) return status;
+        }
+        if (compare_bounds(x, &x->upper, 1, &y->upper, 1) < 0) i++;
+        else j++;
+    }
+    return DB_OK;
+}
+
+/* a - b: what of a's ranges no range of b covers. */
+static db_status_t multi_minus(db_t *db, const multi_t *a, const multi_t *b, size_t offset, multi_t *out)
+{
+    size_t i, j, first;
+    range_t cur, piece;
+    int alive, lo, hi;
+    db_status_t status;
+    multi_init(out, a->kind);
+    for (i = first = 0; i < a->count; i++) {
+        cur = a->ranges[i];
+        alive = 1;
+        while (first < b->count && compare_bounds(&cur, &b->ranges[first].upper, 1, &cur.lower, 0) < 0) first++;
+        for (j = first; alive && j < b->count; j++) {
+            const range_t *y;
+            y = &b->ranges[j];
+            if (compare_bounds(&cur, &y->lower, 0, &cur.upper, 1) > 0) break;
+            if (!overlaps(&cur, y)) continue;
+            lo = compare_bounds(&cur, &y->lower, 0, &cur.lower, 0) > 0;
+            hi = compare_bounds(&cur, &y->upper, 1, &cur.upper, 1) < 0;
+            if (lo) {
+                piece = cur;
+                piece.upper = flipped(&y->lower);
+                status = settle(db, &piece, offset);
+                if (status == DB_OK && !piece.empty) status = multi_push(db, out, &piece);
+                if (status != DB_OK) return status;
+            }
+            if (!hi) {
+                alive = 0;
+                break;
+            }
+            cur.lower = flipped(&y->upper);
+            status = settle(db, &cur, offset);
+            if (status != DB_OK) return status;
+            if (cur.empty) alive = 0;
+        }
+        if (alive) {
+            status = multi_push(db, out, &cur);
+            if (status != DB_OK) return status;
+        }
+    }
+    return DB_OK;
+}
+
+/* int4multirange(range, ...) and its kin: the ranges' multirange; none
+ * NULL (22004). */
+static db_status_t construct_multi(db_stmt_t *s, int kind, const db_instruction_t *ins, const db_value_t *args,
+                                   db_value_t *out)
+{
+    multi_t m;
+    range_t r;
+    size_t i;
+    db_status_t status;
+    multi_init(&m, kind);
+    status = DB_OK;
+    for (i = 0; status == DB_OK && i < ins->index; i++) {
+        if (args[i].type == DB_NULL)
+            status = db_fail_state(s->db, "22004", DB_CONSTRAINT, ins->offset,
+                                   "multirange values cannot contain null members");
+        else if (args[i].type != DB_TEXT)
+            status = db_fail_state(s->db, "42883", DB_TYPE, ins->offset, "function does not exist for these types");
+        else status = parse(s->db, kind, &args[i].u.basic.text, ins->offset, &r);
+        if (status == DB_OK) status = multi_push(s->db, &m, &r);
+    }
+    if (status == DB_OK) {
+        multi_settle(&m);
+        status = multi_result(s, &m, out);
+    }
+    multi_free(s->db, &m);
+    return status;
+}
+
+/* range_agg's end: array_agg's ranges (or multiranges) as one
+ * multirange; range_intersect_agg's: what they all hold, a range of
+ * ranges and a multirange of multiranges. NULLs are left out; with none
+ * else, NULL. */
+static db_status_t aggregate_end(db_stmt_t *s, int code, int kind, const db_instruction_t *ins,
+                                 const db_value_t *args, db_value_t *out)
+{
+    db_value_t *elements;
+    multi_t all, one, both;
+    range_t r;
+    size_t count, i, k;
+    int any, multis;
+    db_status_t status;
+    db_value_clear(out);
+    if (args[0].type == DB_NULL) return DB_OK;
+    if (!db_is_collection(args[0].type))
+        return db_fail_state(s->db, "42883", DB_TYPE, ins->offset, "function does not exist for these types");
+    status = db_collection_unpack(s->db, &args[0], &elements, &count);
+    if (status != DB_OK) return status;
+    multi_init(&all, kind);
+    any = multis = 0;
+    for (i = 0; status == DB_OK && i < count; i++) {
+        if (elements[i].type == DB_NULL) continue;
+        if (!any) multis = multi_operand_text(&elements[i]);
+        status = multi_operand(s, kind, &elements[i], ins->offset, &one);
+        if (status != DB_OK) break;
+        if (code == CONTRIB_RANGE_AGG || !any) {
+            for (k = 0; status == DB_OK && k < one.count; k++) status = multi_push(s->db, &all, &one.ranges[k]);
+            if (status == DB_OK && code == CONTRIB_RANGE_AGG) multi_settle(&all);
+        } else {
+            status = multi_intersect(s->db, &all, &one, &both);
+            multi_free(s->db, &all);
+            all = both;
+        }
+        multi_free(s->db, &one);
+        any = 1;
+    }
+    db_free(s->db, elements);
+    if (status == DB_OK && any) {
+        if (code == CONTRIB_RANGE_INTERSECT_AGG && !multis) {
+            /* Ranges' intersection: one range, or empty. */
+            r = all.count ? all.ranges[0] : span(&all);
+            status = text_result(s, &r, out);
+        } else status = multi_result(s, &all, out);
+    }
+    multi_free(s->db, &all);
+    return status;
+}
+
+/* An operator or function with a multirange operand. */
+static db_status_t multi_function(db_stmt_t *s, int code, int kind, const db_instruction_t *ins,
+                                  const db_value_t *args, db_value_t *out)
+{
+    multi_t a, b, c;
+    range_t x, y, point;
+    db_value_t v;
+    size_t i;
+    int truth_value;
+    db_status_t status;
+    multi_init(&a, kind);
+    multi_init(&b, kind);
+    multi_init(&c, kind);
+    if (code == CONTRIB_RANGE_CONTAINS_ELEM || code == CONTRIB_ELEM_CONTAINED) {
+        status = multi_operand(s, kind, &args[code == CONTRIB_RANGE_CONTAINS_ELEM ? 0 : 1], ins->offset, &a);
+        if (status == DB_OK)
+            status = element(s, kind, &args[code == CONTRIB_RANGE_CONTAINS_ELEM ? 1 : 0], ins->offset, &v);
+        if (status == DB_OK) {
+            memset(&point, 0, sizeof(point));
+            point.kind = kind;
+            point.lower.value = point.upper.value = v;
+            point.lower.inclusive = point.upper.inclusive = 1;
+            for (i = 0, truth_value = 0; !truth_value && i < a.count; i++)
+                truth_value = contains(&a.ranges[i], &point);
+            truth(truth_value, out);
+        }
+        multi_free(s->db, &a);
+        return status;
+    }
+    status = multi_operand(s, kind, &args[0], ins->offset, &a);
+    if (status != DB_OK) return status;
+    x = span(&a);
+    switch (code) {
+    case CONTRIB_RANGE_LOWER: bound_result(&x.lower, x.empty, out); goto done;
+    case CONTRIB_RANGE_UPPER: bound_result(&x.upper, x.empty, out); goto done;
+    case CONTRIB_RANGE_ISEMPTY: truth(x.empty, out); goto done;
+    case CONTRIB_RANGE_LOWER_INC: truth(!x.empty && x.lower.inclusive, out); goto done;
+    case CONTRIB_RANGE_UPPER_INC: truth(!x.empty && x.upper.inclusive, out); goto done;
+    case CONTRIB_RANGE_LOWER_INF: truth(!x.empty && x.lower.infinite, out); goto done;
+    case CONTRIB_RANGE_UPPER_INF: truth(!x.empty && x.upper.infinite, out); goto done;
+    case CONTRIB_MULTIRANGE: status = multi_result(s, &a, out); goto done;
+    case CONTRIB_MULTIRANGE_COUNT:
+        db_value_clear(out);
+        out->type = DB_INTEGER;
+        out->u.basic.integer = (long)a.count;
+        goto done;
+    case CONTRIB_RANGE_MERGE:
+        if (ins->index == 1) {
+            status = text_result(s, &x, out);
+            goto done;
+        }
+        break;
+    default: break;
+    }
+    if (code == CONTRIB_MULTIRANGE_AT) {
+        /* The n-th range (from 1), NULL past them. */
+        long n;
+        db_value_clear(out);
+        if (args[1].type != DB_INTEGER && args[1].type != DB_BIGINT)
+            status = db_fail_state(s->db, "42804", DB_TYPE, ins->offset, "a multirange's element takes an integer");
+        else {
+            n = args[1].u.basic.integer;
+            if (n >= 1 && (size_t)n <= a.count) status = text_result(s, &a.ranges[n - 1], out);
+        }
+        goto done;
+    }
+    status = multi_operand(s, kind, &args[1], ins->offset, &b);
+    if (status != DB_OK) goto done;
+    y = span(&b);
+    switch (code) {
+    case CONTRIB_RANGE_CONTAINS: truth(multi_contains(&a, &b), out); break;
+    case CONTRIB_RANGE_CONTAINED: truth(multi_contains(&b, &a), out); break;
+    case CONTRIB_RANGE_OVERLAPS: truth(multi_overlaps(&a, &b), out); break;
+    case CONTRIB_RANGE_BEFORE:
+        truth(!x.empty && !y.empty && compare_bounds(&x, &x.upper, 1, &y.lower, 0) < 0, out);
+        break;
+    case CONTRIB_RANGE_AFTER:
+        truth(!x.empty && !y.empty && compare_bounds(&x, &x.lower, 0, &y.upper, 1) > 0, out);
+        break;
+    case CONTRIB_RANGE_OVERLEFT:
+        truth(!x.empty && !y.empty && compare_bounds(&x, &x.upper, 1, &y.upper, 1) <= 0, out);
+        break;
+    case CONTRIB_RANGE_OVERRIGHT:
+        truth(!x.empty && !y.empty && compare_bounds(&x, &x.lower, 0, &y.lower, 0) >= 0, out);
+        break;
+    case CONTRIB_RANGE_ADJACENT: truth(adjacent(&x, &y), out); break;
+    case CONTRIB_RANGE_UNION: case CONTRIB_RANGE_MERGE:
+        for (i = 0; status == DB_OK && i < b.count; i++) status = multi_push(s->db, &a, &b.ranges[i]);
+        if (status != DB_OK) break;
+        multi_settle(&a);
+        if (code == CONTRIB_RANGE_MERGE) {
+            x = span(&a);
+            status = text_result(s, &x, out);
+        } else status = multi_result(s, &a, out);
+        break;
+    case CONTRIB_RANGE_INTERSECT:
+        status = multi_intersect(s->db, &a, &b, &c);
+        if (status == DB_OK) status = multi_result(s, &c, out);
+        break;
+    case CONTRIB_RANGE_MINUS:
+        status = multi_minus(s->db, &a, &b, ins->offset, &c);
+        if (status == DB_OK) status = multi_result(s, &c, out);
+        break;
+    default:
+        status = db_fail(s->db, DB_ERROR, ins->offset, "unknown multirange function");
+        break;
+    }
+done:
+    multi_free(s->db, &a);
+    multi_free(s->db, &b);
+    multi_free(s->db, &c);
+    return status;
 }
 
 db_status_t db_range_function(db_stmt_t *s, int code, const db_instruction_t *ins, const db_value_t *args,
@@ -776,13 +1403,28 @@ db_status_t db_range_function(db_stmt_t *s, int code, const db_instruction_t *in
     db_value_clear(out);
     if (code >= CONTRIB_INT4RANGE && code <= CONTRIB_TSTZRANGE)
         return construct(s, DB_PG_INT4RANGE + (code - CONTRIB_INT4RANGE), ins, args, out);
+    if (code >= CONTRIB_INT4MULTIRANGE && code <= CONTRIB_TSTZMULTIRANGE)
+        return construct_multi(s, DB_PG_INT4RANGE + (code - CONTRIB_INT4MULTIRANGE), ins, args, out);
+    /* The kind db_check_program found, else the operands' tags. */
+    kind = db_range_of(ins->value.zone);
+    for (i = 0; !db_pg_range(kind) && i < ins->index; i++) kind = db_range_of(tagged_kind(&args[i]));
+    if (code == CONTRIB_RANGE_AGG || code == CONTRIB_RANGE_INTERSECT_AGG) {
+        if (!db_pg_range(kind))
+            return db_fail_state(s->db, "42883", DB_TYPE, ins->offset, "function does not exist for these types");
+        return aggregate_end(s, code, kind, ins, args, out);
+    }
     for (i = 0; i < ins->index; i++)
         if (args[i].type == DB_NULL) return DB_OK;
-    /* The kind db_check_program found, else the operands' tags. */
-    kind = ins->value.zone;
-    for (i = 0; (kind < DB_PG_INT4RANGE || kind > DB_PG_TSTZRANGE) && i < ins->index; i++) kind = tagged_kind(&args[i]);
-    if (kind < DB_PG_INT4RANGE || kind > DB_PG_TSTZRANGE)
+    if (!db_pg_range(kind))
         return db_fail_state(s->db, "42883", DB_TYPE, ins->offset, "operator does not exist for these types");
+    for (i = 0; i < ins->index && i < 2; i++)
+        if (multi_operand_text(&args[i]) && !((code == CONTRIB_RANGE_CONTAINS_ELEM && i == 1) ||
+                                               (code == CONTRIB_ELEM_CONTAINED && i == 0)))
+            break;
+    if (i < ins->index && i < 2) return multi_function(s, code, kind, ins, args, out);
+    if (code == CONTRIB_MULTIRANGE || code == CONTRIB_MULTIRANGE_COUNT || code == CONTRIB_MULTIRANGE_AT ||
+        (code == CONTRIB_RANGE_MERGE && ins->index == 1))
+        return multi_function(s, code, kind, ins, args, out);
     if (code == CONTRIB_RANGE_CONTAINS_ELEM || code == CONTRIB_ELEM_CONTAINED) {
         const db_value_t *r, *e;
         r = code == CONTRIB_RANGE_CONTAINS_ELEM ? &args[0] : &args[1];
@@ -877,6 +1519,7 @@ db_status_t db_range_function(db_stmt_t *s, int code, const db_instruction_t *in
 
 const char *db_range_kind_name(int kind)
 {
+    if (db_pg_multirange(kind)) return db_pg_type_name(kind);
     return kind >= DB_PG_INT4RANGE && kind <= DB_PG_TSTZRANGE ? kind_names[kind - DB_PG_INT4RANGE] : "anyrange";
 }
 

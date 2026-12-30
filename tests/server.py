@@ -297,6 +297,37 @@ def range_wire(psycopg, server):
     conn.close()
 
 
+def multirange_wire(psycopg, server):
+    """Multirange columns are described with PostgreSQL's multirange types,
+    so psycopg reads Multirange objects, in text and in binary
+    (multirange_send), and binary Multirange parameters bind."""
+    from psycopg.types.multirange import Multirange
+    from psycopg.types.range import Range
+    conn = psycopg.connect(server.dsn(), autocommit=True)
+    conn.execute("SET TIME ZONE 'UTC'")
+    conn.execute("CREATE TABLE mrange_t (id int, a int4multirange, n nummultirange, d datemultirange, "
+                 "z tstzmultirange)")
+    conn.execute("INSERT INTO mrange_t VALUES (1, '{[1,5), [7,9]}', '{[1.5,2.50)}', '{[2020-01-01,2020-02-01)}', "
+                 "'{[2020-01-01 10:00+00,)}'), (2, '{}', '{(,3]}', '{}', '{}')")
+    conn.execute("INSERT INTO mrange_t (id, a) VALUES (3, %s)", (Multirange([Range(3, 7, "[]"), Range(20, 30)]),))
+    want = [(Multirange([Range(1, 5), Range(7, 10)]),
+             Multirange([Range(decimal.Decimal("1.5"), decimal.Decimal("2.50"))]),
+             Multirange([Range(datetime.date(2020, 1, 1), datetime.date(2020, 2, 1))]),
+             Multirange([Range(datetime.datetime(2020, 1, 1, 10, tzinfo=datetime.timezone.utc), None)])),
+            (Multirange(), Multirange([Range(None, decimal.Decimal("3"), "(]")]), Multirange(), Multirange()),
+            (Multirange([Range(3, 8), Range(20, 30)]), None, None, None)]
+    for binary in (False, True):
+        cur = conn.cursor(binary=binary)
+        cur.execute("SELECT a, n, d, z FROM mrange_t ORDER BY id")
+        check([d.type_code for d in cur.description], [4451, 4532, 4535, 4534], ("multirange types", binary))
+        check(cur.fetchall(), want, ("multiranges", binary))
+    cur = conn.cursor(binary=True)
+    cur.execute("SELECT id FROM mrange_t WHERE a && %s ORDER BY id", (Multirange([Range(4, 6), Range(25, 26)]),))
+    check(cur.fetchall(), [(1,), (3,)], "a binary multirange parameter")
+    conn.execute("DROP TABLE mrange_t")
+    conn.close()
+
+
 def prepared_again(psycopg, server):
     """A statement prepared on the server (psycopg prepares one after a few
     runs; here at once) goes on after DDL elsewhere, prepared again as
@@ -3254,6 +3285,7 @@ def main():
                 wire_types(psycopg, server)
                 text_kept_types(psycopg, server)
                 range_wire(psycopg, server)
+                multirange_wire(psycopg, server)
                 errors_and_blocks(psycopg, server)
                 copy(psycopg, server)
                 sessions(psycopg, server)

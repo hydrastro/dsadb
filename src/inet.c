@@ -427,7 +427,9 @@ const char *db_pg_type_name(int pg_type)
 {
     static const char *const names[DB_PG_TYPES] = {"text", "uuid", "json", "inet", "cidr", "macaddr", "macaddr8",
                                                    "int4range", "int8range", "numrange", "daterange", "tsrange",
-                                                   "tstzrange"};
+                                                   "tstzrange", "int4multirange", "int8multirange",
+                                                   "nummultirange", "datemultirange", "tsmultirange",
+                                                   "tstzmultirange"};
     return pg_type > 0 && pg_type < DB_PG_TYPES ? names[pg_type] : names[0];
 }
 
@@ -444,9 +446,10 @@ static int lower_hex(const char *p, size_t n)
 }
 
 db_status_t db_pg_normal(db_t *db, int pg_type, const db_text_t *in, size_t offset, char out[DB_PG_TEXT],
-                         size_t *size)
+                         size_t *size, char **grown)
 {
     *size = DB_NONE;
+    if (grown) *grown = NULL;
     if (pg_type == DB_PG_UUID) {
         unsigned char b[16];
         char message[120];
@@ -480,6 +483,30 @@ db_status_t db_pg_normal(db_t *db, int pg_type, const db_text_t *in, size_t offs
         return DB_OK;
     }
     if (db_pg_range(pg_type)) return db_range_normal(db, pg_type, in, offset, out, size);
+    if (db_pg_multirange(pg_type)) {
+        char *text;
+        size_t n;
+        db_status_t status;
+        status = db_multirange_normal(db, pg_type, in, offset, &text, &n);
+        if (status != DB_OK) return status;
+        if (n == in->size && !memcmp(text, in->data, n)) {
+            db_free(db, text);
+            return DB_OK;
+        }
+        if (n < DB_PG_TEXT) {
+            memcpy(out, text, n + 1);
+            db_free(db, text);
+            *size = n;
+            return DB_OK;
+        }
+        if (!grown) {
+            db_free(db, text);
+            return db_fail_state(db, "54000", DB_LIMIT, offset, "multirange text too long here");
+        }
+        *grown = text;
+        *size = n;
+        return DB_OK;
+    }
     return db_fail(db, DB_ERROR, offset, "unknown PostgreSQL type");
 }
 

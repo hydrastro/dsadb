@@ -7065,7 +7065,7 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
                 corrupt(s); return;
             }
             /* A range compares under its type's collation. */
-            if (db_pg_range(cols[i].pg_type)) cols[i].collation = db_range_collation(cols[i].pg_type);
+            if (db_pg_ranged(cols[i].pg_type)) cols[i].collation = db_range_collation(cols[i].pg_type);
             flags &= ~COLUMN_PG_TYPE;
         }
         cols[i].fixed_char = (flags & COLUMN_CHAR) != 0;
@@ -7437,7 +7437,7 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
         col->fixed_char = 0;
         col->pg_type = (unsigned char)read_byte(s);
         if (type != DB_TEXT || !col->pg_type || col->pg_type >= DB_PG_TYPES) { corrupt(s); return; }
-        if (db_pg_range(col->pg_type)) col->collation = db_range_collation(col->pg_type);
+        if (db_pg_ranged(col->pg_type)) col->collation = db_range_collation(col->pg_type);
     } else if (flags & (COLUMN_CHAR | COLUMN_VARCHAR)) {
         if (type != DB_TEXT && type != DB_BINARY) { corrupt(s); return; }
         limit = read_u32(s);

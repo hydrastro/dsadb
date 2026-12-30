@@ -197,6 +197,31 @@ PostgreSQL's: `@>` and `<@` of a range or of an element, `&&`, `<<`,
 the server name the types, and the server sends and reads PostgreSQL's
 binary forms, so drivers read range objects.
 
+```sql
+CREATE TABLE free (room integer, open int4multirange);
+INSERT INTO free VALUES (1, '{[10,15), [12,19), empty, [30,40]}');
+SELECT open FROM free;                       -- {[10,19),[30,41)}
+SELECT room, range_agg(during) FROM bookings GROUP BY room;
+SELECT x FROM unnest('{[1,3), [5,7)}'::int4multirange) x;
+```
+
+Each range type has its multirange, PostgreSQL 14's: `int4multirange`,
+`int8multirange`, `nummultirange`, `datemultirange`, `tsmultirange` and
+`tstzmultirange`, a set of ranges written `{[1,3),[5,7)}`. Input takes
+PostgreSQL's forms (spaces, `empty` members) and keeps the canonical
+text, the ranges sorted, those that overlap or meet merged and empty
+ones left out; a malformed one is 22P02, a NULL member of a
+constructor 22004. Multiranges compare range by range (the empty one
+first), and are columns, casts (a range to its multirange too),
+constructors (`int4multirange(range, ...)`, `multirange(range)`) and
+results of `range_agg(range or multirange)`; `range_intersect_agg`
+gives what all its ranges (or multiranges) share. The operators and
+functions above take them, mixed with ranges and elements where
+PostgreSQL's do, `range_merge(multirange)` gives the span, and
+`unnest(multirange)` its ranges. The catalogs, pg_typeof, the server's
+type oids and PostgreSQL's binary forms name and carry them, and an
+EXCLUDE constraint takes `&&` and `-|-` on them.
+
 `SUBSTRING(text FROM start FOR count)` uses one-based character positions.
 Omit FOR to take the suffix or omit FROM to take the prefix. Positions before
 one consume part of the requested count. A negative count reports DB_RANGE.

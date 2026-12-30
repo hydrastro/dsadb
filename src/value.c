@@ -406,15 +406,16 @@ static db_status_t coerce_at(db_stmt_t *stmt, db_program_t *program, size_t root
 static db_status_t pg_literal(db_stmt_t *stmt, db_program_t *program, size_t root, int pg)
 {
     db_instruction_t *ins;
-    char normal[DB_PG_TEXT], *kept;
+    char normal[DB_PG_TEXT], *kept, *grown;
     size_t n;
     db_status_t status;
     if (!pg || pg == DB_PG_JSON || !untyped_at(program, root)) return DB_OK;
     ins = (db_instruction_t *)ds_vec_at(&program->code, root);
-    status = db_pg_normal(stmt->db, pg, &ins->value.u.basic.text, ins->offset, normal, &n);
+    status = db_pg_normal(stmt->db, pg, &ins->value.u.basic.text, ins->offset, normal, &n, &grown);
     if (status != DB_OK) return status;
     if (n != DB_NONE) {
-        kept = db_arena_copy(stmt, normal, n);
+        kept = db_arena_copy(stmt, grown ? grown : normal, n);
+        db_free(stmt->db, grown);
         if (!kept) return db_alloc_error(stmt->db);
         kept[n] = '\0';
         ins->value.u.basic.text.data = kept;
@@ -424,12 +425,13 @@ static db_status_t pg_literal(db_stmt_t *stmt, db_program_t *program, size_t roo
     return DB_OK;
 }
 
-/* The range kind (DB_PG_*RANGE) a type stack entry is, or 0. */
+/* The range or multirange kind (DB_PG_*RANGE, DB_PG_*MULTIRANGE) a type
+ * stack entry is, or 0. */
 static int stack_range(const db_value_t *slot)
 {
     int pg;
     pg = db_small_pg(slot->zone);
-    return (int)slot->u.basic.integer == DB_TEXT && db_pg_range(pg) ? pg : 0;
+    return (int)slot->u.basic.integer == DB_TEXT && db_pg_ranged(pg) ? pg : 0;
 }
 
 /* PostgreSQL's range operators and functions where an operand is a range
@@ -448,6 +450,13 @@ static db_status_t range_operator(db_stmt_t *stmt, db_program_t *program, db_ins
     left = stack_range(&x[0]);
     right = arity > 1 ? stack_range(&x[1]) : 0;
     kind = left ? left : right;
+    if (ins->op == OP_CONTRIB && arity == 1 && ((int)ins->value.u.basic.integer == CONTRIB_RANGE_AGG ||
+                                                (int)ins->value.u.basic.integer == CONTRIB_RANGE_INTERSECT_AGG)) {
+        /* range_agg's end: of array_agg's ranges or multiranges. */
+        kind = db_small_pg(x[0].zone);
+        if (db_pg_ranged(kind)) ins->value.zone = (short)kind;
+        return DB_OK;
+    }
     if (!kind) return DB_OK;
     code = 0;
     switch (ins->op) {
@@ -474,19 +483,31 @@ static db_status_t range_operator(db_stmt_t *stmt, db_program_t *program, db_ins
         break;
     case OP_LOWER: code = CONTRIB_RANGE_LOWER; break;
     case OP_UPPER: code = CONTRIB_RANGE_UPPER; break;
+    case OP_CARDINALITY: case OP_ELEMENT_AT: case OP_ELEMENT_OR_NULL:
+        /* A multirange's ranges, counted or the n-th (UNNEST's). */
+        if (!db_pg_multirange(left)) return DB_OK;
+        code = ins->op == OP_CARDINALITY ? CONTRIB_MULTIRANGE_COUNT : CONTRIB_MULTIRANGE_AT;
+        break;
     case OP_CONTRIB:
         code = (int)ins->value.u.basic.integer;
-        if (code < CONTRIB_RANGE_CONTAINS || code > CONTRIB_RANGE_UPPER_INF) return DB_OK;
+        if (code < CONTRIB_RANGE_CONTAINS || code > CONTRIB_RANGE_LAST ||
+            (code >= CONTRIB_INT4MULTIRANGE && code <= CONTRIB_TSTZMULTIRANGE))
+            return DB_OK;
         break;
     default:
         return DB_OK;
     }
-    if (code == CONTRIB_RANGE_LOWER || code == CONTRIB_RANGE_UPPER || code >= CONTRIB_RANGE_ISEMPTY) {
+    if (code == CONTRIB_MULTIRANGE_AT || (code == CONTRIB_RANGE_MERGE && arity == 2)) {
+        if (arity != 2 || !left) return DB_OK;
+    } else if (code == CONTRIB_RANGE_LOWER || code == CONTRIB_RANGE_UPPER || code >= CONTRIB_RANGE_ISEMPTY ||
+               (code == CONTRIB_RANGE_MERGE && arity == 1)) {
         if (arity != 1 || !left) return DB_OK;
     } else if (arity != 2) return DB_OK;
     /* The strings beside it are ranges of its kind, but an element's. */
     for (k = 0; k < arity; k++) {
-        if ((code == CONTRIB_RANGE_CONTAINS_ELEM && k == 1) || (code == CONTRIB_ELEM_CONTAINED && k == 0)) continue;
+        if ((code == CONTRIB_RANGE_CONTAINS_ELEM && k == 1) || (code == CONTRIB_ELEM_CONTAINED && k == 0) ||
+            (code == CONTRIB_MULTIRANGE_AT && k == 1))
+            continue;
         if ((int)x[k].u.basic.integer == DB_TEXT) {
             status = pg_literal(stmt, program, x[k].u.basic.text.size, kind);
             if (status != DB_OK) return status;

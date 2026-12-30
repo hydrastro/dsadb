@@ -3804,6 +3804,127 @@ def drop_dependents(dsadb, work):
     db.close()
 
 
+def multirange_types(dsadb, cli, work):
+    """int4multirange, int8multirange, nummultirange, datemultirange,
+    tsmultirange and tstzmultirange columns, casts and constructors hold
+    PostgreSQL's text ({range,...}, canonical: sorted, merged, no empty
+    ranges), compare as multiranges, take @>, <@, &&, <<, >>, &<, &>, -|-,
+    +, * and -, lower, upper and the other functions, range_merge,
+    multirange(), unnest, range_agg and range_intersect_agg as
+    PostgreSQL 17's do, and are kept by the log, a checkpoint and a
+    dump."""
+    def state(db, sql, code, text=None):
+        try:
+            db.execute(sql)
+            raise AssertionError(sql)
+        except dsadb.Error as e:
+            check(e.sqlstate, code, (sql, str(e)))
+            if text:
+                check(text in str(e), True, (sql, str(e)))
+    db = dsadb.connect()
+    q = db.execute
+    q("SET TIME ZONE 'UTC'")
+    for sql, want in [
+            ("SELECT '{[3,5), [1,3), empty, [7,9], (10,12)}'::int4multirange::text, '{}'::int4multirange::text, "
+             "'{ }'::int4multirange::text", [("{[1,5),[7,10),[11,12)}", "{}", "{}")]),
+            ("SELECT '  { [1.5,2.5) , [2,3) }  '::nummultirange::text, '{[1.10,2.200), [2.2,3)}'::nummultirange::text",
+             [("{[1.5,3)}", "{[1.10,3)}")]),
+            ("SELECT '{[\"2020-01-01 10:00\",\"2020-01-01 12:00\")}'::tsmultirange::text, "
+             "'{[2020-01-01,2020-01-05), [2020-01-05,2020-01-07)}'::datemultirange::text, "
+             "'{(,5), [10,)}'::int8multirange::text",
+             [('{["2020-01-01 10:00:00","2020-01-01 12:00:00")}', "{[2020-01-01,2020-01-07)}", "{(,5),[10,)}")]),
+            ("SELECT int4multirange()::text, int4multirange(int4range(1, 3), int4range(2, 6))::text, "
+             "multirange(int4range(1, 2))::text, '[1,5)'::int4range::int4multirange::text, "
+             "'empty'::int4range::int4multirange::text", [("{}", "{[1,6)}", "{[1,2)}", "{[1,5)}", "{}")]),
+            ("SELECT '{[1,3), [5,7)}'::int4multirange @> 2, '{[1,3), [5,7)}'::int4multirange @> 4, "
+             "'{[1,3), [5,7)}'::int4multirange @> '[5,6)'::int4range, "
+             "'{[1,3), [5,7)}'::int4multirange @> '{[1,2), [5,6)}'::int4multirange, "
+             "2 <@ '{[1,3)}'::int4multirange, '{[1,2)}'::int4multirange <@ '[0,3)'::int4range",
+             [(True, False, True, True, True, True)]),
+            ("SELECT '{[1,3), [5,7)}'::int4multirange && '[3,5)'::int4range, "
+             "'{[1,3)}'::int4multirange && '{[2,4)}'::int4multirange, "
+             "'{[1,3), [5,7)}'::int4multirange -|- '[3,5)'::int4range, "
+             "'{[1,3)}'::int4multirange << '{[5,7)}'::int4multirange, '{[5,7)}'::int4multirange >> '[1,3)'::int4range, "
+             "'{[1,3)}'::int4multirange &< '[2,7)'::int4range, '{[3,9)}'::int4multirange &> '[2,7)'::int4range",
+             [(False, True, False, True, True, True, True)]),
+            ("SELECT ('{[1,3)}'::int4multirange + '{[2,5), [8,9)}'::int4multirange)::text, "
+             "('{[1,6)}'::int4multirange * '{[2,3), [5,9)}'::int4multirange)::text, "
+             "('{[1,10)}'::int4multirange - '{[2,3), [5,6)}'::int4multirange)::text, "
+             "('{[1.5,2.5)}'::nummultirange - '{[2,2.25]}'::nummultirange)::text",
+             [("{[1,5),[8,9)}", "{[2,3),[5,6)}", "{[1,2),[3,5),[6,10)}", "{[1.5,2),(2.25,2.5)}")]),
+            ("SELECT lower('{[1,3), [5,7)}'::int4multirange), upper('{[1,3), [5,7)}'::int4multirange), "
+             "isempty('{}'::int4multirange), lower_inc('{[1,3)}'::int4multirange), "
+             "upper_inc('{[1,3)}'::nummultirange), lower_inf('{(,3)}'::int4multirange), "
+             "lower('{}'::int4multirange), range_merge('{[1,3), [5,7)}'::int4multirange)::text, "
+             "range_merge('{}'::int4multirange)::text",
+             [(1, 7, True, True, False, True, None, "[1,7)", "empty")]),
+            ("SELECT '{[1,3)}'::int4multirange = '{[1,2], [3,3)}'::int4multirange, "
+             "'{}'::int4multirange < '{[1,2)}'::int4multirange, "
+             "'{[1,3)}'::int4multirange < '{[1,3), [5,6)}'::int4multirange, "
+             "'{[1,3), [5,6)}'::int4multirange < '{[1,4)}'::int4multirange", [(True, True, True, True)]),
+            ("SELECT x::text, n FROM unnest('{[1,3), [5,7)}'::int4multirange) WITH ORDINALITY AS u(x, n)",
+             [("[1,3)", 1), ("[5,7)", 2)]),
+            ("SELECT pg_typeof(x) FROM unnest('{[1,3)}'::int4multirange) x", [("int4range",)]),
+            ("SELECT range_agg(r)::text, range_intersect_agg(r)::text FROM (VALUES ('[1,3)'::int4range), "
+             "('[2,5)'), (NULL), ('[2,9)')) v(r)", [("{[1,9)}", "[2,3)")]),
+            ("SELECT range_agg(r)::text FROM (VALUES ('[1,3)'::int4range)) v(r) WHERE false", [(None,)]),
+            ("SELECT pg_typeof('{}'::int4multirange), pg_typeof(range_agg('[1,2)'::numrange)), "
+             "pg_typeof('{}'::tstzmultirange)", [("int4multirange", "nummultirange", "tstzmultirange")]),
+            ("SELECT oid, typname, typtype FROM pg_type WHERE typname LIKE '%multirange' AND typtype = 'm' "
+             "ORDER BY oid",
+             [(4451, "int4multirange", "m"), (4532, "nummultirange", "m"), (4533, "tsmultirange", "m"),
+              (4534, "tstzmultirange", "m"), (4535, "datemultirange", "m"), (4536, "int8multirange", "m")])]:
+        case(db, sql, want)
+    for sql, code in [("SELECT '{[1,3)'::int4multirange", "22P02"), ("SELECT '[1,3)'::int4multirange", "22P02"),
+                      ("SELECT '{[1,3)} x'::int4multirange", "22P02"),
+                      ("SELECT '{[1,3) [5,7)}'::int4multirange", "22P02"),
+                      ("SELECT '{[1,3),}'::int4multirange", "22P02"), ("SELECT '{[3,1)}'::int4multirange", "22000"),
+                      ("SELECT '{[1,a)}'::int4multirange", "22P02"),
+                      ("SELECT int4multirange(int4range(1, 3), NULL)", "22004")]:
+        state(db, sql, code)
+    db.close()
+    path = os.path.join(work, "multirange_types")
+    db = dsadb.connect(live=path)
+    q = db.execute
+    q("SET TIME ZONE 'UTC'")
+    q("CREATE TABLE mt (id integer, m int4multirange, n nummultirange, z tstzmultirange, "
+      "EXCLUDE USING gist (m WITH &&))")
+    long_text = "{" + ",".join("[%d,%d)" % (g, g + 1) for g in range(2000, 2600, 3)) + "}"
+    q("INSERT INTO mt VALUES (1, '{[1,3), [2,7)}', '{[1.0,2.50)}', '{[2020-01-01 10:00+00,)}'), "
+      "(2, '{}', NULL, '{}'), (3, '{[1000,1001)}', '{(,1)}', NULL)")
+    q("INSERT INTO mt (id, m) VALUES (4, '%s')" % long_text)
+    state(db, "INSERT INTO mt (id, m) VALUES (5, '{[6,8)}')", "23P01", "mt_m_excl")
+    rows = [("SELECT id, m::text, n::text, z::text FROM mt WHERE id < 4 ORDER BY id",
+             [(1, "{[1,7)}", "{[1.0,2.50)}", '{["2020-01-01 10:00:00+00",)}'), (2, "{}", None, "{}"),
+              (3, "{[1000,1001)}", "{(,1)}", None)]),
+            ("SELECT length(m::text), m @> 2003, m @> 2002, m = %s FROM mt WHERE id = 4" % repr(long_text),
+             [(len(long_text), True, False, True)]),
+            ("SELECT id FROM mt WHERE m && '{[0,2), [999,1000]}'::int4multirange ORDER BY id", [(1,), (3,)])]
+    for sql, want in rows:
+        case(db, sql, want)
+    db.close()
+    db = dsadb.connect(live=path)
+    for sql, want in rows:
+        case(db, sql, want)
+    case(db, "CHECKPOINT", [])
+    db.close()
+    db = dsadb.connect(live=path)
+    for sql, want in rows:
+        case(db, sql, want)
+    db.close()
+    out = subprocess.run([cli, path, "--dump"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    check(out.returncode, 0, out.stderr)
+    restored = os.path.join(work, "multirange_types_restored")
+    load_out = subprocess.run([cli, restored], input=out.stdout, capture_output=True, text=True)
+    check(load_out.returncode, 0, load_out.stdout + load_out.stderr)
+    db = dsadb.connect(live=restored)
+    db.execute("SET TIME ZONE 'UTC'")
+    for sql, want in rows:
+        case(db, sql, want)
+    state(db, "INSERT INTO mt (id, m) VALUES (5, '{[6,8)}')", "23P01", "mt_m_excl")
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
@@ -3832,6 +3953,7 @@ def main():
         integer_input(dsadb)
         text_kept_types(dsadb)
         range_types(dsadb)
+        multirange_types(dsadb, cli, work)
         type_names(dsadb)
         recursive_reads(dsadb)
         computed_defaults(dsadb, work)

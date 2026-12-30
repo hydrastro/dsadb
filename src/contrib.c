@@ -69,7 +69,7 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {"isempty", CONTRIB_RANGE_ISEMPTY, 1, 1, DB_BOOLEAN}, {"lower_inc", CONTRIB_RANGE_LOWER_INC, 1, 1, DB_BOOLEAN},
     {"upper_inc", CONTRIB_RANGE_UPPER_INC, 1, 1, DB_BOOLEAN},
     {"lower_inf", CONTRIB_RANGE_LOWER_INF, 1, 1, DB_BOOLEAN},
-    {"upper_inf", CONTRIB_RANGE_UPPER_INF, 1, 1, DB_BOOLEAN}, {"range_merge", CONTRIB_RANGE_MERGE, 2, 2, DB_TEXT},
+    {"upper_inf", CONTRIB_RANGE_UPPER_INF, 1, 1, DB_BOOLEAN}, {"range_merge", CONTRIB_RANGE_MERGE, 1, 2, DB_TEXT},
     {" range @>", CONTRIB_RANGE_CONTAINS, 2, 2, DB_BOOLEAN}, {" range <@", CONTRIB_RANGE_CONTAINED, 2, 2, DB_BOOLEAN},
     {" range @> element", CONTRIB_RANGE_CONTAINS_ELEM, 2, 2, DB_BOOLEAN},
     {" element <@ range", CONTRIB_ELEM_CONTAINED, 2, 2, DB_BOOLEAN},
@@ -78,7 +78,17 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {" range &>", CONTRIB_RANGE_OVERRIGHT, 2, 2, DB_BOOLEAN},
     {" range -|-", CONTRIB_RANGE_ADJACENT, 2, 2, DB_BOOLEAN}, {" range +", CONTRIB_RANGE_UNION, 2, 2, DB_TEXT},
     {" range *", CONTRIB_RANGE_INTERSECT, 2, 2, DB_TEXT}, {" range -", CONTRIB_RANGE_MINUS, 2, 2, DB_TEXT},
-    {" range lower", CONTRIB_RANGE_LOWER, 1, 1, DB_TEXT}, {" range upper", CONTRIB_RANGE_UPPER, 1, 1, DB_TEXT}
+    {" range lower", CONTRIB_RANGE_LOWER, 1, 1, DB_TEXT}, {" range upper", CONTRIB_RANGE_UPPER, 1, 1, DB_TEXT},
+    {"int4multirange", CONTRIB_INT4MULTIRANGE, 0, 64, DB_TEXT},
+    {"int8multirange", CONTRIB_INT8MULTIRANGE, 0, 64, DB_TEXT},
+    {"nummultirange", CONTRIB_NUMMULTIRANGE, 0, 64, DB_TEXT},
+    {"datemultirange", CONTRIB_DATEMULTIRANGE, 0, 64, DB_TEXT},
+    {"tsmultirange", CONTRIB_TSMULTIRANGE, 0, 64, DB_TEXT},
+    {"tstzmultirange", CONTRIB_TSTZMULTIRANGE, 0, 64, DB_TEXT},
+    {"multirange", CONTRIB_MULTIRANGE, 1, 1, DB_TEXT}, {" range_agg", CONTRIB_RANGE_AGG, 1, 1, DB_TEXT},
+    {" range_intersect_agg", CONTRIB_RANGE_INTERSECT_AGG, 1, 1, DB_TEXT},
+    {" multirange count", CONTRIB_MULTIRANGE_COUNT, 1, 1, DB_INTEGER},
+    {" multirange at", CONTRIB_MULTIRANGE_AT, 2, 2, DB_TEXT}
 };
 
 #define FUNCTION_COUNT (sizeof(functions) / sizeof(functions[0]))
@@ -134,10 +144,30 @@ int db_contrib_small(int code, const db_value_t *args, size_t count)
         pg = DB_PG_INT4RANGE + (code - CONTRIB_INT4RANGE);
         break;
     case CONTRIB_RANGE_UNION: case CONTRIB_RANGE_INTERSECT: case CONTRIB_RANGE_MINUS: case CONTRIB_RANGE_MERGE:
-        /* Its operands' range. */
+        /* Its operands' range, their multirange where one is; a merge is
+         * a range. */
+        {
+            int first, second;
+            first = count ? db_small_pg(args[0].zone) : 0;
+            second = count > 1 ? db_small_pg(args[1].zone) : 0;
+            pg = db_pg_ranged(first) ? first : second;
+            if (!db_pg_ranged(pg)) return DB_SMALL_NO;
+            pg = db_range_of(pg);
+            if (code != CONTRIB_RANGE_MERGE && (db_pg_multirange(first) || db_pg_multirange(second)))
+                pg = db_multirange_of(pg);
+        }
+        break;
+    case CONTRIB_INT4MULTIRANGE: case CONTRIB_INT8MULTIRANGE: case CONTRIB_NUMMULTIRANGE:
+    case CONTRIB_DATEMULTIRANGE: case CONTRIB_TSMULTIRANGE: case CONTRIB_TSTZMULTIRANGE:
+        pg = DB_PG_INT4MULTIRANGE + (code - CONTRIB_INT4MULTIRANGE);
+        break;
+    case CONTRIB_MULTIRANGE: case CONTRIB_RANGE_AGG: case CONTRIB_RANGE_INTERSECT_AGG: case CONTRIB_MULTIRANGE_AT:
+        /* Of its operand's (or its array's) range: a multirange, but the
+         * n-th range and the intersection of ranges. */
         pg = count ? db_small_pg(args[0].zone) : 0;
-        if (!db_pg_range(pg) && count > 1) pg = db_small_pg(args[1].zone);
-        if (!db_pg_range(pg)) return DB_SMALL_NO;
+        if (!db_pg_ranged(pg)) return DB_SMALL_NO;
+        if (code == CONTRIB_MULTIRANGE_AT) pg = db_range_of(pg);
+        else if (code != CONTRIB_RANGE_INTERSECT_AGG) pg = db_multirange_of(db_range_of(pg));
         break;
     default: return DB_SMALL_NO;
     }
@@ -153,12 +183,12 @@ db_status_t db_contrib_type(db_t *db, int code, const db_value_t *args, size_t c
     for (i = 0; i < FUNCTION_COUNT && functions[i].code != code; i++) continue;
     if (i == FUNCTION_COUNT) return db_fail(db, DB_ERROR, offset, "unknown contrib function");
     *out = functions[i].type;
-    if (code >= CONTRIB_INT4RANGE && code <= CONTRIB_RANGE_UPPER_INF) {
+    if (code >= CONTRIB_INT4RANGE && code <= CONTRIB_RANGE_LAST) {
         /* Ranges: their bounds' types, lower and upper a bound's; the
          * values themselves are checked as they are read. */
         if ((code == CONTRIB_RANGE_LOWER || code == CONTRIB_RANGE_UPPER) && count &&
-            db_pg_range(db_small_pg(args[0].zone)))
-            *out = db_range_subtype(db_small_pg(args[0].zone));
+            db_pg_ranged(db_small_pg(args[0].zone)))
+            *out = db_range_subtype(db_range_of(db_small_pg(args[0].zone)));
         return DB_OK;
     }
     for (i = 0; i < count; i++) {
@@ -1003,7 +1033,7 @@ db_status_t db_contrib_call(db_stmt_t *s, const db_instruction_t *ins, const db_
         };
         return text_result(s, fixed[code - CONTRIB_UUID_NIL], out);
     }
-    if (code >= CONTRIB_INT4RANGE && code <= CONTRIB_RANGE_UPPER_INF) return db_range_function(s, code, ins, args, out);
+    if (code >= CONTRIB_INT4RANGE && code <= CONTRIB_RANGE_LAST) return db_range_function(s, code, ins, args, out);
     /* The rest are strict: NULL for a NULL argument. */
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
     if (code >= CONTRIB_INET_IN && code <= CONTRIB_MACADDR8_IN)

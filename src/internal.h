@@ -360,14 +360,23 @@ enum {
     DB_PG_NONE, DB_PG_UUID, DB_PG_JSON, DB_PG_INET, DB_PG_CIDR, DB_PG_MACADDR, DB_PG_MACADDR8,
     /* The built-in ranges (range.c), canonical where discrete. */
     DB_PG_INT4RANGE, DB_PG_INT8RANGE, DB_PG_NUMRANGE, DB_PG_DATERANGE, DB_PG_TSRANGE, DB_PG_TSTZRANGE,
+    /* Their multiranges (range.c): {range, ...}, the ranges sorted, none
+     * empty, none overlapping or meeting another. */
+    DB_PG_INT4MULTIRANGE, DB_PG_INT8MULTIRANGE, DB_PG_NUMMULTIRANGE, DB_PG_DATEMULTIRANGE, DB_PG_TSMULTIRANGE,
+    DB_PG_TSTZMULTIRANGE,
     DB_PG_TYPES
 };
 #define db_pg_range(pg) ((pg) >= DB_PG_INT4RANGE && (pg) <= DB_PG_TSTZRANGE)
+#define db_pg_multirange(pg) ((pg) >= DB_PG_INT4MULTIRANGE && (pg) <= DB_PG_TSTZMULTIRANGE)
+#define db_pg_ranged(pg) (db_pg_range(pg) || db_pg_multirange(pg))
+/* A range kind's multirange, and a multirange's (or a range's) range. */
+#define db_multirange_of(kind) ((kind) + DB_PG_INT4MULTIRANGE - DB_PG_INT4RANGE)
+#define db_range_of(pg) (db_pg_multirange(pg) ? (pg) - (DB_PG_INT4MULTIRANGE - DB_PG_INT4RANGE) : (pg))
 /* The longest normal form: a range of two numbers of the most digits. */
 #define DB_PG_TEXT 160
 /* A range compares and hashes as a range, its text under a collation of
  * its own, hidden from the catalogs: DB_COLLATE_RANGE + 1 for int4range
- * and so on (string.c). */
+ * and so on, then the multiranges' (string.c). */
 #define DB_COLLATE_RANGE 0x40
 #define db_range_collation(pg) (DB_COLLATE_RANGE + 1 + (pg) - DB_PG_INT4RANGE)
 #define db_collation_visible(collation) ((collation) > 0 && ((collation) & 0x7F) < DB_COLLATE_RANGE)
@@ -376,6 +385,8 @@ enum {
 db_status_t db_range_normal(db_t *db, int kind, const db_text_t *in, size_t offset, char out[DB_PG_TEXT],
                             size_t *size);
 int db_range_compare(int kind, const db_value_t *a, const db_value_t *b);
+/* A multirange's text in its normal form, *out owned (db_alloc). */
+db_status_t db_multirange_normal(db_t *db, int kind, const db_text_t *in, size_t offset, char **out, size_t *size);
 /* Whether two ranges' texts overlap (&&, op DB_EXCLUDE_OVERLAP) or meet
  * (-|-, DB_EXCLUDE_ADJACENT); 0 for a NULL or a text that is none. */
 int db_range_relation(int kind, int op, const db_value_t *a, const db_value_t *b);
@@ -388,9 +399,11 @@ const char *db_range_subtype_name(int kind);
 
 /* Checks text as the type's input does (22P02, at offset) and writes its
  * normal form to out, *size its bytes; when the text is its own normal
- * form (json's always is), out is left and *size is DB_NONE. */
+ * form (json's always is), out is left and *size is DB_NONE. A normal
+ * form longer than out (a multirange's) is written to *grown instead,
+ * which the caller frees (db_free); grown NULL refuses it (54000). */
 db_status_t db_pg_normal(db_t *db, int pg_type, const db_text_t *in, size_t offset, char out[DB_PG_TEXT],
-                         size_t *size);
+                         size_t *size, char **grown);
 /* The type's name, as pg_typeof writes it. */
 const char *db_pg_type_name(int pg_type);
 /* Whether text is one JSON value as PostgreSQL's json input reads it:
@@ -4376,8 +4389,16 @@ enum {
     CONTRIB_RANGE_OVERLEFT, CONTRIB_RANGE_OVERRIGHT, CONTRIB_RANGE_ADJACENT, CONTRIB_RANGE_UNION,
     CONTRIB_RANGE_INTERSECT, CONTRIB_RANGE_MINUS, CONTRIB_RANGE_MERGE, CONTRIB_RANGE_LOWER, CONTRIB_RANGE_UPPER,
     CONTRIB_RANGE_ISEMPTY, CONTRIB_RANGE_LOWER_INC, CONTRIB_RANGE_UPPER_INC, CONTRIB_RANGE_LOWER_INF,
-    CONTRIB_RANGE_UPPER_INF
+    CONTRIB_RANGE_UPPER_INF,
+    /* Multiranges: the constructors (of any number of ranges) in
+     * DB_PG_*MULTIRANGE's order, multirange(range), range_agg's and
+     * range_intersect_agg's ends (of array_agg's array), and CARDINALITY
+     * and the n-th element of a multirange, its ranges' (UNNEST's). */
+    CONTRIB_INT4MULTIRANGE, CONTRIB_INT8MULTIRANGE, CONTRIB_NUMMULTIRANGE, CONTRIB_DATEMULTIRANGE,
+    CONTRIB_TSMULTIRANGE, CONTRIB_TSTZMULTIRANGE, CONTRIB_MULTIRANGE, CONTRIB_RANGE_AGG, CONTRIB_RANGE_INTERSECT_AGG,
+    CONTRIB_MULTIRANGE_COUNT, CONTRIB_MULTIRANGE_AT
 };
+#define CONTRIB_RANGE_LAST CONTRIB_MULTIRANGE_AT
 int db_contrib_function(const char *name, size_t args);
 int db_contrib_named(const char *name);
 int db_contrib_volatile(int code);

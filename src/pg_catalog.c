@@ -49,6 +49,12 @@ static const pg_type_t types[] = {
     {3908, "tsrange", "tsrange", -1, 'R', 3909, 0}, {3910, "tstzrange", "tstzrange", -1, 'R', 3911, 0},
     {3912, "daterange", "daterange", -1, 'R', 3913, 0}, {3926, "int8range", "int8range", -1, 'R', 3927, 0},
     {3615, "tsquery", "tsquery", -1, 'U', 3645, 0}, {3802, "jsonb", "jsonb", -1, 'U', 3807, 0},
+    {4451, "int4multirange", "int4multirange", -1, 'R', 6150, 0},
+    {4532, "nummultirange", "nummultirange", -1, 'R', 6151, 0},
+    {4533, "tsmultirange", "tsmultirange", -1, 'R', 6152, 0},
+    {4534, "tstzmultirange", "tstzmultirange", -1, 'R', 6153, 0},
+    {4535, "datemultirange", "datemultirange", -1, 'R', 6155, 0},
+    {4536, "int8multirange", "int8multirange", -1, 'R', 6157, 0},
     {4089, "regnamespace", "regnamespace", 4, 'N', 4090, 0},
     {199, "_json", NULL, -1, 'A', 0, 114}, {651, "_cidr", NULL, -1, 'A', 0, 650},
     {775, "_macaddr8", NULL, -1, 'A', 0, 774}, {1040, "_macaddr", NULL, -1, 'A', 0, 829},
@@ -66,8 +72,14 @@ static const pg_type_t types[] = {
     {3807, "_jsonb", NULL, -1, 'A', 0, 3802}, {3905, "_int4range", NULL, -1, 'A', 0, 3904},
     {3907, "_numrange", NULL, -1, 'A', 0, 3906}, {3909, "_tsrange", NULL, -1, 'A', 0, 3908},
     {3911, "_tstzrange", NULL, -1, 'A', 0, 3910}, {3913, "_daterange", NULL, -1, 'A', 0, 3912},
-    {3927, "_int8range", NULL, -1, 'A', 0, 3926}
+    {3927, "_int8range", NULL, -1, 'A', 0, 3926}, {6150, "_int4multirange", NULL, -1, 'A', 0, 4451},
+    {6151, "_nummultirange", NULL, -1, 'A', 0, 4532}, {6152, "_tsmultirange", NULL, -1, 'A', 0, 4533},
+    {6153, "_tstzmultirange", NULL, -1, 'A', 0, 4534}, {6155, "_datemultirange", NULL, -1, 'A', 0, 4535},
+    {6157, "_int8multirange", NULL, -1, 'A', 0, 4536}
 };
+
+/* A multirange's entry: a range category's, typtype m. */
+#define MULTIRANGE_TYPE(t) ((t)->category == 'R' && (t)->oid >= 4451 && (t)->oid <= 4536)
 #define TYPE_COUNT (sizeof(types) / sizeof(types[0]))
 
 /* A type's input and output functions, by PostgreSQL's names: array_in
@@ -86,8 +98,8 @@ static void type_io(const pg_type_t *t, char in[80], char out[80])
         return;
     }
     if (t->category == 'R') {
-        strcpy(in, "range_in");
-        strcpy(out, "range_out");
+        strcpy(in, MULTIRANGE_TYPE(t) ? "multirange_in" : "range_in");
+        strcpy(out, MULTIRANGE_TYPE(t) ? "multirange_out" : "range_out");
         return;
     }
     for (i = 0; i < sizeof(underscored) / sizeof(underscored[0]); i++)
@@ -151,7 +163,7 @@ long db_pg_type_oid(const db_column_t *c, long *typmod)
     case DB_TEXT:
         if (c->pg_type) {
             static const long oids[DB_PG_TYPES] = {25, 2950, 114, 869, 650, 829, 774, 3904, 3926, 3906, 3912,
-                                                   3908, 3910};
+                                                   3908, 3910, 4451, 4536, 4532, 4535, 4533, 4534};
             oid = c->pg_type < DB_PG_TYPES ? oids[c->pg_type] : 25;
         } else if (c->fixed_char) {
             oid = 1042;
@@ -1545,7 +1557,7 @@ static db_status_t type_rows(db_t *db, db_table_t *view)
         v[3] = integer(10);
         v[4] = integer(t->length);
         v[5] = boolean(t->length > 0 && t->length <= 8);
-        v[6] = text(t->category == 'P' ? "p" : t->category == 'R' ? "r" : "b");
+        v[6] = text(t->category == 'P' ? "p" : MULTIRANGE_TYPE(t) ? "m" : t->category == 'R' ? "r" : "b");
         v[7] = text(t->category == 'Z' ? "Z" : t->category == 'A' ? "A" : t->category == 'B' ? "B" :
                     t->category == 'N' ? "N" : t->category == 'S' ? "S" : t->category == 'D' ? "D" :
                     t->category == 'T' ? "T" : t->category == 'P' ? "P" : t->category == 'X' ? "X" :
@@ -3658,7 +3670,8 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
 int db_pg_regproc_known(db_t *db, const char *name)
 {
     static const char *const more[] = { "array_in", "array_out", "record_in", "record_out", "enum_in",
-                                         "enum_out", "domain_in", "range_in", "range_out" };
+                                         "enum_out", "domain_in", "range_in", "range_out", "multirange_in",
+                                         "multirange_out" };
     char in[80], out[80];
     size_t i, cursor;
     const void *key;

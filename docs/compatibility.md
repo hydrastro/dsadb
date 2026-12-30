@@ -397,9 +397,10 @@ The built-in [range types](sql.md#range-types) give PostgreSQL's text,
 order, operators and functions. A `tstzrange` keeps its bounds in the
 time zone of the session that wrote them, where PostgreSQL shows them in
 the reading session's; dates, timestamps and numbers have no infinite
-values here, so neither do their ranges' bounds; multiranges,
-`range_agg` and `CREATE TYPE ... AS RANGE` are not there yet. `min` and
-`max` of ranges work, where PostgreSQL 17 has none.
+values here, so neither do their ranges' bounds; `CREATE TYPE ... AS
+RANGE` is not there yet. `min` and `max` of ranges work, where
+PostgreSQL 17 has none, and a multirange's `+`, `*` and `-` take a
+range beside it, where PostgreSQL's take only multiranges (42883).
 [Exclusion constraints](sql.md#exclusion-constraints) take columns with
 `=`, `<>`, `&&` and `-|-`, not expressions, a `WHERE` clause or
 `DEFERRABLE`, and are checked with a pass over the table where

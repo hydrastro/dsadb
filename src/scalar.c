@@ -1560,7 +1560,10 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
             static const char *const pg_arrays[DB_PG_TYPES] = {"text[]", "uuid[]", "json[]", "inet[]", "cidr[]",
                                                                "macaddr[]", "macaddr8[]", "int4range[]",
                                                                "int8range[]", "numrange[]", "daterange[]",
-                                                               "tsrange[]", "tstzrange[]"};
+                                                               "tsrange[]", "tstzrange[]", "int4multirange[]",
+                                                               "int8multirange[]", "nummultirange[]",
+                                                               "datemultirange[]", "tsmultirange[]",
+                                                               "tstzmultirange[]"};
             out->u.basic.text.data = db_is_collection(type) ? pg_arrays[db_small_pg(ins->value.zone)] :
                                      db_pg_type_name(db_small_pg(ins->value.zone));
         }
@@ -2084,16 +2087,43 @@ bad_boolean:
         if (ins->value.u.cast.pg_type) {
             /* To a PostgreSQL type kept as text: checked and written. */
             db_status_t status;
-            char normal[DB_PG_TEXT];
-            status = db_pg_normal(db, ins->value.u.cast.pg_type, &out->u.basic.text, ins->offset, normal, &len);
+            char normal[DB_PG_TEXT], *grown, *wrapped;
+            int pg;
+            pg = ins->value.u.cast.pg_type;
+            wrapped = NULL;
+            if (db_pg_range(pg) && db_collation_tag(args) &&
+                db_pg_multirange(DB_PG_INT4RANGE + (db_collation_tag(args) & 0x7F) - DB_COLLATE_RANGE - 1)) {
+                char message[120];
+                sprintf(message, "cannot cast type %s to %s",
+                        db_pg_type_name(DB_PG_INT4RANGE + (db_collation_tag(args) & 0x7F) - DB_COLLATE_RANGE - 1),
+                        db_pg_type_name(pg));
+                return db_fail_state(db, "42846", DB_TYPE, ins->offset, message);
+            }
+            if (db_pg_multirange(pg) && (db_collation_tag(args) & 0x7F) == db_range_collation(db_range_of(pg))) {
+                /* A range to its multirange: the one range, or none. */
+                wrapped = (char *)db_text_alloc(stmt, out->u.basic.text.size + 3);
+                if (!wrapped) return db_alloc_error(db);
+                len = 0;
+                wrapped[len++] = '{';
+                if (out->u.basic.text.size != 5 || memcmp(out->u.basic.text.data, "empty", 5)) {
+                    memcpy(wrapped + len, out->u.basic.text.data, out->u.basic.text.size);
+                    len += out->u.basic.text.size;
+                }
+                wrapped[len++] = '}';
+                wrapped[len] = '\0';
+                out->u.basic.text.data = wrapped;
+                out->u.basic.text.size = len;
+            }
+            status = db_pg_normal(db, pg, &out->u.basic.text, ins->offset, normal, &len, &grown);
             if (status != DB_OK) return status;
             /* A range compares as one, under its own collation. */
-            if (db_pg_range(ins->value.u.cast.pg_type))
-                out->zone = (short)(DB_COLLATE_TAG | db_range_collation(ins->value.u.cast.pg_type));
+            if (db_pg_ranged(pg)) out->zone = (short)(DB_COLLATE_TAG | db_range_collation(pg));
             if (len == DB_NONE) return DB_OK;
             copy = (char *)db_text_alloc(stmt, len + 1);
-            if (!copy) return db_alloc_error(db);
-            memcpy(copy, normal, len + 1);
+            if (!copy) { db_free(db, grown); return db_alloc_error(db); }
+            memcpy(copy, grown ? grown : normal, len);
+            copy[len] = '\0';
+            db_free(db, grown);
             out->u.basic.text.data = copy;
             out->u.basic.text.size = len;
             return DB_OK;

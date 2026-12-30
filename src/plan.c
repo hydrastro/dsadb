@@ -2073,16 +2073,17 @@ static db_status_t match_truth(db_stmt_t *s, db_expr_t *e)
 static db_status_t pg_operand(db_stmt_t *s, const db_expr_t *column, db_expr_t *value)
 {
     const db_column_t *c;
-    char normal[DB_PG_TEXT], *kept;
+    char normal[DB_PG_TEXT], *kept, *grown;
     size_t n;
     db_status_t status;
     if (column->op != OP_COLUMN || value->op != OP_LITERAL || !value->untyped || value->value.type != DB_TEXT)
         return DB_OK;
     c = db_slot_column(s, column->index);
     if (!c || c->type != DB_TEXT || !c->pg_type || c->pg_type == DB_PG_JSON) return DB_OK;
-    status = db_pg_normal(s->db, c->pg_type, &value->value.u.basic.text, value->offset, normal, &n);
+    status = db_pg_normal(s->db, c->pg_type, &value->value.u.basic.text, value->offset, normal, &n, &grown);
     if (status != DB_OK || n == DB_NONE) return status;
-    kept = db_arena_copy(s, normal, n);
+    kept = db_arena_copy(s, grown ? grown : normal, n);
+    db_free(s->db, grown);
     if (!kept) return db_alloc_error(s->db);
     kept[n] = '\0';
     value->value.u.basic.text.data = kept;
@@ -6586,7 +6587,7 @@ static db_status_t exclusion_columns(db_stmt_t *s, const db_unique_def_t *u, ds_
     for (j = 0; u->exclusion && j < u->count; j++) {
         if (u->exclude[j] != DB_EXCLUDE_OVERLAP && u->exclude[j] != DB_EXCLUDE_ADJACENT) continue;
         c = (const db_column_t *)ds_vec_at(columns, u->index[j]);
-        if (c->type == DB_TEXT && db_pg_range(c->pg_type)) continue;
+        if (c->type == DB_TEXT && db_pg_ranged(c->pg_type)) continue;
         sprintf(message, "operator %s does not exist for column \"%.63s\"",
                 u->exclude[j] == DB_EXCLUDE_OVERLAP ? "&&" : "-|-", c->name);
         return db_fail_state(s->db, "42883", DB_TYPE, u->offset, message);

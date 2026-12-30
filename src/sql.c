@@ -846,6 +846,7 @@ int db_sql_same_text(const char *a, size_t an, const char *b, size_t bn)
 }
 
 static int followed_by(const parser_t *p, enum token_kind token, const char *word);
+static db_expr_t *range_end(parser_t *p, db_expr_t *agg);
 
 /* Whether n bytes of text are a lower-case word, case ignored. */
 static int text_is_word(const char *text, size_t n, const char *word)
@@ -869,12 +870,19 @@ static int keyword(const parser_t *p, const char *word)
     return 1;
 }
 
-/* The built-in range type the keyword names (DB_PG_*RANGE), or 0. */
+/* The built-in range or multirange type the keyword names (DB_PG_*RANGE,
+ * DB_PG_*MULTIRANGE), or 0. */
 static int range_type(const parser_t *p)
 {
-    return keyword(p, "int4range") ? DB_PG_INT4RANGE : keyword(p, "int8range") ? DB_PG_INT8RANGE :
+    int kind;
+    kind = keyword(p, "int4range") ? DB_PG_INT4RANGE : keyword(p, "int8range") ? DB_PG_INT8RANGE :
            keyword(p, "numrange") ? DB_PG_NUMRANGE : keyword(p, "daterange") ? DB_PG_DATERANGE :
            keyword(p, "tsrange") ? DB_PG_TSRANGE : keyword(p, "tstzrange") ? DB_PG_TSTZRANGE : 0;
+    if (kind) return kind;
+    kind = keyword(p, "int4multirange") ? DB_PG_INT4MULTIRANGE : keyword(p, "int8multirange") ? DB_PG_INT8MULTIRANGE :
+           keyword(p, "nummultirange") ? DB_PG_NUMMULTIRANGE : keyword(p, "datemultirange") ? DB_PG_DATEMULTIRANGE :
+           keyword(p, "tsmultirange") ? DB_PG_TSMULTIRANGE : keyword(p, "tstzmultirange") ? DB_PG_TSTZMULTIRANGE : 0;
+    return kind;
 }
 
 static int take_keyword(parser_t *p, const char *word)
@@ -5895,6 +5903,10 @@ static db_expr_t *prefix(parser_t *p)
             else if (!strcmp(expr->name, "percentile_disc")) expr->aggregate = AGG_PERCENTILE_DISC;
             else if (!strcmp(expr->name, "mode")) expr->aggregate = AGG_MODE;
             else if (!strcmp(expr->name, "array_agg")) expr->aggregate = AGG_ARRAY_AGG;
+            /* range_agg and range_intersect_agg: array_agg's array, which
+             * range.c's end makes one multirange or range (range_end). */
+            else if (!strcmp(expr->name, "range_agg") || !strcmp(expr->name, "range_intersect_agg"))
+                expr->aggregate = AGG_ARRAY_AGG;
             /* json_agg and json_object_agg: their jsonb twins. */
             else if (!strcmp(expr->name, "jsonb_agg") || !strcmp(expr->name, "json_agg"))
                 expr->aggregate = AGG_JSONB_AGG;
@@ -5910,6 +5922,9 @@ static db_expr_t *prefix(parser_t *p)
             advance(p);
             if (DB_ORDERED_AGGREGATE(expr->aggregate)) {
                 ordered_aggregate(p, expr);
+                if (p->status == DB_OK &&
+                    (!strcmp(expr->name, "range_agg") || !strcmp(expr->name, "range_intersect_agg")))
+                    return range_end(p, expr);
                 return p->status == DB_OK ? expr : NULL;
             }
             if (expr->aggregate == AGG_COUNT && p->token == TK_STAR) advance(p);
@@ -5948,6 +5963,21 @@ static db_expr_t *prefix(parser_t *p)
         }
     } else parse_fail(p, DB_SYNTAX, "expected expression");
     return expr;
+}
+
+/* range_agg's or range_intersect_agg's end over its array_agg: range.c's
+ * multirange of the ranges, or their intersection. */
+static db_expr_t *range_end(parser_t *p, db_expr_t *agg)
+{
+    db_expr_t *end;
+    end = node(p, OP_CONTRIB, agg->offset);
+    if (!end) return NULL;
+    end->name = agg->name;
+    end->left = agg;
+    end->index = 1;
+    db_value_clear(&end->value);
+    end->value.u.basic.integer = strcmp(agg->name, "range_agg") ? CONTRIB_RANGE_INTERSECT_AGG : CONTRIB_RANGE_AGG;
+    return end;
 }
 
 /* NFC, NFD, NFKC or NFKD: 0 to 3, or -1. */

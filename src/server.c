@@ -1889,7 +1889,8 @@ static int text_oid(unsigned long oid)
 {
     return oid == 0 || oid == 25 || oid == 1043 || oid == 1042 || oid == 19 || oid == 705 || oid == 114 ||
            oid == 3802 || oid == 2950 || oid == 869 || oid == 650 || oid == 829 || oid == 774 || oid == 3904 ||
-           oid == 3926 || oid == 3906 || oid == 3912 || oid == 3908 || oid == 3910;
+           oid == 3926 || oid == 3906 || oid == 3912 || oid == 3908 || oid == 3910 || (oid >= 4451 && oid <= 4536 &&
+           (oid == 4451 || oid >= 4532));
 }
 
 /* The type of $n that Parse did not declare: that of its first ?, as the
@@ -2045,6 +2046,53 @@ static char *range_text(unsigned long oid, const unsigned char *data, long lengt
     return t;
 }
 
+/* A binary multirange's text (malloc'd), PostgreSQL's multirange_recv
+ * read: a count, then each range's length and range_recv form. */
+static char *multirange_text(unsigned long oid, const unsigned char *data, long length, int *bad)
+{
+    static const unsigned long multis[] = {4451, 4536, 4532, 4535, 4533, 4534};
+    static const unsigned long ranges[] = {3904, 3926, 3906, 3912, 3908, 3910};
+    char *t, *part, *grown;
+    size_t o, room, k;
+    long count, at, size, i;
+    *bad = 1;
+    for (k = 0; k < 6 && multis[k] != oid; k++) {}
+    if (k == 6 || length < 4) return NULL;
+    count = get_int32_signed(data);
+    if (count < 0) return NULL;
+    room = 64;
+    t = (char *)malloc(room);
+    if (!t) { *bad = 0; return NULL; }
+    o = 0;
+    t[o++] = '{';
+    at = 4;
+    for (i = 0; i < count; i++) {
+        if (at + 4 > length) { free(t); return NULL; }
+        size = get_int32_signed(data + at);
+        at += 4;
+        if (size < 0 || at + size > length) { free(t); return NULL; }
+        part = range_text(ranges[k], data + at, size, bad);
+        if (!part) { free(t); return NULL; }
+        at += size;
+        if (o + strlen(part) + 3 > room) {
+            room = 2 * (o + strlen(part) + 3);
+            grown = (char *)malloc(room);
+            if (!grown) { free(part); free(t); *bad = 0; return NULL; }
+            memcpy(grown, t, o);
+            free(t);
+            t = grown;
+        }
+        if (i) t[o++] = ',';
+        memcpy(t + o, part, strlen(part));
+        o += strlen(part);
+        free(part);
+    }
+    t[o++] = '}';
+    t[o] = '\0';
+    if (at != length) { free(t); return NULL; }
+    return t;
+}
+
 static db_status_t bind_one(db_stmt_t *stmt, size_t index, unsigned long oid, int format, const unsigned char *data,
                             long length)
 {
@@ -2126,12 +2174,14 @@ static db_status_t bind_one(db_stmt_t *stmt, size_t index, unsigned long oid, in
             free(t);
             return status;
         }
-        case 3904: case 3926: case 3906: case 3912: case 3908: case 3910: {
-            /* A range's binary form: its text, the parameter's type to read. */
+        case 3904: case 3926: case 3906: case 3912: case 3908: case 3910:
+        case 4451: case 4536: case 4532: case 4535: case 4533: case 4534: {
+            /* A range's or multirange's binary form: its text, the
+             * parameter's type to read. */
             char *t;
             db_status_t status;
             int bad;
-            t = range_text(oid, data, length, &bad);
+            t = oid >= 4451 ? multirange_text(oid, data, length, &bad) : range_text(oid, data, length, &bad);
             if (!t) return bad ? DB_TYPE : DB_NOMEM;
             status = db_bind_text(stmt, index, t, strlen(t));
             free(t);
@@ -2250,6 +2300,9 @@ static const unsigned long text_types[] = {2950, 869, 650, 829, 774};
  * its subtype's in range_subtypes. */
 #define WIDTH_RANGE 32
 static const unsigned long range_types[] = {3904, 3926, 3906, 3912, 3908, 3910};
+/* ... and for a multirange WIDTH_MULTIRANGE and the place of its range. */
+#define WIDTH_MULTIRANGE 48
+static const unsigned long multirange_types[] = {4451, 4536, 4532, 4535, 4533, 4534};
 static const int range_subtypes[] = {DB_INTEGER, DB_BIGINT, DB_DECIMAL, DB_DATE, DB_TIMESTAMP, DB_TIMESTAMP_TZ};
 static void integer_widths(db_stmt_t *stmt, unsigned char *widths, size_t count)
 {
@@ -2266,8 +2319,10 @@ static void integer_widths(db_stmt_t *stmt, unsigned char *widths, size_t count)
         oid = describe_column(stmt, i, &size, &typmod);
         for (k = 0; k < sizeof(text_types) / sizeof(text_types[0]); k++)
             if (text_types[k] == oid) widths[i] = (unsigned char)(WIDTH_PG + k);
-        for (k = 0; k < sizeof(range_types) / sizeof(range_types[0]); k++)
+        for (k = 0; k < sizeof(range_types) / sizeof(range_types[0]); k++) {
             if (range_types[k] == oid) widths[i] = (unsigned char)(WIDTH_RANGE + k);
+            if (multirange_types[k] == oid) widths[i] = (unsigned char)(WIDTH_MULTIRANGE + k);
+        }
     }
 }
 
@@ -2323,6 +2378,42 @@ static int range_binary(buffer_t *b, int subtype, const db_text_t *view)
         }
         if (!value_binary(b, subtype, integer, &bound)) return 0;
     }
+    set_int32(b->data + mark, (unsigned long)(b->used - mark - 4));
+    return !b->failed;
+}
+
+/* A multirange's binary form (PostgreSQL's multirange_send) from its
+ * text: the count of its ranges, then each one's length and range_send
+ * form; 0 for text that is no multirange. */
+static int multirange_binary(buffer_t *b, int subtype, const db_text_t *view)
+{
+    const char *s;
+    size_t n, i, start, mark, count_at;
+    long count;
+    int quoted;
+    db_text_t part;
+    s = view->data;
+    n = view->size;
+    if (n < 2 || s[0] != '{' || s[n - 1] != '}') return 0;
+    mark = b->used;
+    put_int32(b, 0);
+    count_at = b->used;
+    put_int32(b, 0);
+    count = 0;
+    for (i = 1; i < n - 1;) {
+        start = i;
+        quoted = 0;
+        for (; i < n - 1; i++) {
+            if (s[i] == '"') quoted = !quoted;
+            else if (!quoted && (s[i] == ']' || s[i] == ')')) { i++; break; }
+        }
+        part.data = s + start;
+        part.size = i - start;
+        if (!range_binary(b, subtype, &part)) return 0;
+        count++;
+        if (i < n - 1 && s[i] == ',') i++;
+    }
+    set_int32(b->data + count_at, (unsigned long)count);
     set_int32(b->data + mark, (unsigned long)(b->used - mark - 4));
     return !b->failed;
 }
@@ -2424,6 +2515,12 @@ static int data_row(client_t *c, const db_batch_t *batch, size_t r, const short 
                                (unsigned char)(integer < 0 ? 0xFF : 0);
             put_int32(&c->held, n);
             put_bytes(&c->held, x, (size_t)n);
+        } else if (format == 1 && v->type == DB_TEXT && widths && widths[k] >= WIDTH_MULTIRANGE && v->texts) {
+            /* A multirange: PostgreSQL's multirange_send. */
+            if (!multirange_binary(&c->held, range_subtypes[widths[k] - WIDTH_MULTIRANGE], &v->texts[r])) {
+                c->held.used = start;
+                return 0;
+            }
         } else if (format == 1 && v->type == DB_TEXT && widths && widths[k] >= WIDTH_RANGE && v->texts) {
             /* A range: PostgreSQL's range_send. */
             if (!range_binary(&c->held, range_subtypes[widths[k] - WIDTH_RANGE], &v->texts[r])) {
