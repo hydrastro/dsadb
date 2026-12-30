@@ -10265,6 +10265,11 @@ static int view_bound(const db_table_t *t, size_t column, const db_value_t *v)
     return (a == DB_DATE || a == DB_TIMESTAMP) && (b == DB_DATE || b == DB_TIMESTAMP);
 }
 
+int db_index_bound_usable(const db_table_t *t, size_t column, const db_value_t *v)
+{
+    return view_bound(t, column, v);
+}
+
 /* An operand fixed for one run: a bound value, or a computed one's
  * program evaluated, its result good until the next evaluation. 0 when
  * the evaluation fails, its error cleared: a scan meets it again. */

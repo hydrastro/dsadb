@@ -663,6 +663,7 @@ db_status_t db_unique_verify(db_t *db, db_table_t *t)
 
 void db_unique_free(db_t *db, db_unique_t *u)
 {
+    db_unique_drop_companion(db, u);
     ds_vec_destroy(&u->extras);
     if (u->deferrable) db_map_destroy(&u->extra_heads);
     db_map_destroy(&u->map);
@@ -804,7 +805,8 @@ db_status_t db_unique_reserve(db_t *db, db_table_t *t, size_t extra)
                                db_map_reserve(&u->extra_heads, db_map_size(&u->extra_heads) + extra) != DS_OK)))
             return db_alloc_error(db);
     }
-    return ds_vec_size(&t->indexes) || t->build ? db_index_reserve(db, t, ds_vec_size(&t->rows) + extra, extra) : DB_OK;
+    return ds_vec_size(&t->indexes) || t->build || db_index_companions(t) ?
+           db_index_reserve(db, t, ds_vec_size(&t->rows) + extra, extra) : DB_OK;
 }
 
 /* After db_unique_check and db_unique_reserve: cannot fail. */
@@ -850,7 +852,7 @@ db_status_t db_unique_insert(db_t *db, db_table_t *t, const db_value_t *row, siz
         }
         return rc == DS_EXISTS ? db_unique_violation(db, t, u, row) : db_alloc_error(db);
     }
-    if (ds_vec_size(&t->indexes) || t->build) {
+    if (ds_vec_size(&t->indexes) || t->build || db_index_companions(t)) {
         db_status_t status;
         status = db_index_insert(db, t, row, position);
         if (status != DB_OK) {
@@ -954,7 +956,7 @@ db_status_t db_unique_insert_changed(db_t *db, db_table_t *t, const db_value_t *
         }
         return rc == DS_EXISTS ? db_unique_violation(db, t, u, row) : db_alloc_error(db);
     }
-    if (ds_vec_size(&t->indexes) || t->build) {
+    if (ds_vec_size(&t->indexes) || t->build || db_index_companions(t)) {
         db_status_t status;
         status = db_index_reserve(db, t, position + 1, 1);
         if (status == DB_OK) db_index_link_changed(t, row, other, position);

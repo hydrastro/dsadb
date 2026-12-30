@@ -233,6 +233,41 @@ static db_status_t build_join_hash(db_stmt_t *s, db_join_t *join)
     return DB_OK;
 }
 
+/* A new prefix of a join through the first columns of an index's ordered
+ * view (plan.c, plan_prefix_probe): the window of the pairs with its
+ * values, read by right_candidate. A NULL finds no row; a value the view
+ * cannot bound, or a view without the memory to be read, leaves the
+ * prefix to a scan of every row, ON deciding. */
+static void join_window(db_stmt_t *s, db_join_t *join)
+{
+    db_value_t bounds[DSADB_ORDER_KEYS_MAX];
+    db_index_t *ix;
+    size_t k, first, end;
+    ix = (db_index_t *)join->index_probe;
+    for (k = 0; k < join->probe_prefix; k++) {
+        bounds[k] = s->joined_row[join->unique_left[k]];
+        if (bounds[k].type == DB_NULL) {
+            join->position = DB_NONE;
+            return;
+        }
+        if (!db_index_bound_usable(join->table, ix->columns[k], &bounds[k])) {
+            join->unique_scanning = 1;
+            return;
+        }
+    }
+    if (db_index_order_ready(s->db, join->table, ix) != DB_OK) {
+        db_clear_error(s->db);
+        join->unique_scanning = 1;
+        return;
+    }
+    join->stats.hash_probes++;
+    first = db_index_order_find_prefix(ix, bounds, join->probe_prefix, 0, 0);
+    end = db_index_order_find_prefix(ix, bounds, join->probe_prefix, 0, 1);
+    if (first > end) first = end;
+    db_index_cursor_open(ix, &join->prefix_cursor, first, end, 0, 0);
+    join->position = 1;
+}
+
 static db_value_t *right_candidate(db_stmt_t *s, db_join_t *join, const db_value_t *row, size_t *slot)
 {
     size_t i, *hit;
@@ -275,6 +310,22 @@ static db_value_t *right_candidate(db_stmt_t *s, db_join_t *join, const db_value
          * the ON condition deciding. */
         join->unique_scanning = 1;
         join->position = 0;
+    }
+    if (join->index_probe && join->probe_prefix && !join->unique_scanning) {
+        /* The window join_window opened for this prefix. */
+        size_t pos;
+        int got;
+        if (!join->position || join->position == DB_NONE) return NULL;
+        while ((got = db_index_cursor_next(join->table, join->index_probe, &join->prefix_cursor, &pos)) > 0) {
+            right = (db_value_t *)db_row_peek(s->db, join->table, db_slot(join->table, pos), &join->held);
+            if (!right) continue;
+            *slot = pos;
+            db_row_mark(join->table, pos);
+            return right;
+        }
+        if (got < 0) join->probe_failed = 1;
+        join->position = DB_NONE;
+        return NULL;
     }
     if (join->index_probe && !join->unique_scanning) {
         /* The chain of the prefix's key in the right table's index (plan.c,
@@ -864,7 +915,12 @@ static db_status_t next_candidate(db_stmt_t *s, db_join_t *join,
     /* SERIALIZABLE (ssi.c): a primary-key probe holds the key it reads. */
     if (s->db->ssi && !join->hash && join->probe != DB_NONE && join->hash_column == DB_NONE && !join->position)
         db_ssi_read_primary(s->db, join->table, s->joined_row + join->probe);
+    if (join->index_probe && join->probe_prefix && !join->position && !join->unique_scanning) join_window(s, join);
     *row = right_candidate(s, join, s->joined_row, slot);
+    if (join->probe_failed) {
+        join->probe_failed = 0;
+        return db_fail(s->db, DB_STATE, 0, "a table changed during a join through its index");
+    }
     if (!*row) return DB_DONE;
     join->current_id = db_slot(join_input(join), *slot)->id;
     return DB_ROW;

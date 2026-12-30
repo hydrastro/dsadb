@@ -3498,6 +3498,13 @@ static void plan_unique_probe(db_stmt_t *s, db_join_t *join)
     }
 }
 
+static size_t readable_count(const db_table_t *t);
+static db_index_t *readable_at(const db_table_t *t, size_t i);
+static int make_companion(db_stmt_t *s, db_table_t *t, size_t column);
+static int ordered_index(const db_index_t *ix);
+static int plain_view_column(db_t *db, const db_table_t *t, size_t column);
+static void plan_prefix_probe(db_stmt_t *s, db_join_t *join);
+
 /* Equalities on every column of a resident table's index (CREATE INDEX)
  * with earlier columns: probe the chain of the prefix's key (select.c)
  * rather than hash the whole table, for the joins a UNIQUE key's map
@@ -3507,6 +3514,7 @@ static void plan_index_probe(db_stmt_t *s, db_join_t *join)
 {
     size_t i, k, best, left[DB_MAX_COLUMNS];
     join->index_probe = NULL;
+    join->probe_prefix = 0;
     if (join->unique || join->hash_column == DB_NONE || join->lateral_refs || join->table->disk ||
         join->derived || join->kind == JOIN_RIGHT || join->kind == JOIN_FULL || s->db->ssi ||
         join->table->view_text || s->kind != ST_SELECT)
@@ -3536,6 +3544,53 @@ static void plan_index_probe(db_stmt_t *s, db_join_t *join)
             memcpy(join->unique_left, left, ix->count * sizeof(*left));
             best = ix->count;
         }
+    }
+    if (!join->index_probe) plan_prefix_probe(s, join);
+}
+
+/* Else equalities on the first columns of an index's ordered view, or of
+ * a composite key, whose companion is made for it: each prefix reads the
+ * window of the pairs with its values (select.c, join_window). The
+ * view's columns are of the kinds it orders (view_column's). */
+static void plan_prefix_probe(db_stmt_t *s, db_join_t *join)
+{
+    size_t i, k, best, left[DB_MAX_COLUMNS];
+    db_table_t *t;
+    t = join->table;
+    join->probe_prefix = 0;
+    for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+        const db_unique_t *u;
+        const db_join_key_t *key;
+        u = *(const db_unique_t *const *)ds_vec_at(&t->uniques, i);
+        if (u->companion || u->count < 2 || u->overlaps) continue;
+        for (key = join->keys; key; key = key->next)
+            if (key->right == u->columns[0] && !key->nulls_match && !key->collation && key->merged == DB_NONE &&
+                !key->approx)
+                break;
+        if (key && plain_view_column(s->db, t, u->columns[0])) make_companion(s, t, u->columns[0]);
+    }
+    best = 0;
+    for (i = 0; i < readable_count(t); i++) {
+        const db_index_t *ix;
+        size_t keys;
+        ix = readable_at(t, i);
+        if (!ix->count || !ordered_index(ix)) continue;
+        keys = db_index_order_keys(ix);
+        for (k = 0; k < keys && k < ix->count; k++) {
+            const db_join_key_t *key;
+            if (!plain_view_column(s->db, t, ix->columns[k])) break;
+            for (key = join->keys; key; key = key->next)
+                if (key->right == ix->columns[k] && !key->nulls_match && !key->collation && key->merged == DB_NONE &&
+                    !key->approx)
+                    break;
+            if (!key) break;
+            left[k] = key->left;
+        }
+        if (k <= best) continue;
+        join->index_probe = ix;
+        join->probe_prefix = k;
+        memcpy(join->unique_left, left, k * sizeof(*left));
+        best = k;
     }
 }
 
@@ -5173,15 +5228,21 @@ static db_status_t plan_index(db_stmt_t *s)
  * a collation or of an enumerated type compare otherwise. */
 static int view_column(const db_stmt_t *s, size_t column)
 {
+    return plain_view_column(s->db, s->table, column);
+}
+
+/* Whether an ordered view orders a column of t as comparisons do. */
+static int plain_view_column(db_t *db, const db_table_t *t, size_t column)
+{
     const db_column_t *col;
-    if (column >= ds_vec_size(&s->table->columns)) return 0;
-    col = (const db_column_t *)ds_vec_at((ds_vec_t *)&s->table->columns, column);
+    if (column >= ds_vec_size((ds_vec_t *)&t->columns)) return 0;
+    col = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, column);
     switch (col->type) {
     case DB_INTEGER: case DB_BOOLEAN: case DB_BIGINT: case DB_DECIMAL: case DB_DATE: case DB_TIME:
     case DB_TIMESTAMP: case DB_DOUBLE: case DB_BINARY: case DB_TIME_TZ: case DB_TIMESTAMP_TZ:
         return 1;
     case DB_TEXT:
-        return !col->collation && !col->labels && (!col->domain || !db_enum_labels(s->db, col->domain));
+        return !col->collation && !col->labels && (!col->domain || !db_enum_labels(db, col->domain));
     default:
         return 0;
     }
@@ -5573,6 +5634,64 @@ static int reads_text_search(const db_expr_t *expr, size_t depth)
 static int ordered_index(const db_index_t *ix)
 {
     return DB_MAP_KIND(ix->options.order) != DB_ORDER_NONE;
+}
+
+/* The indexes a range or an order reads: the table's own, then the
+ * companions its composite keys have (index.c). */
+static size_t readable_count(const db_table_t *t)
+{
+    size_t i, n;
+    n = ds_vec_size((ds_vec_t *)&t->indexes);
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->uniques); i++)
+        if ((*(db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i))->companion) n++;
+    return n;
+}
+
+static db_index_t *readable_at(const db_table_t *t, size_t i)
+{
+    db_unique_t *u;
+    size_t k;
+    if (i < ds_vec_size((ds_vec_t *)&t->indexes)) return *(db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i);
+    i -= ds_vec_size((ds_vec_t *)&t->indexes);
+    for (k = 0; k < ds_vec_size((ds_vec_t *)&t->uniques); k++) {
+        u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, k);
+        if (u->companion && !i--) return u->companion;
+    }
+    return NULL;
+}
+
+/* Rows a key's companion is made for, and the memory it may take per row
+ * (chains now, an ordered view when a range or an order wants it). */
+#define COMPANION_ROWS 32
+#define COMPANION_ROW_BYTES 160
+
+/* A statement wants the rows of a prefix of a composite key led by
+ * column, of a resident table that no ordered index is led by: the key's
+ * companion, made now, when the table has the rows to be worth it and the
+ * memory to spare. 1 when one was made. */
+static int make_companion(db_stmt_t *s, db_table_t *t, size_t column)
+{
+    db_unique_t *u;
+    size_t i, rows;
+    if (!t || t->disk || t->info || t->view_text) return 0;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->indexes); i++) {
+        const db_index_t *ix;
+        ix = *(const db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i);
+        if (ix->count && ix->columns[0] == column && ordered_index(ix)) return 0;
+    }
+    rows = ds_vec_size((ds_vec_t *)&t->rows) - t->holes;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->uniques); i++) {
+        u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        if (u->count < 2 || u->overlaps || u->columns[0] != column) continue;
+        if (u->companion) return 0;
+        if (rows < COMPANION_ROWS || rows > db_memory_room(s->db) / 2 / COMPANION_ROW_BYTES) return 0;
+        if (db_unique_companion(s->db, t, u) != DB_OK) {
+            db_clear_error(s->db);
+            return 0;
+        }
+        return 1;
+    }
+    return 0;
 }
 
 /* LIKE reads a string's prefix as bytes: a plain varying string column. */
@@ -6386,8 +6505,8 @@ static int plan_prefix_range(db_stmt_t *s, const hidden_key_t *keys, size_t key_
     best_prefix = 0;
     best_lower = best_upper = NULL;
     best_lower_open = best_upper_open = 0;
-    for (i = 0; i < ds_vec_size(&s->table->indexes); i++) {
-        ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
+    for (i = 0; i < readable_count(s->table); i++) {
+        ix = readable_at(s->table, i);
         if (!ix->count || !ordered_index(ix)) continue;
         view_keys = db_index_order_keys(ix);
         for (j = 0; j + 1 < view_keys; j++) {
@@ -6449,12 +6568,30 @@ static void plan_index_range(db_stmt_t *s, int hybrid)
     if (!s->where || !s->table || s->table->disk || s->info || s->series || s->left_derived || s->lookup ||
         s->lookup_row_id || s->probe_list || s->probe_query || s->key_range || s->lower_id || s->upper_id ||
         s->preserves_right || s->kind == ST_INSERT || s->index_probe || s->unique_probe || s->auto_value ||
-        s->left_width > DB_MAX_COLUMNS || !ds_vec_size(&s->table->indexes)) return;
+        s->left_width > DB_MAX_COLUMNS || (!ds_vec_size(&s->table->indexes) && !ds_vec_size(&s->table->uniques)))
+        return;
     key_count = ds_vec_size(&s->table->generated) ? hidden_keys(s, keys) : 0;
+    /* A composite key whose first column WHERE bounds or lists: its
+     * companion, for the loops below. */
+    for (i = 0; i < ds_vec_size(&s->table->uniques); i++) {
+        const db_unique_t *u;
+        db_expr_t *lo, *hi;
+        int lo_open, hi_open;
+        u = *(db_unique_t **)ds_vec_at(&s->table->uniques, i);
+        if (u->companion || u->count < 2 || u->columns[0] >= s->left_width || !view_column(s, u->columns[0]))
+            continue;
+        key = column_key(keys, key_count, u->columns[0]);
+        lo = hi = in = like = NULL;
+        lo_open = hi_open = 0;
+        column_bounds(s, s->where, u->columns[0], key, &lo, &lo_open, &hi, &hi_open);
+        if (!lo && !hi) column_lists(s, s->where, u->columns[0], key, &in, &like);
+        if (lo || hi || in || (like && like_column(s, u->columns[0]))) make_companion(s, s->table, u->columns[0]);
+    }
+    if (!readable_count(s->table)) return;
     chosen = NULL;
     prefixed = plan_prefix_range(s, keys, key_count);
-    for (i = 0; !prefixed && i < ds_vec_size(&s->table->indexes); i++) {
-        ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
+    for (i = 0; !prefixed && i < readable_count(s->table); i++) {
+        ix = readable_at(s->table, i);
         if (!ix->count || ix->columns[0] >= s->left_width || !view_column(s, ix->columns[0]) || !ordered_index(ix))
             continue;
         key = column_key(keys, key_count, ix->columns[0]);
@@ -6499,8 +6636,8 @@ static void plan_index_range(db_stmt_t *s, int hybrid)
     }
     /* Without bounds, col IN (...) or col LIKE 'prefix...' on an index's
      * first column. */
-    for (i = 0; !s->range_index && i < ds_vec_size(&s->table->indexes); i++) {
-        ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
+    for (i = 0; !s->range_index && i < readable_count(s->table); i++) {
+        ix = readable_at(s->table, i);
         if (!ix->count || ix->columns[0] >= s->left_width || !view_column(s, ix->columns[0]) || !ordered_index(ix))
             continue;
         key = column_key(keys, key_count, ix->columns[0]);
@@ -6738,7 +6875,8 @@ static size_t index_order_column(db_stmt_t *s)
         ds_vec_size(&s->joins) || s->grouped || s->distinct || s->sorted_distinct || s->windowed ||
         s->id_order || s->lookup || s->lookup_row_id || s->probe_list || s->probe_query || s->key_range ||
         s->lower_id || s->upper_id || s->index_probe || s->unique_probe || s->auto_value ||
-        s->preserves_right || s->with_ties || !ds_vec_size(&s->order) || !ds_vec_size(&s->table->indexes))
+        s->preserves_right || s->with_ties || !ds_vec_size(&s->order) ||
+        (!ds_vec_size(&s->table->indexes) && !ds_vec_size(&s->table->uniques)))
         return DB_NONE;
     key = (db_order_t *)ds_vec_at(&s->order, 0);
     ins = single_instruction(order_program(s, key));
@@ -6767,8 +6905,10 @@ static void plan_index_order(db_stmt_t *s)
     if (column == DB_NONE) return;
     key = (db_order_t *)ds_vec_at(&s->order, 0);
     prefix = DB_RANGE_PREFIX(s);
-    for (i = 0; i < ds_vec_size(&s->table->indexes); i++) {
-        ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
+    /* ORDER BY a composite key's first column: its companion. */
+    if (!s->range_index) make_companion(s, s->table, column);
+    for (i = 0; i < readable_count(s->table); i++) {
+        ix = readable_at(s->table, i);
         if (!ix->count || !ordered_index(ix)) continue;
         if (prefix && ix == s->range_index) {
             /* The window's pairs agree on the prefix: they read in the

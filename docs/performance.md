@@ -903,6 +903,45 @@ its items from 129 ms to 108 ms: the table is no longer hashed first.
 with the same joins over a copy without them, as rows change between
 them.
 
+A join that equates only the first columns of an index with an ordered
+view reads, for each row before it, the window of the pairs with those
+values in the view, as a range after equalities does.
+
+## Prefixes of composite keys
+
+```sql
+CREATE TABLE msgs (room INTEGER, seq INTEGER, body TEXT, PRIMARY KEY (room, seq));
+EXPLAIN SELECT count(*) FROM msgs WHERE room = 7;   -- RANGE USING INDEX msgs_pkey | AGGREGATE
+EXPLAIN SELECT seq FROM msgs WHERE room = 7 ORDER BY seq DESC LIMIT 20;
+EXPLAIN SELECT count(*) FROM rooms r JOIN msgs m ON m.room = r.id WHERE r.id = 9;
+-- SEARCH USING INTEGER PRIMARY KEY | FILTER LEFT INPUT | INNER JOIN USING INDEX | AGGREGATE
+```
+
+The map of a composite PRIMARY KEY or UNIQUE key finds whole keys. The
+first time a statement wants a prefix of one (WHERE bounds, lists or
+matches its first column, ORDER BY begins with it, or a join equates
+it), the key is given a companion: an index of its columns, with the
+chains and the ordered view of a `CREATE INDEX`, which every write then
+keeps as it keeps the table's indexes. The prefix is then read as an
+index's is: ranges after equalities, ORDER BY with LIMIT in the key's
+order, joins through the window of each prefix's values. Over a million
+rows keyed by two INTEGER columns, `WHERE a = ?` went from 1.6 ms to
+about a microsecond, `ORDER BY a, b LIMIT 3` from 16 ms to a microsecond,
+and a join of one row on `a` from 44 ms to 2 µs, where PostgreSQL reads
+the same prefixes of its key's btree.
+
+An index led by the same column serves instead, and a table of fewer
+than 32 rows, a paged table, or a companion that would take more than
+half the memory left keep the scan. A companion is never stored or
+listed: catalogs, `SHOW CREATE` and dumps show the key alone, a database
+opened again makes it again when a statement next wants it, and
+TRUNCATE, its undo, and the key's removal or rename drop it (statements
+that read it plan again). `tests/key_prefixes.py` compares random prefix
+queries and joins over a table with keys with the same ones over a copy
+without them, as rows change, with savepoints, rollbacks, TRUNCATE,
+VACUUM, columns added and dropped, keys dropped and renamed, and a live
+database opened again; an integrity check checks the companions too.
+
 ## Streaming groups
 
 GROUP BY a stored left primary key or ROW_ID can use the order in which the

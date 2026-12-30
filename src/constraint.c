@@ -475,6 +475,8 @@ db_status_t db_drop_constraint(db_stmt_t *s, db_change_t *change)
         ds_vec_init(&change->items, sizeof(db_unique_t *), &db->context);
         if (ds_vec_reserve(&change->items, 1) != DS_OK) return db_alloc_error(db);
         ds_vec_erase(&t->uniques, i, NULL);
+        /* Kept by no write while it is out: its companion goes. */
+        db_unique_drop_companion(db, u);
         ds_vec_push(&change->items, &u);
         change->constraint = DB_CONSTRAINT_UNIQUE;
         change->first = i;
@@ -697,6 +699,7 @@ db_status_t db_drop_index(db_stmt_t *s, db_change_t *change)
         ds_vec_init(&change->items, sizeof(db_unique_t *), &db->context);
         if (ds_vec_reserve(&change->items, 1) != DS_OK) return db_alloc_error(db);
         ds_vec_erase(&t->uniques, i, NULL);
+        db_unique_drop_companion(db, u);
         ds_vec_push(&change->items, &u);
         change->constraint = DB_CONSTRAINT_UNIQUE;
         change->first = i;
@@ -846,6 +849,14 @@ static char **renamed_name(db_table_t *t, int kind, const char *name, int indexe
 }
 
 /* The kind of the constraint or index renamed_name found at *slot. */
+/* A key renamed: its companion, made under the old name, goes. */
+static void rename_companion(db_t *db, db_table_t *t, char **slot)
+{
+    size_t i;
+    for (i = 0; i < ds_vec_size(&t->uniques); i++)
+        if (&unique_at(t, i)->name == slot) db_unique_drop_companion(db, unique_at(t, i));
+}
+
 static int renamed_kind(const db_table_t *t, char **slot)
 {
     size_t i;
@@ -927,6 +938,7 @@ db_status_t db_rename_constraint(db_t *db, db_change_t *change, const char *tabl
         change->constraint = renamed_kind(t, slot);
         change->old_name = *slot;
         *slot = change->new_name;
+        rename_companion(db, t, slot);
     }
     t->version = ++db->layout_epoch;
     return DB_OK;
@@ -941,6 +953,7 @@ void db_undo_constraint_rename(db_t *db, db_change_t *change)
     else {
         slot = renamed_name(t, change->constraint, change->new_name, 1);
         if (slot) *slot = change->old_name;
+        if (slot) rename_companion(db, t, slot);
     }
     t->version = ++db->layout_epoch;
 }
@@ -963,6 +976,7 @@ db_status_t db_replay_constraint_rename(db_t *db, db_table_t *t, int kind, const
     if (!copy) return db_alloc_error(db);
     db_free(db, *slot);
     *slot = copy;
+    rename_companion(db, t, slot);
     t->version = ++db->layout_epoch;
     return DB_OK;
 }

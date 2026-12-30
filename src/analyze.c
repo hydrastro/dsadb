@@ -1054,6 +1054,12 @@ static int indexed_column(const db_table_t *t, size_t column)
         x = *(db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i);
         if (x->count >= 1 && x->columns[0] == column) return 1;
     }
+    /* A composite key's first column: its companion is probed (plan.c). */
+    for (i = 0; !t->disk && i < ds_vec_size((ds_vec_t *)&t->uniques); i++) {
+        const db_unique_t *u;
+        u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        if (u->count >= 2 && !u->overlaps && u->columns[0] == column) return 1;
+    }
     return 0;
 }
 

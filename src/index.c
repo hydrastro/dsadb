@@ -876,15 +876,21 @@ size_t db_index_order_values(const db_index_t *ix)
     return view_rank(ix->order, &probe.pair);
 }
 
+static db_index_t *kept_at(const db_table_t *t, size_t i);
+static size_t kept_count(const db_table_t *t);
+
 void db_index_drop_orders(db_table_t *t)
 {
-    size_t i;
-    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
-        order_drop(*(db_index_t **)ds_vec_at(&t->indexes, i));
-        db_text_drop(*(db_index_t **)ds_vec_at(&t->indexes, i));
-        db_json_drop(*(db_index_t **)ds_vec_at(&t->indexes, i));
-        db_spatial_drop(*(db_index_t **)ds_vec_at(&t->indexes, i));
-        db_period_drop(*(db_index_t **)ds_vec_at(&t->indexes, i));
+    db_index_t *ix;
+    size_t i, n;
+    n = kept_count(t);
+    for (i = 0; i < n; i++) {
+        ix = kept_at(t, i);
+        order_drop(ix);
+        db_text_drop(ix);
+        db_json_drop(ix);
+        db_spatial_drop(ix);
+        db_period_drop(ix);
     }
 }
 
@@ -1177,6 +1183,76 @@ static void chains_destroy(db_t *db, db_index_chains_t *c)
 static db_index_t *index_at(const db_table_t *t, size_t i)
 {
     return *(db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i);
+}
+
+/* ---- companions of composite keys ---------------------------------------
+ * A UNIQUE key of several columns finds whole keys in its map. For a
+ * prefix of them (WHERE a = ? over PRIMARY KEY (a, b)) plan.c gives the
+ * key a companion: an index of its columns, chains and an ordered view as
+ * CREATE INDEX's, which the writes that keep the table's indexes keep too
+ * (kept_at). It is none of the table's indexes: catalogs, dumps and
+ * stores never see it, and when TRUNCATE, its undo or the key's removal
+ * drops it, a statement that wants it again makes it again. */
+static size_t kept_count(const db_table_t *t)
+{
+    size_t i, n;
+    n = ds_vec_size(&t->indexes);
+    for (i = 0; i < ds_vec_size(&t->uniques); i++)
+        if ((*(const db_unique_t *const *)ds_vec_at((ds_vec_t *)&t->uniques, i))->companion) n++;
+    return n;
+}
+
+/* The table's indexes, then its keys' companions. */
+static db_index_t *kept_at(const db_table_t *t, size_t i)
+{
+    const db_unique_t *u;
+    size_t k;
+    if (i < ds_vec_size(&t->indexes)) return index_at(t, i);
+    i -= ds_vec_size(&t->indexes);
+    for (k = 0; k < ds_vec_size(&t->uniques); k++) {
+        u = *(const db_unique_t *const *)ds_vec_at((ds_vec_t *)&t->uniques, k);
+        if (u->companion && !i--) return u->companion;
+    }
+    return NULL;
+}
+
+int db_index_companions(const db_table_t *t)
+{
+    return kept_count(t) != ds_vec_size(&t->indexes);
+}
+
+db_status_t db_unique_companion(db_t *db, db_table_t *t, db_unique_t *u)
+{
+    db_index_t *ix;
+    db_status_t status;
+    if (u->companion) return DB_OK;
+    if (u->count < 2 || u->overlaps || t->disk) return DB_OK;
+    status = db_index_new(db, t, u->name, u->columns, u->count, NULL, &ix);
+    if (status != DB_OK) return status;
+    u->companion = ix;
+    return DB_OK;
+}
+
+void db_unique_drop_companion(db_t *db, db_unique_t *u)
+{
+    if (!u->companion) return;
+    db_index_free(db, u->companion);
+    u->companion = NULL;
+}
+
+void db_unique_drop_companions(db_t *db, db_table_t *t)
+{
+    db_unique_t *u;
+    size_t i;
+    int dropped;
+    dropped = 0;
+    for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+        u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
+        dropped |= u->companion != NULL;
+        db_unique_drop_companion(db, u);
+    }
+    /* Statements planned to read one plan again (stale_reason). */
+    if (dropped) t->version = ++db->layout_epoch;
 }
 
 /* 0 when the key has a NULL and the row is not indexed. */
@@ -1542,10 +1618,11 @@ void db_index_build_cancel(db_t *db, const char *table, const char *index)
 db_status_t db_index_reserve(db_t *db, db_table_t *t, size_t slots, size_t keys)
 {
     db_index_t *ix;
-    size_t i;
+    size_t i, n;
     db_status_t status;
-    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
-        ix = index_at(t, i);
+    n = kept_count(t);
+    for (i = 0; i < n; i++) {
+        ix = kept_at(t, i);
         status = grow(db, &ix->chains, slots);
         if (status != DB_OK) return status;
         if (db_map_reserve(&ix->chains.heads, db_map_size(&ix->chains.heads) + keys) != DS_OK)
@@ -1572,9 +1649,10 @@ void db_index_link(db_table_t *t, const db_value_t *row, size_t pos)
 {
     db_index_t *ix;
     unsigned long h;
-    size_t i;
-    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
-        ix = index_at(t, i);
+    size_t i, n;
+    n = kept_count(t);
+    for (i = 0; i < n; i++) {
+        ix = kept_at(t, i);
         if (row_hash(ix, row, &h)) link_slot(ix, h, pos);
         if (ix->order) order_note(ix, pos);
         if (ix->text) db_text_note(ix, pos);
@@ -1601,9 +1679,10 @@ void db_index_unlink(db_table_t *t, const db_value_t *row, size_t pos)
 {
     db_index_t *ix;
     unsigned long h;
-    size_t i;
-    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
-        ix = index_at(t, i);
+    size_t i, n;
+    n = kept_count(t);
+    for (i = 0; i < n; i++) {
+        ix = kept_at(t, i);
         if (pos < ix->chains.capacity && row_hash(ix, row, &h)) unlink_slot(ix, h, pos);
         if (ix->text) db_text_note(ix, pos);
         if (ix->json) db_json_note(ix, pos);
@@ -1638,13 +1717,14 @@ void db_index_unlink_changed(db_table_t *t, const db_value_t *row, const db_valu
 {
     db_index_t *ix;
     unsigned long h;
-    size_t i;
+    size_t i, n;
     if (t->build) {
         db_index_unlink(t, row, pos);
         return;
     }
-    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
-        ix = index_at(t, i);
+    n = kept_count(t);
+    for (i = 0; i < n; i++) {
+        ix = kept_at(t, i);
         if (index_same(ix, row, other)) continue;
         if (pos < ix->chains.capacity && row_hash(ix, row, &h)) unlink_slot(ix, h, pos);
         if (ix->text) db_text_note(ix, pos);
@@ -1660,13 +1740,14 @@ void db_index_link_changed(db_table_t *t, const db_value_t *row, const db_value_
 {
     db_index_t *ix;
     unsigned long h;
-    size_t i;
+    size_t i, n;
     if (t->build) {
         db_index_link(t, row, pos);
         return;
     }
-    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
-        ix = index_at(t, i);
+    n = kept_count(t);
+    for (i = 0; i < n; i++) {
+        ix = kept_at(t, i);
         if (index_same(ix, row, other)) continue;
         if (row_hash(ix, row, &h)) link_slot(ix, h, pos);
         if (ix->order) order_note(ix, pos);
@@ -1684,11 +1765,12 @@ void db_index_repoint(db_table_t *t, const db_value_t *row, size_t from, size_t 
     db_index_t *ix;
     db_index_chains_t *c;
     unsigned long h;
-    size_t i, *head;
+    size_t i, n, *head;
     /* Rows renumbered: a build in progress starts over. */
     if (t->build && from != to) t->build->restart = 1;
-    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
-        ix = index_at(t, i);
+    n = kept_count(t);
+    for (i = 0; i < n; i++) {
+        ix = kept_at(t, i);
         c = &ix->chains;
         /* Rows renumbered: the view is built again when next wanted; an
          * HNSW graph's nodes follow their rows. */
@@ -1719,8 +1801,10 @@ db_status_t db_index_swap_empty(db_t *db, db_table_t *t, db_index_chains_t **old
     size_t i, n;
     db_status_t status;
     *old = NULL;
-    /* TRUNCATE, or its undo: a build in progress starts over. */
+    /* TRUNCATE, or its undo: a build in progress starts over, and the
+     * keys' companions go (made again when wanted). */
     if (t->build) t->build->restart = 1;
+    db_unique_drop_companions(db, t);
     n = ds_vec_size(&t->indexes);
     if (!n) return DB_OK;
     chains = (db_index_chains_t *)db_calloc(db, n, sizeof(*chains));
@@ -1752,6 +1836,7 @@ void db_index_restore(db_t *db, db_table_t *t, db_index_chains_t *old, size_t co
 {
     size_t i;
     if (t->build) t->build->restart = 1;
+    db_unique_drop_companions(db, t);
     if (!old) return;
     for (i = 0; i < count && i < ds_vec_size(&t->indexes); i++) {
         order_drop(index_at(t, i));
@@ -1785,9 +1870,10 @@ int db_index_uses(const db_table_t *t, size_t column)
 void db_index_shift(db_table_t *t, size_t column, int delta)
 {
     db_index_t *ix;
-    size_t i, j;
-    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
-        ix = index_at(t, i);
+    size_t i, j, n;
+    n = kept_count(t);
+    for (i = 0; i < n; i++) {
+        ix = kept_at(t, i);
         for (j = 0; j < ix->count; j++) {
             if (delta < 0 && ix->columns[j] > column) ix->columns[j]--;
             else if (delta > 0 && ix->columns[j] >= column) ix->columns[j]++;
@@ -1811,8 +1897,8 @@ db_status_t db_index_check(db_t *db, db_table_t *t)
     size_t i, pos, live, chained, cursor, *head, at;
     memset(&held, 0, sizeof(held));
     memset(&before, 0, sizeof(before));
-    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
-        ix = index_at(t, i);
+    for (i = 0; i < kept_count(t); i++) {
+        ix = kept_at(t, i);
         c = &ix->chains;
         live = 0;
         for (pos = 0; pos < ds_vec_size(&t->rows); pos++) {

@@ -507,6 +507,9 @@ typedef struct db_unique {
      * kept to show and dump (a row keeps every column at hand anyway). */
     size_t include[DB_MAX_COLUMNS];
     size_t include_count;
+    /* A key of several columns: an index of them that serves a prefix,
+     * made when a statement first wants one (index.c, companions). */
+    struct db_index *companion;
 } db_unique_t;
 /* Put a unique constraint's collations on the key cells of a probe. */
 void db_unique_tag(const db_unique_t *u, db_value_t *key);
@@ -2045,6 +2048,13 @@ typedef struct db_join {
     const struct db_index *index_probe;
     size_t unique_left[DB_MAX_COLUMNS];
     int unique_scanning;
+    /* index_probe's first probe_prefix columns (0: all of them, through
+     * its chains): the window of the prefix's values in its ordered view,
+     * read by prefix_cursor (select.c, join_window); probe_failed when
+     * the view changed under it. */
+    size_t probe_prefix;
+    db_index_cursor_t prefix_cursor;
+    int probe_failed;
     size_t written;                /* Its place in the FROM list as written, once reordered. */
     db_row_holder_t held;          /* Its table's evicted row, decoded until the next (evict.c). */
     /* A view read through its base table (plan.c, merge_join_view): the
@@ -4126,6 +4136,15 @@ size_t db_index_find(db_t *db, const db_index_t *ix, const db_table_t *t, const 
 db_status_t db_index_each(db_t *db, const db_index_t *ix, const db_table_t *t, const db_value_t *key,
                           db_status_t (*visit)(void *user, const db_value_t *row), void *user);
 int db_index_key_usable(const db_table_t *t, const size_t *columns, size_t count, const db_value_t *key);
+/* Whether a value bounds an ordered view of a column of t (db.c). */
+int db_index_bound_usable(const db_table_t *t, size_t column, const db_value_t *v);
+/* A composite key's companion index (index.c): made by
+ * db_unique_companion, kept by the writes that keep the table's indexes,
+ * dropped with TRUNCATE, the key's removal or its rename. */
+db_status_t db_unique_companion(db_t *db, db_table_t *t, db_unique_t *u);
+void db_unique_drop_companion(db_t *db, db_unique_t *u);
+void db_unique_drop_companions(db_t *db, db_table_t *t);
+int db_index_companions(const db_table_t *t);
 unsigned long db_tuple_hash(const db_value_t *cells, size_t width);
 db_status_t db_index_check(db_t *db, db_table_t *t);
 db_status_t db_unique_verify(db_t *db, db_table_t *t);
