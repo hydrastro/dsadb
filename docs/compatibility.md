@@ -690,13 +690,24 @@ SELECT GENERATE_SERIES(1, 10);
 SELECT day, GENERATE_SERIES(1, quantity) AS unit FROM orders WHERE day = ?;
 ```
 
-UNNEST, GENERATE_SERIES and STRING_TO_TABLE as an item of the select
-list repeat each row of the FROM items once for each of their values, as
-a LATERAL FROM item does. One per select list, as a whole item, outside
-grouped and windowed queries. STRING_TO_TABLE, REGEXP_SPLIT_TO_TABLE,
-REGEXP_MATCHES and GENERATE_SUBSCRIPTS(array, dimension [, reverse]) are
-FROM items too, reading the items before them as LATERAL does; an alias
-without column names names their one column, as in PostgreSQL.
+UNNEST, GENERATE_SERIES, STRING_TO_TABLE, REGEXP_SPLIT_TO_TABLE,
+REGEXP_MATCHES, GENERATE_SUBSCRIPTS and the JSONB set-returning functions
+in the select list repeat each row of the FROM items once for each of
+their values, as a LATERAL FROM item does. Several calls run in step, as
+PostgreSQL 10 and later run them: a row for each row of the longest, NULLs
+where one has ended (`SELECT unnest(ARRAY[1,2]), unnest(ARRAY['a','b','c'])`
+gives three rows). A call may sit inside a larger item (`unnest(a) * 2`,
+`upper(unnest(tags))`). `jsonb_each` and `jsonb_each_text` (and their
+json spellings) give a record of key and value, read whole (`(k,1)`), by
+field (`(jsonb_each(j)).key`) or as `(jsonb_each(j)).*`. The calls are read
+after the select list, so its later items take no parameters when a call
+does (0A000), nor do the FROM items then. Outside grouped and windowed
+queries; an aggregate of a call fails as in PostgreSQL.
+
+STRING_TO_TABLE, REGEXP_SPLIT_TO_TABLE, REGEXP_MATCHES and
+GENERATE_SUBSCRIPTS(array, dimension [, reverse]) are FROM items too,
+reading the items before them as LATERAL does; an alias without column
+names names their one column, as in PostgreSQL.
 
 PostgreSQL's `information_schema._pg_expandarray(a)`, which the JDBC
 driver's `getPrimaryKeys`, `getIndexInfo` and `getBestRowIdentifier` use,

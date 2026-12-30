@@ -2906,6 +2906,48 @@ def set_functions(dsadb):
     db.close()
 
 
+def select_list_calls(dsadb):
+    """Set-returning calls of a select list run in step, as PostgreSQL 10
+    and later run them (a row for each row of the longest, NULLs where one
+    has ended), inside other expressions too; jsonb_each and its kin give
+    records, read whole, by field or as (call).*; a FULL JOIN of an empty
+    input and a correlated one keeps the latter's rows."""
+    db = dsadb.connect()
+    case(db, "CREATE TABLE ts (id INT, a INT[], b TEXT[], n INT, j JSONB)", [])
+    case(db, "INSERT INTO ts VALUES (1, ARRAY[1,2,3], ARRAY['x','y'], 2, '{\"k\": 1, \"m\": [2]}'), "
+             "(2, ARRAY[4], ARRAY['p','q','r'], 0, '{}'), (3, NULL, ARRAY['z'], 3, '{\"t\": true}')", [])
+    case(db, "SELECT id, unnest(a) AS x, unnest(b) AS y FROM ts ORDER BY id, x NULLS LAST, y",
+         [(1, 1, "x"), (1, 2, "y"), (1, 3, None), (2, 4, "p"), (2, None, "q"), (2, None, "r"), (3, None, "z")])
+    case(db, "SELECT upper(unnest(ARRAY['a','b'])), unnest(ARRAY[1,2]) * 10", [("A", 10), ("B", 20)])
+    case(db, "SELECT id, unnest(a) + n FROM ts ORDER BY 1, 2", [(1, 3), (1, 4), (1, 5), (2, 4)])
+    case(db, "SELECT id, generate_series(1, n) FROM ts WHERE n < 3 ORDER BY 1, 2", [(1, 1), (1, 2)])
+    case(db, "SELECT DISTINCT unnest(b) FROM ts ORDER BY 1", [("p",), ("q",), ("r",), ("x",), ("y",), ("z",)])
+    case(db, "SELECT count(*) FROM (SELECT unnest(a) FROM ts) s", [(4,)])
+    case(db, "SELECT unnest(ARRAY[1,2]), unnest(ARRAY[3,4]), unnest(ARRAY[5,6,7]), generate_series(1,1)",
+         [(1, 3, 5, 1), (2, 4, 6, None), (None, None, 7, None)])
+    case(db, "SELECT generate_series(1, 3), generate_series(1, 2)", [(1, 1), (2, 2), (3, None)])
+    case(db, "SELECT id, string_to_table('a,b', ','), regexp_split_to_table('x y z', ' ') FROM ts WHERE id = 1",
+         [(1, "a", "x"), (1, "b", "y"), (1, None, "z")])
+    case(db, "SELECT 1 + unnest(ARRAY[1,2]) FROM ts WHERE id = 1 UNION ALL SELECT 100 ORDER BY 1",
+         [(2,), (3,), (100,)])
+    case(db, "SELECT k, unnest(a), unnest(b) FROM (VALUES (1, ARRAY[1], ARRAY['x']), (2, CAST(NULL AS INT[]), "
+             "ARRAY['y', 'w']), (3, ARRAY[5, 6], ARRAY['k'])) t(k, a, b) ORDER BY k",
+         [(1, 1, "x"), (2, None, "y"), (2, None, "w"), (3, 5, "k"), (3, 6, None)])
+    case(db, "SELECT t.k, z.* FROM (VALUES (1, CAST(NULL AS INT[]), ARRAY['y']), (2, ARRAY[5], ARRAY['k'])) "
+             "t(k, a, b), LATERAL ROWS FROM (UNNEST(t.a), UNNEST(t.b)) AS z(x, y) ORDER BY 1",
+         [(1, None, "y"), (2, 5, "k")])
+    case(db, "SELECT CAST(jsonb_each(j) AS TEXT) FROM ts WHERE id = 1", [("(k,1)",), ("(m,[2])",)])
+    case(db, "SELECT CAST(jsonb_each_text('{\"a\": 1}') AS TEXT), CAST(pg_typeof(jsonb_each(j)) AS TEXT) "
+             "FROM ts WHERE id = 3", [("(a,1)", "record")])
+    case(db, "SELECT id, (jsonb_each_text(j)).key, (jsonb_each_text(j)).value FROM ts ORDER BY 1, 2",
+         [(1, "k", "1"), (1, "m", "[2]"), (3, "t", "true")])
+    case(db, "SELECT (jsonb_each_text('{\"a\": 1, \"b\": 2}')).* ORDER BY 1", [("a", "1"), ("b", "2")])
+    case(db, "SELECT sum(unnest(a)) FROM ts", "aggregate function calls cannot contain set-returning function calls")
+    case(db, "SELECT ?, generate_series(1, ?) FROM ts WHERE id = ? ORDER BY 2", [("a", 1), ("a", 2)], ["a", 2, 1])
+    case(db, "SELECT generate_series(1, ?), generate_series(?, 3)", [(1, 2), (2, 3)], [2, 2])
+    db.close()
+
+
 def array_sets(dsadb):
     """PostgreSQL's a @> b, a <@ b and a && b on arrays, as sets of their
     elements: NULL elements equal none, an empty array is in any other."""
@@ -5141,6 +5183,7 @@ def main():
         empty_select_lists(dsadb)
         parenthesized_joins(dsadb)
         set_functions(dsadb)
+        select_list_calls(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)
         operators(dsadb)

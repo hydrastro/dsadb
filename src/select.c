@@ -692,6 +692,15 @@ static db_status_t unmatched_right(db_stmt_t *s)
     while (s->drain_join < ds_vec_size(&s->joins)) {
         j = (db_join_t *)ds_vec_at(&s->joins, s->drain_join);
         if (j->kind == JOIN_RIGHT || j->kind == JOIN_FULL) {
+            if (j->lateral_stale && j->lateral_refs && !j->right_matches && !j->unmatched_position) {
+                /* No left row read the input of this execution (a FULL
+                 * JOIN of an empty UNNEST and the outer row's): its rows
+                 * now, every one unmatched. Reading only the enclosing
+                 * query's row, a fresh read gives what one would have. */
+                status = db_lateral_source(s, j);
+                if (status != DB_OK) return status;
+                j->lateral_stale = 0;
+            }
             status = next_unmatched(s, j, &row);
             if (status == DB_ROW) {
                 s->left_id = 0;

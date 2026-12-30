@@ -147,7 +147,7 @@ typedef struct parser {
      * parse_snapshot): each stored table in its FROM clauses is read
      * through a derived table of its rows, as the query starts. */
     int snapshot_tables;
-    struct srf_item *srf;          /* The select list being read takes a set-returning call. */
+    struct srf_list *srf;          /* The select list being read takes set-returning calls. */
     const char *rls_skip;          /* A row security policy's own query: its table read whole. */
     const graph_scan_t *graph_scans; /* Exact FROM offsets, only in generated GRAPH_TABLE SQL. */
     size_t graph_scan_count;
@@ -1385,6 +1385,8 @@ static char *object_name(parser_t *p, int defines)
 }
 
 static db_expr_t *expression(parser_t *p, int minimum);
+static int srf_name(const parser_t *p);
+static int srf_call_column(parser_t *p, db_expr_t *expr);
 static int function_call(parser_t *p, db_expr_t *expr);
 
 /* The schema part of [catalog.]schema: public (*bare 1) or an existing
@@ -5840,6 +5842,8 @@ static db_expr_t *prefix(parser_t *p)
         advance(p);
     } else if (p->token == TK_NAME) {
         const hier_item_t *item;
+        if (p->srf && srf_name(p) && followed_by(p, TK_LPAREN, NULL))
+            return srf_call_column(p, expr) ? expr : NULL;
         item = hier_at(p);
         if (item) {
             /* A column the hierarchy adds for it (hierarchy_from). */
@@ -6321,6 +6325,14 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
              * record _pg_expandarray returns, ARRAY[x, n] here. */
             offset = p->start;
             advance(p);
+            if (left && left->op == OP_RECORD && left->name && !strcmp(left->name, "dsadb each") &&
+                (keyword(p, "key") || keyword(p, "value")) && !p->quoted) {
+                /* (jsonb_each(j)).key or .value: its column. */
+                left = keyword(p, "key") ? left->left : left->left->next;
+                left->next = NULL;
+                advance(p);
+                continue;
+            }
             parent = node(p, OP_RECORD_FIELD, offset);
             if (!parent) break;
             if (p->token == TK_STAR) {
@@ -23223,9 +23235,25 @@ typedef struct srf_item {
     int kind;                      /* 1 UNNEST, 2 GENERATE_SERIES, 3 STRING_TO_TABLE, 4 to 6 JSONB's,
                                     * 7 REGEXP_SPLIT_TO_TABLE, 8 REGEXP_MATCHES, 9 _pg_expandarray,
                                     * 10 a table function of one column (SETOF type),
-                                    * 11 GENERATE_SUBSCRIPTS. */
+                                    * 11 GENERATE_SUBSCRIPTS, 12 and 13 jsonb_each and
+                                    * jsonb_each_text (and json_), their records of key and value. */
     int parameters;                /* The call has parameters. */
 } srf_item_t;
+
+/* A select list's calls, whole items or inside them (unnest(a) * 2):
+ * each the column v1, v2, ... of one lateral item that runs them in
+ * step, as PostgreSQL does, a row for each row of the longest and NULLs
+ * where one has ended. _pg_expandarray's calls (kind 9) are alone. */
+#define SRF_CALLS 16
+
+typedef struct srf_list {
+    srf_item_t calls[SRF_CALLS];
+    size_t count;
+    int kind;                      /* 0 none, 9 _pg_expandarray's, 1 others; -1 once grouped. */
+    size_t start;                  /* The first call's text, for errors. */
+    int parameters;                /* A call has parameters. */
+    size_t mark;                   /* The statement's parameters before the first call's. */
+} srf_list_t;
 
 static int srf_name(const parser_t *p)
 {
@@ -23233,6 +23261,7 @@ static int srf_name(const parser_t *p)
     if (p->token != TK_NAME || p->quoted) return 0;
     k = jsonb_set_function(p);
     if (k == 1 || k == 2 || k == 5 || k == 6) return k == 5 ? 6 : k == 6 ? 4 : k + 3;
+    if (k == 3 || k == 4) return k + 9;
     return keyword(p, "unnest") ? 1 : keyword(p, "generate_series") ? 2 : keyword(p, "string_to_table") ? 3 :
            keyword(p, "regexp_split_to_table") ? 7 : keyword(p, "regexp_matches") ? 8 :
            keyword(p, "generate_subscripts") ? 11 : 0;
@@ -23276,7 +23305,7 @@ static int expandarray_at(const parser_t *p, parser_t *call)
  * joined to the FROM (srf_from). An int2vector or oidvector of the
  * catalog, text here, expands as the integers it lists. 1 when the item
  * at p is one, 0 when it is not, -1 on an error. */
-static int expand_projection(parser_t *p, srf_item_t *srf, db_projection_t *projection)
+static int expand_projection(parser_t *p, srf_list_t *srf, db_projection_t *projection)
 {
     parser_t look, call;
     size_t start, open, close, depth;
@@ -23316,16 +23345,18 @@ static int expand_projection(parser_t *p, srf_item_t *srf, db_projection_t *proj
                                   "a set-returning function is a whole item of the select list");
         return -1;
     }
-    if (srf->kind && (srf->kind != 9 || srf->end - srf->start != close - open ||
-                      memcmp(p->sql + srf->start, p->sql + open, close - open))) {
+    if (srf->kind && (srf->kind != 9 || srf->calls[0].end - srf->calls[0].start != close - open ||
+                      memcmp(p->sql + srf->calls[0].start, p->sql + open, close - open))) {
         p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, start,
-                                  "one set-returning function per select list");
+                                  "_pg_expandarray expands one array, alone in its select list");
         return -1;
     }
+    srf->calls[0].start = open;
+    srf->calls[0].end = close;
+    srf->calls[0].kind = srf->kind = 9;
+    srf->calls[0].parameters = srf->parameters = srf->parameters || parameters;
+    srf->count = 1;
     srf->start = open;
-    srf->end = close;
-    srf->kind = 9;
-    srf->parameters = srf->parameters || parameters;
     *p = look;
     x = node(p, OP_COLUMN, start);
     n = node(p, OP_COLUMN, start);
@@ -23353,10 +23384,117 @@ static db_table_t *table_function_follows(parser_t *p);
 
 /* The item at p, when it is a set-returning call alone: 1 with its
  * projection reading the lateral item, 0 when it is not, -1 on an error. */
-static int srf_projection(parser_t *p, srf_item_t *srf, db_projection_t *projection)
+/* The calls' column k (from 0), read where `at` is: v<k + 1>, and for a
+ * record of key and value (kinds 12 and 13) ROW(v<k + 1>, w<k + 1>), which
+ * (call).key, (call).value and (call).* read by name. */
+static db_expr_t *srf_column(parser_t *p, size_t k, size_t at, int kind)
+{
+    db_expr_t *column, *record, *tail;
+    char name[24];
+    int i;
+    record = NULL;
+    tail = NULL;
+    if (kind == 12 || kind == 13) {
+        record = node(p, OP_RECORD, at);
+        if (!record) return NULL;
+        record->name = "dsadb each";
+    }
+    for (i = 0; i < (record ? 2 : 1); i++) {
+        column = node(p, OP_COLUMN, at);
+        if (!column) return NULL;
+        column->qualifier = "dsadb srf";
+        sprintf(name, "%c%lu", i ? 'w' : 'v', (unsigned long)k + 1);
+        column->name = db_arena_copy(p->stmt, name, strlen(name));
+        if (!column->name) {
+            p->status = db_alloc_error(p->stmt->db);
+            return NULL;
+        }
+        if (!record) return column;
+        add_arg(record, &tail, column);
+    }
+    record->index = 2;
+    return record;
+}
+
+/* One more call of the select list, from start up to look; its index. */
+static long srf_add(parser_t *p, srf_list_t *srf, size_t start, const parser_t *look, int kind, int parameters)
+{
+    srf_item_t *call;
+    if (srf->kind == 9 || srf->count == SRF_CALLS) {
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, start, srf->kind == 9 ?
+                                  "_pg_expandarray expands one array, alone in its select list" :
+                                  "too many set-returning functions in one select list");
+        return -1;
+    }
+    call = &srf->calls[srf->count];
+    call->start = start;
+    call->end = look->start;
+    call->kind = kind;
+    call->parameters = parameters;
+    if (parameters && !srf->parameters) {
+        /* The calls are read after the select list, so its later items
+         * may take no parameters (theirs would come first). */
+        const db_derived_t *d;
+        srf->mark = ds_vec_size(&p->stmt->parameters);
+        for (d = p->stmt->sources; d; d = d->next) srf->mark += d->parameters;
+    }
+    if (!srf->kind) {
+        srf->kind = 1;
+        srf->start = start;
+    }
+    srf->parameters = srf->parameters || parameters;
+    return (long)srf->count++;
+}
+
+/* Past a call's balanced parentheses (look at its name): 1, with whether
+ * a parameter is among its arguments; 0 when the text ends first. */
+static int srf_call_end(parser_t *look, int *parameters)
+{
+    size_t depth;
+    advance(look);
+    depth = 0;
+    *parameters = 0;
+    do {
+        if (look->token == TK_LPAREN) depth++;
+        else if (look->token == TK_RPAREN) depth--;
+        else if (look->token == TK_PARAMETER) *parameters = 1;
+        else if (look->token == TK_END) return 0;
+        advance(look);
+    } while (look->status == DB_OK && depth);
+    return look->status == DB_OK;
+}
+
+/* A set-returning call inside a select item (unnest(a) * 2, upper(
+ * unnest(tags))): the column of the lateral item that runs the list's
+ * calls (srf_from). */
+static int srf_call_column(parser_t *p, db_expr_t *expr)
 {
     parser_t look;
-    size_t depth, start, name_end, i;
+    db_expr_t *column;
+    size_t start;
+    long k;
+    int kind, parameters;
+    kind = srf_name(p);
+    start = p->start;
+    look = *p;
+    if (!srf_call_end(&look, &parameters)) {
+        parse_fail(p, DB_SYNTAX, "unterminated set-returning call");
+        return 0;
+    }
+    k = srf_add(p, p->srf, start, &look, kind, parameters);
+    if (k < 0) return 0;
+    *p = look;
+    column = srf_column(p, (size_t)k, start, kind);
+    if (!column) return 0;
+    *expr = *column;
+    return 1;
+}
+
+static int srf_projection(parser_t *p, srf_list_t *srf, db_projection_t *projection)
+{
+    parser_t look;
+    size_t start, name_end, i;
+    long k;
     int kind, parameters;
     kind = expand_projection(p, srf, projection);
     if (kind) return kind;
@@ -23377,36 +23515,15 @@ static int srf_projection(parser_t *p, srf_item_t *srf, db_projection_t *project
     look = *p;
     start = look.start;
     name_end = look.end;
-    advance(&look);
-    depth = 0;
-    parameters = 0;
-    do {
-        if (look.token == TK_LPAREN) depth++;
-        else if (look.token == TK_RPAREN) depth--;
-        else if (look.token == TK_PARAMETER) parameters = 1;
-        else if (look.token == TK_END) return 0;
-        advance(&look);
-    } while (look.status == DB_OK && depth);
-    if (look.status != DB_OK) return 0;
-    if (!srf_alone(&look)) {
-        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, start,
-                                  "a set-returning function is a whole item of the select list");
-        return -1;
-    }
-    if (srf->kind) {
-        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, start,
-                                  "one set-returning function per select list");
-        return -1;
-    }
-    srf->start = start;
-    srf->end = look.start;
-    srf->kind = kind;
-    srf->parameters = parameters;
+    if (!srf_call_end(&look, &parameters)) return 0;
+    /* Inside a larger item, the expression reads it (srf_call_column);
+     * a table function there is a call of its own. */
+    if (!srf_alone(&look)) return 0;
+    k = srf_add(p, srf, start, &look, kind, parameters);
+    if (k < 0) return -1;
     *p = look;
-    projection->expr = node(p, OP_COLUMN, start);
+    projection->expr = srf_column(p, (size_t)k, start, kind);
     if (!projection->expr) return -1;
-    projection->expr->qualifier = "dsadb srf";
-    projection->expr->name = "v";
     if (take_keyword(p, "as") || bare_alias(p)) {
         projection->name = identifier(p);
         projection->named = 1;
@@ -23426,6 +23543,18 @@ static int has_op(const db_expr_t *e, db_op_t op, size_t depth)
     for (; e && depth < 256; e = e->next) {
         if (e->op == op) return 1;
         if (has_op(e->left, op, depth + 1) || has_op(e->right, op, depth + 1)) return 1;
+    }
+    return 0;
+}
+
+/* Whether an aggregate in e reads a set-returning call's column
+ * (inside, when within is set). */
+static int aggregate_reads_srf(const db_expr_t *e, int within, size_t depth)
+{
+    for (; e && depth < 256; e = e->next) {
+        if (within && e->op == OP_COLUMN && e->qualifier && !strcmp(e->qualifier, "dsadb srf")) return 1;
+        if (aggregate_reads_srf(e->left, within || e->op == OP_AGG, depth + 1) ||
+            aggregate_reads_srf(e->right, within || e->op == OP_AGG, depth + 1)) return 1;
     }
     return 0;
 }
@@ -23577,7 +23706,7 @@ static db_derived_t *srf_source(parser_t *p, int kind, char **alias_out)
 }
 
 /* FROM's items (or none) and the set-returning call as a LATERAL item. */
-static void srf_from(parser_t *p, const srf_item_t *srf, int from)
+static void srf_from(parser_t *p, const srf_list_t *srf, int from)
 {
     text_buffer_t b;
     parser_t q, look;
@@ -23616,8 +23745,53 @@ static void srf_from(parser_t *p, const srf_item_t *srf, int from)
         text_add(&b, p->sql + start, end - start);
         text_put(&b, ", LATERAL ");
     }
-    srf_item_text(p, srf, &b);
-    text_put(&b, srf->kind == 9 ? " AS \"dsadb srf\"(\"dsadb x\", \"dsadb n\")" : " AS \"dsadb srf\"(v)");
+    if (srf->count == 1) {
+        srf_item_text(p, &srf->calls[0], &b);
+        text_put(&b, srf->kind == 9 ? " AS \"dsadb srf\"(\"dsadb x\", \"dsadb n\")" :
+                 srf->calls[0].kind >= 12 ? " AS \"dsadb srf\"(v1, w1)" : " AS \"dsadb srf\"(v1)");
+    } else {
+        /* The calls in step: each numbered in its own order, joined to
+         * those before on that number (FULL JOIN keeps the left rows in
+         * their order, then the rest), as ROWS FROM runs its functions. */
+        char item[96];
+        size_t i, j;
+        text_put(&b, "(SELECT ");
+        for (i = 0; i < srf->count; i++) {
+            sprintf(item, "%s\"dsadb rows %lu\".v AS v%lu", i ? ", " : "", (unsigned long)i + 1,
+                    (unsigned long)i + 1);
+            text_put(&b, item);
+            if (srf->calls[i].kind < 12) continue;
+            sprintf(item, ", \"dsadb rows %lu\".w AS w%lu", (unsigned long)i + 1, (unsigned long)i + 1);
+            text_put(&b, item);
+        }
+        text_put(&b, " FROM ");
+        for (i = 0; i < srf->count; i++) {
+            if (i) text_put(&b, " FULL JOIN ");
+            text_put(&b, srf->calls[i].kind >= 12 ? "(SELECT v, w, ROW_NUMBER() OVER () AS o FROM " :
+                     "(SELECT v, ROW_NUMBER() OVER () AS o FROM ");
+            srf_item_text(p, &srf->calls[i], &b);
+            sprintf(item, " AS \"dsadb s\"(%s)) AS \"dsadb rows %lu\"", srf->calls[i].kind >= 12 ? "v, w" : "v",
+                    (unsigned long)i + 1);
+            text_put(&b, item);
+            if (!i) continue;
+            sprintf(item, " ON \"dsadb rows %lu\".o = %s", (unsigned long)i + 1, i > 1 ? "COALESCE(" : "");
+            text_put(&b, item);
+            for (j = 0; j < i; j++) {
+                sprintf(item, "%s\"dsadb rows %lu\".o", j ? ", " : "", (unsigned long)j + 1);
+                text_put(&b, item);
+            }
+            if (i > 1) text_put(&b, ")");
+        }
+        text_put(&b, ") AS \"dsadb srf\"(");
+        for (i = 0; i < srf->count; i++) {
+            sprintf(item, "%sv%lu", i ? ", " : "", (unsigned long)i + 1);
+            text_put(&b, item);
+            if (srf->calls[i].kind < 12) continue;
+            sprintf(item, ", w%lu", (unsigned long)i + 1);
+            text_put(&b, item);
+        }
+        text_put(&b, ")");
+    }
     if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return; }
     q = *p;
     q.sql = db_arena_copy(p->stmt, b.data, b.size);
@@ -24686,6 +24860,23 @@ static void projection_list(parser_t *p)
             p->stmt->star = 1;
             projection.name = "*";
             star_modifiers(p, &projection);
+        } else if (projection.expr->op == OP_RECORD_FIELD && !strcmp(projection.expr->name, "*") &&
+                   projection.expr->left->op == OP_RECORD && projection.expr->left->name &&
+                   !strcmp(projection.expr->left->name, "dsadb each")) {
+            /* (jsonb_each(j)).*: key and value. */
+            db_expr_t *key, *value;
+            key = projection.expr->left->left;
+            value = key->next;
+            key->next = value->next = NULL;
+            projection.expr = key;
+            projection.name = "key";
+            projection.named = 1;
+            if (ds_vec_push(&p->stmt->projections, &projection) != DS_OK) {
+                p->status = db_alloc_error(p->stmt->db);
+                break;
+            }
+            projection.expr = value;
+            projection.name = "value";
         } else if (projection.expr->op == OP_RECORD_FIELD && !strcmp(projection.expr->name, "*")) {
             /* (record).*: its fields, once its type is known (plan.c). */
             p->stmt->star = 1;
@@ -24695,6 +24886,10 @@ static void projection_list(parser_t *p)
             projection.named = 1;
         } else if (projection.expr->op == OP_RECORD_FIELD) {
             projection.name = projection.expr->name;
+        } else if (projection.expr->op == OP_COLUMN && projection.expr->qualifier &&
+                   !strcmp(projection.expr->qualifier, "dsadb srf")) {
+            /* (jsonb_each(j)).value: named as PostgreSQL names it. */
+            projection.name = figure_name(p, projection.text_start, projection.text_end);
         } else if (projection.expr->op == OP_COLUMN || projection.expr->op == OP_AGG) {
             projection.name = projection.expr->name;
             projection.named = projection.expr->op == OP_COLUMN;
@@ -25378,7 +25573,7 @@ static void select_rows(parser_t *p)
 {
     hierarchy_t *saved;
     distinct_on_t *on;
-    srf_item_t srf, *outer_srf;
+    srf_list_t srf, *outer_srf;
     on = NULL;
     memset(&srf, 0, sizeof(srf));
     saved = p->hier;
@@ -25403,7 +25598,17 @@ static void select_rows(parser_t *p)
     outer_srf = p->srf;
     p->srf = &srf;
     projection_list(p);
-    p->srf = outer_srf;
+    /* The query's other clauses take none. */
+    p->srf = NULL;
+    if (srf.parameters && p->status == DB_OK) {
+        const db_derived_t *d;
+        size_t count;
+        count = ds_vec_size(&p->stmt->parameters);
+        for (d = p->stmt->sources; d; d = d->next) count += d->parameters;
+        if (count > srf.mark)
+            p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, srf.start,
+                                      "a set-returning function's parameters come after the select list's others");
+    }
     if (srf.kind && p->hier && p->status == DB_OK)
         p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, srf.start,
                                   "a set-returning function in a hierarchical query's select list");
@@ -25439,9 +25644,15 @@ static void select_rows(parser_t *p)
             e = ((db_projection_t *)ds_vec_at(&p->stmt->projections, i))->expr;
             grouped = has_op(e, OP_AGG, 0) || has_op(e, OP_WINDOW, 0);
         }
-        if (grouped)
+        if (grouped) {
+            for (i = 0; i < ds_vec_size(&p->stmt->projections); i++)
+                if (aggregate_reads_srf(((db_projection_t *)ds_vec_at(&p->stmt->projections, i))->expr, 0, 0))
+                    break;
             p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, srf.start,
+                                      i < ds_vec_size(&p->stmt->projections) ?
+                                      "aggregate function calls cannot contain set-returning function calls" :
                                       "a set-returning function in the select list of a grouped or windowed query");
+        }
     }
     p->hier_tail = p->hier;
     p->hier = saved;
@@ -25451,6 +25662,7 @@ static void select_rows(parser_t *p)
         if (keyword(p, "order") && p->tail_stmt == p->stmt) p->distinct_on = on;
         else distinct_on_qualify(p, on);
     }
+    p->srf = outer_srf;
 }
 
 static void table_query(parser_t *p)
