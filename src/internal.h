@@ -3869,6 +3869,8 @@ int db_numeric_compare(const db_value_t *a, const db_value_t *b);
 unsigned long db_numeric_hash(const db_value_t *value);
 db_status_t db_numeric_op(db_t *db, db_op_t op, const db_value_t *a,
                           const db_value_t *b, size_t offset, db_value_t *out);
+db_status_t db_numeric_power(db_t *db, const db_value_t *x, const db_value_t *y, size_t offset,
+                             db_value_t *out);
 int db_primary_key(const db_value_t *v, db_key_t *out);
 int db_bigint_copy(const db_value_t *v, db_value_t *out);
 size_t db_bigint_text_long(const db_value_t *v, char *out, long *n);

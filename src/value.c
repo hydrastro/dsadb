@@ -1647,6 +1647,10 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
         case OP_REM: r = fmod(x, y); break;
         default: r = x; break;
         }
+        /* A product or quotient too small for a DOUBLE fails, as in
+         * PostgreSQL, rather than becoming zero. */
+        if (r == 0.0 && x != 0.0 && ((op == OP_MUL && y != 0.0) || op == OP_DIV))
+            return db_fail(db, DB_RANGE, offset, "value out of range: underflow");
         return db_double_value(db, r, offset, out);
     }
     if ((op == OP_POS || op == OP_NEG || (op >= OP_ADD && op <= OP_REM)) &&

@@ -1,5 +1,6 @@
 #include "internal.h"
 #include <dsa/algorithms/hash.h>
+#include <float.h>
 #include <locale.h>
 #include <math.h>
 #include <stdio.h>
@@ -331,27 +332,100 @@ double db_to_double(const db_value_t *v)
     return parse_real(buf);
 }
 
-/* Shortest of 15 to 17 significant digits that converts back exactly. */
+/* digits[0..n) times 10^exponent as a double. */
+static double digits_real(int negative, const char *digits, int n, int exponent)
+{
+    char text[40];
+    int at;
+    at = 0;
+    if (negative) text[at++] = '-';
+    text[at++] = digits[0];
+    text[at++] = '.';
+    memcpy(text + at, digits + 1, (size_t)(n - 1));
+    at += n - 1;
+    sprintf(text + at, "e%d", exponent);
+    return parse_real(text);
+}
+
+/* The fewest significant digits that read back as the value, laid out as
+ * PostgreSQL's float8 output and %g at fifteen digits are: an exponent
+ * below -4 or from 15 up written as one, other values plainly. Up to
+ * fifteen digits the correctly rounded ones are the shortest, the first
+ * of them that reads back with its zeros dropped. At sixteen they can
+ * miss where a power of two's gap below is half the one above, and the
+ * decimal a last digit away reads back instead. */
 size_t db_format_double(double value, char *out)
 {
-    char point, check[40], *p;
-    int precision;
+    char text[40], digits[20], *e;
+    int precision, n, i, exponent, negative, len, way;
     if (!out) return 0;
-    if (value == 0.0) { strcpy(out, "0"); return 1; }
-    point = decimal_point();
-    for (precision = 15; precision <= 17; precision++) {
-        sprintf(out, "%.*g", precision, value);
-        if (point != '.')
-            for (p = out; *p; p++) if (*p == point) *p = '.';
-        strcpy(check, out);
-        if (parse_real(check) == value) break;
+    if (value == 0.0) {
+        strcpy(out, "0");
+        return 1;
     }
-    return strlen(out);
+    negative = value < 0;
+    /* A subnormal holds fewer digits: from one up the first that reads back. */
+    for (precision = (negative ? -value : value) < DBL_MIN ? 1 : 15;; precision++) {
+        sprintf(text, "%.*e", precision - 1, negative ? -value : value);
+        n = precision;
+        digits[0] = text[0];
+        memcpy(digits + 1, text + 2, (size_t)(n - 1));
+        e = strchr(text, 'e');
+        exponent = e ? atoi(e + 1) : 0;
+        if (precision == 17 || digits_real(negative, digits, n, exponent) == value) break;
+        if (precision < 16) continue;
+        for (way = 1; way >= -1; way -= 2) {
+            char next[20];
+            int moved;
+            memcpy(next, digits, (size_t)n);
+            moved = exponent;
+            for (i = n - 1; i >= 0 && next[i] == (way > 0 ? '9' : '0'); i--) next[i] = way > 0 ? '0' : '9';
+            if (i >= 0) next[i] = (char)(next[i] + way);
+            if (i < 0 || next[0] == '0') {
+                /* 9.99... up to 10, or 1.00... down below 1. */
+                memset(next, way > 0 ? '0' : '9', (size_t)n);
+                if (way > 0) next[0] = '1';
+                moved += way;
+            }
+            if (digits_real(negative, next, n, moved) == value) {
+                memcpy(digits, next, (size_t)n);
+                exponent = moved;
+                break;
+            }
+        }
+        if (way >= -1) break;
+    }
+    while (n > 1 && digits[n - 1] == '0') n--;
+    len = 0;
+    if (negative) out[len++] = '-';
+    if (exponent < -4 || exponent >= 15) {
+        out[len++] = digits[0];
+        if (n > 1) {
+            out[len++] = '.';
+            memcpy(out + len, digits + 1, (size_t)(n - 1));
+            len += n - 1;
+        }
+        sprintf(out + len, "e%c%02d", exponent < 0 ? '-' : '+', exponent < 0 ? -exponent : exponent);
+        return strlen(out);
+    }
+    if (exponent < 0) {
+        out[len++] = '0';
+        out[len++] = '.';
+        for (i = 1; i < -exponent; i++) out[len++] = '0';
+        memcpy(out + len, digits, (size_t)n);
+        len += n;
+    } else
+        for (i = 0; i <= exponent || i < n; i++) {
+            if (i == exponent + 1) out[len++] = '.';
+            out[len++] = i < n ? digits[i] : '0';
+        }
+    out[len] = '\0';
+    return (size_t)len;
 }
 
 db_status_t db_double_value(db_t *db, double value, size_t offset, db_value_t *out)
 {
-    if (!finite_real(value)) return db_fail(db, DB_RANGE, offset, "DOUBLE PRECISION value out of range");
+    if (!finite_real(value)) return db_fail(db, DB_RANGE, offset, "value out of range: overflow");
     db_value_clear(out);
     out->type = DB_DOUBLE;
     out->u.real = value == 0.0 ? 0.0 : value;
@@ -802,6 +876,446 @@ db_status_t db_numeric_op(db_t *db, db_op_t op, const db_value_t *x,
         return db_fail(db,DB_RANGE,offset,"numeric arithmetic overflow");
     pack(out,type,&r,neg,scale);
     return DB_OK;
+}
+
+/* POWER of exact numbers as PostgreSQL's numeric gives it. A working
+ * number m * 10^-s keeps WORK significant digits, half of what a product
+ * of two of them needs, and notes when a nonzero digit was dropped. */
+#define WORK ((3 * DB_PRECISION + 2) / 2 - 2)
+
+typedef struct wide {
+    magnitude_t m;
+    long s;
+    int negative, inexact;
+} wide_t;
+
+static const char ln10_text[] = "230258509299404568401799145468436420760110148862877297603332790";
+static const char ln2_text[] = "693147180559945309417232121458176568075500134360255254120680009";
+
+static void w_trim(wide_t *w)
+{
+    int drop, i;
+    trim(&w->m);
+    if (!w->m.n) {
+        w->s = 0;
+        w->negative = 0;
+        return;
+    }
+    drop = w->m.n > WORK ? w->m.n - WORK : 0;
+    for (i = 0; i < drop; i++)
+        if (w->m.d[i]) w->inexact = 1;
+    while (!w->m.d[drop]) drop++;
+    if (drop) {
+        shift(&w->m, -drop);
+        w->s -= drop;
+    }
+}
+
+static void w_set(wide_t *w, unsigned long v, int negative)
+{
+    from_word(&w->m, v);
+    w->s = 0;
+    w->negative = negative;
+    w->inexact = 0;
+    w_trim(w);
+}
+
+static void w_from(wide_t *w, const magnitude_t *a, int scale, int negative)
+{
+    w->m = *a;
+    w->s = scale;
+    w->negative = negative;
+    w->inexact = 0;
+    w_trim(w);
+}
+
+/* A constant from its digits, `whole` of them before the point. */
+static void w_constant(wide_t *w, const char *digits, int whole)
+{
+    int n, i;
+    n = (int)strlen(digits);
+    for (i = 0; i < n; i++) w->m.d[i] = (unsigned char)(digits[n - 1 - i] - '0');
+    w->m.n = n;
+    w->s = n - whole;
+    w->negative = 0;
+    w->inexact = 1;
+    w_trim(w);
+}
+
+/* The power of ten just above w's leading digit. */
+static long w_top(const wide_t *w)
+{
+    return (long)w->m.n - w->s;
+}
+
+/* Its leading fifteen digits as a double, scaled by an exact power of
+ * ten where one is (|k| up to 22), so a short value converts exactly. */
+static double w_double(const wide_t *w)
+{
+    double v;
+    long k;
+    int i, from;
+    v = 0;
+    from = w->m.n > 15 ? w->m.n - 15 : 0;
+    for (i = w->m.n; i-- > from;) v = v * 10 + w->m.d[i];
+    k = from - w->s;
+    if (k < 0) v /= pow(10.0, (double)-k);
+    else if (k) v *= pow(10.0, (double)k);
+    return w->negative ? -v : v;
+}
+
+static void w_mul(const wide_t *a, const wide_t *b, wide_t *r)
+{
+    wide_t t;
+    multiply(&a->m, &b->m, &t.m);
+    t.s = a->s + b->s;
+    t.negative = a->negative != b->negative;
+    t.inexact = a->inexact || b->inexact;
+    w_trim(&t);
+    *r = t;
+}
+
+/* a / b (b nonzero), its quotient a digit past WORK and truncated. */
+static void w_div(const wide_t *a, const wide_t *b, wide_t *r)
+{
+    magnitude_t num, rem;
+    wide_t t;
+    int k;
+    num = a->m;
+    k = WORK + 1 + b->m.n - num.n;
+    if (k < 0) k = 0;
+    shift(&num, k);
+    divide(&num, &b->m, &t.m, &rem);
+    t.s = a->s + k - b->s;
+    t.negative = a->negative != b->negative;
+    t.inexact = a->inexact || b->inexact || rem.n != 0;
+    w_trim(&t);
+    *r = t;
+}
+
+/* w / k for a small k. */
+static void w_div_small(wide_t *w, unsigned k)
+{
+    unsigned long rem;
+    int i, grow;
+    if (!w->m.n) return;
+    grow = WORK + 2 - w->m.n;
+    if (grow > 0) {
+        shift(&w->m, grow);
+        w->s += grow;
+    }
+    rem = 0;
+    for (i = w->m.n; i-- > 0;) {
+        rem = rem * 10 + w->m.d[i];
+        w->m.d[i] = (unsigned char)(rem / k);
+        rem %= k;
+    }
+    if (rem) w->inexact = 1;
+    w_trim(w);
+}
+
+/* w at scale s, the digits below 10^-s dropped. */
+static void w_align(wide_t *w, long s)
+{
+    long drop, i;
+    if (w->s < s) shift(&w->m, (int)(s - w->s));
+    else if (w->s > s) {
+        drop = w->s - s;
+        for (i = 0; i < drop && i < w->m.n; i++)
+            if (w->m.d[i]) w->inexact = 1;
+        if (drop >= w->m.n) w->m.n = 0;
+        else shift(&w->m, -(int)drop);
+    }
+    w->s = s;
+}
+
+/* a + b, signed: at the finer scale, unless that needs more than a few
+ * digits past WORK below the larger one's leading digit. */
+static void w_add(const wide_t *a, const wide_t *b, wide_t *r)
+{
+    wide_t x, y;
+    long s, top;
+    int inexact;
+    if (!a->m.n || !b->m.n) {
+        inexact = a->inexact || b->inexact;
+        *r = a->m.n ? *a : *b;
+        r->inexact = inexact;
+        return;
+    }
+    x = *a;
+    y = *b;
+    top = w_top(&x) > w_top(&y) ? w_top(&x) : w_top(&y);
+    s = x.s > y.s ? x.s : y.s;
+    if (top + s > WORK + 4) s = WORK + 4 - top;
+    w_align(&x, s);
+    w_align(&y, s);
+    inexact = x.inexact || y.inexact;
+    if (x.negative == y.negative) add(&x.m, &y.m);
+    else if (compare(&x.m, &y.m) >= 0) subtract(&x.m, &y.m);
+    else {
+        subtract(&y.m, &x.m);
+        x = y;
+    }
+    x.inexact = inexact;
+    w_trim(&x);
+    *r = x;
+}
+
+/* w rounded half away from zero to `places` decimals. */
+static void w_round(wide_t *w, long places)
+{
+    long drop;
+    int up;
+    drop = w->s - places;
+    if (drop <= 0 || !w->m.n) return;
+    up = drop <= w->m.n && w->m.d[drop - 1] >= 5;
+    if (drop >= w->m.n) w->m.n = 0;
+    else shift(&w->m, -(int)drop);
+    w->s = places;
+    if (up) increment(&w->m);
+    w_trim(w);
+}
+
+/* ln x, x > 0: x = r 2^k 10^e with r within a factor of the square root
+ * of 2 from 1, and ln r = 2 atanh z for z = (r - 1) / (r + 1), at most
+ * 0.18, whose series of odd powers gains over 1.5 digits a term. */
+static void w_ln(const wide_t *x, wide_t *out)
+{
+    wide_t r, one, num, den, z, z2, term, part, sum, c;
+    double lead;
+    long e;
+    int k, i;
+    r = *x;
+    e = (long)r.m.n - 1 - r.s;
+    r.s = r.m.n - 1;
+    r.negative = 0;
+    lead = w_double(&r);
+    k = lead < 1.4142135623730951 ? 0 : lead < 2.8284271247461903 ? 1 : lead < 5.6568542494923806 ? 2 : 3;
+    for (i = 0; i < k; i++) {
+        times_small(&r.m, 5);
+        r.s++;
+    }
+    w_trim(&r);
+    w_set(&one, 1, 1);
+    w_add(&r, &one, &num);
+    one.negative = 0;
+    w_add(&r, &one, &den);
+    w_div(&num, &den, &z);
+    w_mul(&z, &z, &z2);
+    sum = term = z;
+    for (i = 3; term.m.n; i += 2) {
+        w_mul(&term, &z2, &term);
+        part = term;
+        w_div_small(&part, (unsigned)i);
+        if (!part.m.n || w_top(&part) < w_top(&sum) - WORK - 2) break;
+        w_add(&sum, &part, &sum);
+    }
+    w_add(&sum, &sum, &sum);
+    if (k) {
+        w_constant(&c, ln2_text, 0);
+        w_set(&part, (unsigned long)k, 0);
+        w_mul(&c, &part, &c);
+        w_add(&sum, &c, &sum);
+    }
+    if (e) {
+        w_constant(&c, ln10_text, 1);
+        w_set(&part, (unsigned long)(e < 0 ? -e : e), e < 0);
+        w_mul(&c, &part, &c);
+        w_add(&sum, &c, &sum);
+    }
+    *out = sum;
+}
+
+/* e^v for |v| up to a few hundred: v = n ln 10 + t, e^t from its series
+ * at t / 1024, squared ten times. */
+static void w_exp(const wide_t *v, wide_t *out)
+{
+    wide_t t, c, part, term, sum;
+    long n;
+    int i;
+    w_set(&sum, 1, 0);
+    if (!v->m.n) {
+        *out = sum;
+        return;
+    }
+    n = (long)floor(w_double(v) / 2.302585092994046 + 0.5);
+    t = *v;
+    if (n) {
+        w_constant(&c, ln10_text, 1);
+        w_set(&part, (unsigned long)(n < 0 ? -n : n), n > 0);
+        w_mul(&c, &part, &c);
+        w_add(&t, &c, &t);
+    }
+    w_set(&part, 9765625UL, 0);
+    w_mul(&t, &part, &t);
+    if (t.m.n) t.s += 10;
+    term = sum;
+    for (i = 1; t.m.n; i++) {
+        w_mul(&term, &t, &term);
+        w_div_small(&term, (unsigned)i);
+        if (!term.m.n || w_top(&term) < w_top(&sum) - WORK - 2) break;
+        w_add(&sum, &term, &sum);
+    }
+    for (i = 0; i < 10; i++) w_mul(&sum, &sum, &sum);
+    sum.s -= n;
+    sum.inexact = 1;
+    *out = sum;
+}
+
+/* |base|^e by squaring. */
+static void w_power(const wide_t *base, unsigned long e, wide_t *out)
+{
+    wide_t acc, b;
+    w_set(&acc, 1, 0);
+    b = *base;
+    while (e) {
+        if (e & 1) w_mul(&acc, &b, &acc);
+        e >>= 1;
+        if (e) w_mul(&b, &b, &b);
+    }
+    *out = acc;
+}
+
+/* log10 |a| as PostgreSQL's numeric power estimates it for the result's
+ * scale: from up to four leading base-10000 digits, those at and below
+ * the one holding the leading decimal digit, down to the last nonzero. */
+static double leading_log10(const magnitude_t *a, int scale)
+{
+    double lead;
+    int top, low, wt, wl, g, i, at, v;
+    top = a->n - 1 - scale;
+    for (low = 0; low < a->n && !a->d[low]; low++) {}
+    low -= scale;
+    wt = top >= 0 ? top / 4 : -((3 - top) / 4);
+    wl = low >= 0 ? low / 4 : -((3 - low) / 4);
+    if (wl < wt - 3) wl = wt - 3;
+    lead = 0;
+    for (g = wt; g >= wl; g--) {
+        for (i = 3, v = 0; i >= 0; i--) {
+            at = 4 * g + i + scale;
+            v = v * 10 + (at >= 0 && at < a->n ? a->d[at] : 0);
+        }
+        lead = lead * 10000.0 + v;
+    }
+    return log10(lead) + 4.0 * wl;
+}
+
+/* PostgreSQL's result scale: 16 significant digits at least by the
+ * estimated weight, no fewer places than either operand has, at most
+ * 1000. */
+static int power_scale(double weight, int sa, int sb)
+{
+    int scale;
+    if (weight > 1000) weight = 1000;
+    if (weight < -1000) weight = -1000;
+    scale = 16 - (int)weight;
+    if (scale < sa) scale = sa;
+    if (scale < sb) scale = sb;
+    if (scale < 0) scale = 0;
+    return scale > 1000 ? 1000 : scale;
+}
+
+/* r rounded half away from zero to `scale` places, fewer where the 38
+ * digits a DECIMAL holds need it; past them in the integer part it fails. */
+static db_status_t w_result(db_t *db, const wide_t *r, int scale, size_t offset, db_value_t *out)
+{
+    magnitude_t m;
+    long top, drop;
+    int places, up;
+    top = r->m.n ? w_top(r) : 0;
+    if (top > DB_PRECISION) return db_fail(db, DB_RANGE, offset, "numeric arithmetic overflow");
+    places = scale < DB_PRECISION ? scale : DB_PRECISION;
+    if (top > 0 && top + places > DB_PRECISION) places = DB_PRECISION - (int)top;
+    for (;;) {
+        m = r->m;
+        drop = r->s - places;
+        if (drop > 0) {
+            up = drop <= m.n && m.d[drop - 1] >= 5;
+            if (drop >= m.n) m.n = 0;
+            else shift(&m, -(int)drop);
+            if (up) increment(&m);
+        } else if (drop < 0) shift(&m, (int)-drop);
+        if (m.n <= DB_PRECISION) break;
+        if (!places) return db_fail(db, DB_RANGE, offset, "numeric arithmetic overflow");
+        places--;
+    }
+    pack(out, DB_DECIMAL, &m, r->negative, places);
+    return DB_OK;
+}
+
+db_status_t db_numeric_power(db_t *db, const db_value_t *x, const db_value_t *y, size_t offset,
+                             db_value_t *out)
+{
+    magnitude_t a, b;
+    wide_t base, power, one, l, t;
+    double big, weight;
+    long places;
+    int na, nb, sa, sb, integral, odd, small, near, i;
+    unpack(x, &a, &na, &sa);
+    unpack(y, &b, &nb, &sb);
+    trim(&a);
+    trim(&b);
+    integral = 1;
+    for (i = 0; i < sb && i < b.n; i++)
+        if (b.d[i]) integral = 0;
+    big = 0;
+    for (i = b.n; i-- > sb;) big = big * 10 + b.d[i];
+    odd = integral && b.n > sb && b.d[sb] % 2;
+    /* PostgreSQL squares its way to an integral power that fits 32 bits;
+     * any other is exp(y ln x). */
+    small = integral && big <= (nb ? 2147483648.0 : 2147483647.0);
+    if (!a.n) {
+        if (nb && b.n) return db_fail(db, DB_RANGE, offset, "zero raised to a negative power is undefined");
+        w_set(&power, b.n ? 0UL : 1UL, 0);
+        return w_result(db, &power, small ? power_scale(0, sa, sb) : 16, offset, out);
+    }
+    if (na && !integral)
+        return db_fail(db, DB_RANGE, offset, "a negative number raised to a non-integer power yields a complex result");
+    w_from(&base, &a, sa, 0);
+    if (small) {
+        weight = leading_log10(&a, sa) * (nb ? -big : big);
+        if (weight > DB_PRECISION + 1) return db_fail(db, DB_RANGE, offset, "numeric arithmetic overflow");
+        if (weight < -(DB_PRECISION + 2)) w_set(&power, 0, 0);
+        else {
+            w_power(&base, (unsigned long)big, &power);
+            if (nb) {
+                w_set(&one, 1, 0);
+                w_div(&one, &power, &power);
+            }
+        }
+        power.negative = na && odd && power.m.n;
+        return w_result(db, &power, power_scale(weight, sa, sb), offset, out);
+    }
+    w_ln(&base, &l);
+    /* The scale comes from a run at about eight digits: ln x rounded to
+     * 8 - w places, w the decimal weight of ln x (for x from 0.9 to 1.1
+     * that of x - 1), times y rounded alike, times log10 e. */
+    w_set(&t, 9, 1);
+    t.s = 1;
+    w_add(&base, &t, &t);
+    near = !t.negative;
+    w_set(&t, 11, 1);
+    t.s = 1;
+    w_add(&base, &t, &t);
+    if (near && (t.negative || !t.m.n)) {
+        w_set(&one, 1, 1);
+        w_add(&base, &one, &t);
+        places = t.m.n ? 8 - (w_top(&t) - 1) : 8;
+    } else places = 8 - (long)(int)log10(fabs(w_double(&l)));
+    t = l;
+    w_round(&t, places);
+    w_from(&power, &b, sb, nb);
+    w_mul(&t, &power, &t);
+    w_round(&t, places);
+    weight = w_double(&t) * 0.434294481903252;
+    if (weight > DB_PRECISION + 1) return db_fail(db, DB_RANGE, offset, "numeric arithmetic overflow");
+    if (weight < -(DB_PRECISION + 2)) w_set(&t, 0, 0);
+    else {
+        w_mul(&l, &power, &t);
+        w_exp(&t, &t);
+    }
+    t.negative = na && odd && t.m.n;
+    return w_result(db, &t, power_scale(weight, sa, sb), offset, out);
 }
 
 /* Positive places retain at most the input scale. Negative places round
@@ -1579,7 +2093,10 @@ db_status_t db_math_function(db_t *db, const db_instruction_t *ins, const db_val
             r = x < 0 ? -root : root;
         }
         break;
-    case OP_EXP: r = exp(x); break;
+    case OP_EXP:
+        r = exp(x);
+        if (r == 0.0) return db_fail(db, DB_RANGE, ins->offset, "value out of range: underflow");
+        break;
     case OP_LN: case OP_LOG10:
         if (x <= 0) return db_fail(db, DB_RANGE, ins->offset, "logarithm of a non-positive number");
         r = ins->op == OP_LN ? log(x) : log10(x);
@@ -1623,10 +2140,13 @@ db_status_t db_math_function(db_t *db, const db_instruction_t *ins, const db_val
     case OP_RADIANS: r = x * (pi / 180.0); break;
     case OP_PI: r = pi; break;
     case OP_POWER:
-        if (x == 0.0 && y < 0) return db_fail(db, DB_RANGE, ins->offset, "zero raised to a negative power");
+        if (x == 0.0 && y < 0)
+            return db_fail(db, DB_RANGE, ins->offset, "zero raised to a negative power is undefined");
         if (x < 0 && floor(y) != y)
-            return db_fail(db, DB_RANGE, ins->offset, "negative number raised to a fractional power");
+            return db_fail(db, DB_RANGE, ins->offset,
+                           "a negative number raised to a non-integer power yields a complex result");
         r = pow(x, y);
+        if (r == 0.0 && x != 0.0) return db_fail(db, DB_RANGE, ins->offset, "value out of range: underflow");
         break;
     default: return db_fail(db, DB_ERROR, ins->offset, "invalid math function");
     }

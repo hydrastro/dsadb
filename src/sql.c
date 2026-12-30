@@ -6677,13 +6677,9 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
             tail = NULL;
             add_arg(parent,&tail,left);
             add_arg(parent,&tail,expression(p,precedence+1));
-            if (op == OP_POWER) {
-                /* PostgreSQL's ^, left to right: POWER, an integer's as a
-                 * DOUBLE (scalar.c). */
-                parent->value.type = DB_INTEGER;
-                parent->value.u.basic.integer = 1;
-            } else if (op == OP_TS_MATCH) parent->index = 2;
-            else if (op != OP_PIPE && op != OP_ARRAY_OVERLAP && !DB_JSONB_OP(op)) {
+            /* PostgreSQL's ^ is POWER, left to right. */
+            if (op == OP_TS_MATCH) parent->index = 2;
+            else if (op != OP_PIPE && op != OP_ARRAY_OVERLAP && op != OP_POWER && !DB_JSONB_OP(op)) {
                 vector_literal(p, parent->left);
                 if (parent->left) vector_literal(p, parent->left->next);
             }

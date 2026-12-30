@@ -888,7 +888,9 @@ static int method(jt_t *t, jexpr_t *out, const char *name)
                 else if (IS("remainder", 1) || IS("mod", 1)) ok = jform(t, out, "MOD(%r, %0)", out, args, k, NULL);
                 else if (IS("negate", 0)) ok = jform(t, out, "(- %r)", out, args, k, NULL);
                 else if (IS("abs", 0)) ok = jform(t, out, "ABS(%r)", out, args, k, NULL);
-                else if (IS("pow", 1)) ok = jform(t, out, "POWER(%r, %0)", out, args, k, NULL);
+                else if (IS("pow", 1))
+                    ok = jform(t, out, k == 'D' ? "POWER(%r, %0)" : "CAST(POWER(%r, %0) AS DECIMAL(38, 0))", out, args,
+                               k, NULL);
                 else if (IS("signum", 0)) ok = jform(t, out, "CAST(SIGN(%r) AS INTEGER)", out, args, 'i', NULL);
                 (void)cast;
             }
@@ -1142,7 +1144,7 @@ static int static_member(jt_t *t, jexpr_t *out, const char *cls, const char *nam
 #define IS(c, n, k) (!strcmp(cls, c) && !strcmp(name, n) && count == (k))
     if (!strcmp(cls, "Math")) {
         static const struct { const char *name; size_t args; const char *sql; } math[] = {
-            {"sqrt", 1, "SQRT(%0)"}, {"cbrt", 1, "POWER(%0, 1.0 / 3)"}, {"pow", 2, "POWER(%0, %1)"},
+            {"sqrt", 1, "SQRT(%0)"}, {"cbrt", 1, "CBRT(%0)"}, {"pow", 2, "POWER(%0, %1)"},
             {"exp", 1, "EXP(%0)"}, {"log", 1, "LN(%0)"}, {"log10", 1, "LOG10(%0)"}, {"floor", 1, "FLOOR(%0)"},
             {"ceil", 1, "CEIL(%0)"}, {"sin", 1, "SIN(%0)"}, {"cos", 1, "COS(%0)"}, {"tan", 1, "TAN(%0)"},
             {"asin", 1, "ASIN(%0)"}, {"acos", 1, "ACOS(%0)"}, {"atan", 1, "ATAN(%0)"},

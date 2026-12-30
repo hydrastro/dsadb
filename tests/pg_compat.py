@@ -3028,6 +3028,62 @@ def operators(dsadb):
     db.close()
 
 
+def numeric_power(dsadb):
+    """power and ^ typed as PostgreSQL resolves them (a numeric where one
+    meets no double, else a double), a numeric power at PostgreSQL's scale
+    (16 significant digits at least, never fewer places than an operand),
+    rounded half away from zero; doubles that underflow fail; a double's
+    text is the shortest that reads back, laid out as float8 output."""
+    db = dsadb.connect()
+    for sql, want in (
+            ("power(2.5, 2)", "6.2500000000000000"), ("power(2.5, 3)", "15.625000000000000"),
+            ("power(2.5, -2)", "0.1600000000000000"), ("power(1.5, -3)", "0.2962962962962963"),
+            ("power(-1.5, -3)", "-0.2962962962962963"), ("power(3.0, -5)", "0.004115226337448560"),
+            ("power(10.0, 3)", "1000.0000000000000"), ("power(0.1, 3)", "0.0010000000000000000"),
+            ("power(0.5, 23)", "0.0000001192092895507813"), ("power(-0.5, 23)", "-0.0000001192092895507813"),
+            ("power(2.0, 100)", "1267650600228229401496703205376.0"), ("power(99999.5, 3)", "999985000074999.88"),
+            ("power(1.23456789012345678901234, 2)", "1.52415787532388367504952"),
+            ("power(1.23456789012345678901234, -2)", "0.65610001180980016061329"),
+            ("power(1.000001, 100000)", "1.1051708628171399"), ("power(1.1, 10)", "2.5937424601000000"),
+            ("power(0.0, 2)", "0.0000000000000000"), ("power(0.0, 0)", "1.0000000000000000"),
+            ("power(0.00000000000000000000, 0)", "1.00000000000000000000"), ("power(2.5, 0)", "1.0000000000000000"),
+            ("power(2.5, 2.0)", "6.2500000000000000"), ("power(-2.0, 3.0)", "-8.0000000000000000"),
+            ("power(100.0, 0.5)", "10.000000000000000"), ("power(4.0, 0.5)", "2.0000000000000000"),
+            ("power(10.0, 0.5)", "3.1622776601683793"), ("power(2, 3.5)", "11.313708498984760"),
+            ("power(1000.0, 0.3333333333333333)", "9.9999999999999977"), ("power(0.5, 0.5)", "0.7071067811865475"),
+            ("power(123.456, -1.5)", "0.0007290069984559876"), ("power(100.0, 1.5)", "1000.0000000000000"),
+            ("power(1.000001, 1000000.5)", "2.7182818284592718"), ("power(1.0, 2147483648)", "1.0000000000000000"),
+            ("power(1.5, 200.5)", "202440518355890068831634411684440407.4"),
+            ("power(2.000000000000000000000, 0.5)", "1.414213562373095048802"),
+            ("power(0.0, 0.5)", "0.0000000000000000"), ("power(4, 0.5)", "2.0000000000000000"),
+            ("2.0 ^ -2", "0.2500000000000000"), ("power(2, 10)", "1024"), ("power(10, -3)", "0.001"),
+            ("power(2, -44)", "5.684341886080802e-14"), ("power(12094, 4)", "2.1393402250106896e+16"),
+            ("power(-19, 12)", "2.213314919066161e+15"), ("power(2::bigint, 62)", "4.611686018427388e+18"),
+            ("1234567890123456::float8", "1.234567890123456e+15"), ("123456789012345.6::float8", "123456789012345.6"),
+            ("0.00001234::float8", "1.234e-05"), ("1e15::float8", "1e+15"), ("1e14::float8", "100000000000000")):
+        case(db, "SELECT CAST(" + sql + " AS TEXT)", [(want,)])
+    for sql, want in (
+            ("pg_typeof(power(2, 3))", "double precision"), ("pg_typeof(power(2.5, 2))", "numeric"),
+            ("pg_typeof(power(2, 0.5))", "numeric"), ("pg_typeof(power(2.5, 2::float8))", "double precision"),
+            ("pg_typeof(2::bigint ^ 2)", "double precision"), ("pg_typeof(power(NULL, 2.5))", "numeric")):
+        case(db, "SELECT CAST(" + sql + " AS TEXT)", [(want,)])
+    for sql, want in (
+            ("power(0.0, -1)", "zero raised to a negative power is undefined"),
+            ("power(0, -1)", "zero raised to a negative power is undefined"),
+            ("power(0.0, -0.5)", "zero raised to a negative power is undefined"),
+            ("power(-2.0, 0.5)", "a negative number raised to a non-integer power yields a complex result"),
+            ("power(-8, 1.5::float8)", "a negative number raised to a non-integer power yields a complex result"),
+            ("power(10, -400)", "underflow"), ("power(10, 400)", "overflow"),
+            ("1e-300::float8 * 1e-300::float8", "underflow"), ("1e-300::float8 / 1e300::float8", "underflow"),
+            ("exp(-1000::float8)", "underflow")):
+        case(db, "SELECT " + sql, want)
+    case(db, "SELECT power(x, 2), x ^ -1 FROM (VALUES (2.5), (NULL)) AS v (x) ORDER BY 1 NULLS FIRST",
+         [(None, None), (decimal.Decimal("6.25"), decimal.Decimal("0.4"))])
+    case(db, "SELECT CAST(power(?, 2) AS TEXT), CAST(power(2.5, ?) AS TEXT)", [("6.25", "6.2500000000000000")],
+         [2.5, 2])
+    db.close()
+
+
 def json_records(dsadb):
     """jsonb_to_record and jsonb_to_recordset with a column definition
     list: members cast to the columns' types, JSON columns as they are,
@@ -4993,6 +5049,7 @@ def main():
         array_sets(dsadb)
         array_functions(dsadb)
         operators(dsadb)
+        numeric_power(dsadb)
         json_records(dsadb)
         json_populate(dsadb)
         group_keys(dsadb)

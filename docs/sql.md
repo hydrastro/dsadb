@@ -401,7 +401,8 @@ is -2). These operators, `~` included, bind more loosely than `+` and
 PostgreSQL's other numeric operators are read too: `a ^ b` is POWER,
 from left to right (`2 ^ 3 ^ 2` is 64), binding tighter than `*` and
 looser than a sign (`-2 ^ 2` is 4); of integers it gives a DOUBLE
-PRECISION (`2 ^ -1` is 0.5), of a DECIMAL a DECIMAL. `|/ x` is the
+PRECISION (`2 ^ -1` is 0.5), of a DECIMAL that meets no DOUBLE a
+DECIMAL (`2.5 ^ 2` is 6.2500000000000000). `|/ x` is the
 square root, `||/ x` the cube root and `@ x` the absolute value, binding
 as `~` does (`|/ 16 + 9` is 5).
 
@@ -802,7 +803,9 @@ numeric literal with an exponent, such as `1e3` or `2.5E-4`, is a DOUBLE;
 `1.5` remains an exact DECIMAL. Arithmetic with a DOUBLE operand returns a
 DOUBLE and comparisons with INTEGER, BIGINT and DECIMAL convert the exact
 operand. Values are always finite: an overflow, a division by zero, NaN or
-infinity raises `DB_RANGE`, and negative zero becomes zero.
+infinity raises `DB_RANGE`, as a product, quotient, power or exponential
+too small for anything but zero does (`1e-300 * 1e-300` fails, as in
+PostgreSQL), and negative zero becomes zero.
 
 Every access path keeps that comparison's answer. An integer primary key
 looked up by a DOUBLE (`WHERE id = 3e0`, a float bound by Python's driver,
@@ -819,7 +822,7 @@ alike. `tests/mixed_keys.py` checks these paths against a model.
 | `SQRT`, `CBRT`, `EXP`, `LN`, `LOG10`, `LOG(x)`, `LOG(base, x)` | Roots, exponential and logarithms |
 | `SIN`, `COS`, `TAN`, `COT`, `ASIN`, `ACOS`, `ATAN`, `ATAN2(y, x)` | Trigonometry in radians |
 | `DEGREES`, `RADIANS`, `PI()` | Angle conversion |
-| `POWER(x, y)` | DOUBLE unless an exact base meets an INTEGER exponent |
+| `POWER(x, y)` | A DECIMAL where a DECIMAL meets no DOUBLE, else a DOUBLE |
 | `STDDEV`/`STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE`/`VAR_SAMP`, `VAR_POP` | Aggregates over any numeric input, with DISTINCT and FILTER: a DECIMAL of exact input, a DOUBLE of DOUBLEs |
 
 `SUM`, `MIN`, `MAX` and `AVG` of a DOUBLE return a DOUBLE. `ROUND`, `TRUNC`,
@@ -828,7 +831,19 @@ is a DECIMAL and of other numbers a DOUBLE, as in PostgreSQL. `PERCENT_RANK` and
 `CUME_DIST` return DOUBLE. CAST between DOUBLE and the exact types
 rounds half away from zero and checks the target range. `CAST(x AS TEXT)`
 and result vectors use the shortest decimal that converts back to the same
-binary value, independent of the C locale. Bind with `db_bind_double`.
+binary value, independent of the C locale, laid out as PostgreSQL writes a
+float8: with an exponent below 10^-4 and from 10^15 up (`1.234e-05`,
+`1e+15`), plainly between. Bind with `db_bind_double`.
+
+A DECIMAL power is PostgreSQL's numeric one: an integral exponent that
+fits 32 bits by repeated squaring, any other as exp(y ln x), carried to
+over 50 significant digits and rounded half away from zero to at least 16
+significant digits, never fewer places than either operand has
+(`POWER(2.5, -2)` is 0.1600000000000000, `POWER(2, 3.5)` is
+11.313708498984760, `POWER(1.000001, 100000)` is 1.1051708628171399).
+Zero to a negative power and a negative number to a fractional one fail
+(2201F); a result past the 38 digits a DECIMAL holds keeps fewer places,
+and past them in its integer part it fails (22003).
 The statistical aggregates of DOUBLEs use Welford's algorithm. Of exact
 values (SMALLINT, INTEGER, BIGINT, DECIMAL) they are exact, as PostgreSQL's
 numeric ones: the count n, the sum and the sum of squares give

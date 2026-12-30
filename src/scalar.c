@@ -488,20 +488,18 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         actual = (int)args[1].u.basic.integer;
         if ((!db_is_numeric(type) && type != DB_NULL && type != DB_UNKNOWN) ||
             (!db_is_numeric(actual) && actual != DB_NULL && actual != DB_UNKNOWN)) goto mismatch;
-        /* An exact base keeps its type under an INTEGER exponent, but
-         * PostgreSQL's ^ gives an integer's power as a DOUBLE. */
-        *out = type == DB_DOUBLE || (actual != DB_INTEGER && actual != DB_NULL && actual != DB_UNKNOWN) ||
-               (ins->value.type == DB_INTEGER && ins->value.u.basic.integer == 1 && type != DB_DECIMAL) ?
-               DB_DOUBLE : type;
+        /* As PostgreSQL resolves power and ^: a DECIMAL where one meets
+         * no DOUBLE, else a DOUBLE, integers' powers included. */
+        *out = (type == DB_DECIMAL || actual == DB_DECIMAL) && type != DB_DOUBLE && actual != DB_DOUBLE ?
+               DB_DECIMAL : DB_DOUBLE;
         return DB_OK;
     }
     if (op >= OP_GCD && op <= OP_FACTORIAL) {
-        for (i=0;i<ins->index;i++) {
+        for (i = 0; i < ins->index; i++) {
             actual = (int)args[i].u.basic.integer;
-            if (actual != DB_INTEGER && actual != DB_UNKNOWN && actual != DB_NULL &&
-                !(op==OP_POWER && !i && db_is_numeric(actual))) goto mismatch;
+            if (actual != DB_INTEGER && actual != DB_UNKNOWN && actual != DB_NULL) goto mismatch;
         }
-        *out = op == OP_POWER ? (int)args[0].u.basic.integer : DB_INTEGER;
+        *out = DB_INTEGER;
         return DB_OK;
     }
     if (op == OP_TIMESTAMPADD || op == OP_TIMESTAMPDIFF) {
@@ -1866,36 +1864,27 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         out->u.pair.x = db_to_double(&args[1]);
         return DB_OK;
     }
-    if (op == OP_POWER && (ins->result_type == DB_DOUBLE || args[0].type == DB_DOUBLE ||
-                           args[1].type != DB_INTEGER)) {
-        db_instruction_t power;
-        power = *ins;
-        return db_math_function(db, &power, args, out);
-    }
     if (op == OP_POWER) {
-        db_value_t base, acc, product;
+        db_value_t exact[2];
+        db_column_t decimal;
         db_status_t rc;
-        long exponent;
-        exponent = args[1].u.basic.integer;
-        if (exponent < 0) return db_fail(db,DB_RANGE,ins->offset,"POWER requires nonnegative exponent");
-        base = args[0];
-        db_value_clear(&acc);
-        acc.type = DB_INTEGER; acc.u.basic.integer = 1;
-        db_widen(&acc,base.type);
-        while (exponent) {
-            if (exponent%2) {
-                rc = db_apply(db,OP_MUL,&acc,&base,ins->offset,&product);
+        if (ins->result_type == DB_DOUBLE || !db_is_numeric(args[0].type) || !db_is_numeric(args[1].type) ||
+            (ins->result_type != DB_DECIMAL &&
+             ((args[0].type != DB_DECIMAL && args[1].type != DB_DECIMAL) || args[0].type == DB_DOUBLE ||
+              args[1].type == DB_DOUBLE)))
+            return db_math_function(db, ins, args, out);
+        /* A DOUBLE bound where a DECIMAL power was planned: its fifteen
+         * digits, as PostgreSQL casts one to numeric. */
+        memset(&decimal, 0, sizeof(decimal));
+        decimal.type = DB_DECIMAL;
+        for (i = 0; i < 2; i++) {
+            exact[i] = args[i];
+            if (args[i].type == DB_DOUBLE) {
+                rc = db_numeric_assign(db, &decimal, &args[i], &exact[i]);
                 if (rc != DB_OK) return rc;
-                acc = product;
-            }
-            exponent /= 2;
-            if (exponent) {
-                rc = db_apply(db,OP_MUL,&base,&base,ins->offset,&product);
-                if (rc != DB_OK) return rc;
-                base = product;
             }
         }
-        *out = acc; return DB_OK;
+        return db_numeric_power(db, &exact[0], &exact[1], ins->offset, out);
     }
     if (op == OP_GCD || op == OP_LCM || op == OP_FACTORIAL) {
         unsigned long x,y,a,b,r;
