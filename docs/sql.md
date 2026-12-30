@@ -269,8 +269,15 @@ functions validate UTF-8 and propagate NULL.
   digits. DISTINCT uses the shortest exact scale of each distinct value.
 - `ROUND(n[,places])` rounds halfway away from zero. `TRUNC(n[,places])`
   discards fractional digits toward zero. Negative places round to tens,
-  hundreds and higher powers of ten. Both preserve the input numeric type.
-  `FLOOR` and `CEILING` round toward negative and positive infinity.
+  hundreds and higher powers of ten. With places an exact number comes
+  back as PostgreSQL's numeric does, a DECIMAL of that many places
+  (`ROUND(25, 1)` is 25.0, `ROUND(2.5, 3)` is 2.500), none for negative
+  places; a DOUBLE stays one. Without places both keep the input's type,
+  as SQL's FLOOR and CEILING do (PostgreSQL gives an integer's as a DOUBLE
+  PRECISION). ROUND of a DOUBLE without places takes a tie to the even
+  integer, as PostgreSQL's does (2.5 to 2). `FLOOR` and `CEILING` round
+  toward negative and positive infinity. `div(a, b)` is PostgreSQL's
+  integer quotient, a DECIMAL.
 - `LEFT` and `RIGHT` count UTF-8 scalar values. A negative count drops
   that many characters from the opposite end. `STARTS_WITH` and `ENDS_WITH`
   compare counted bytes. `BIT_LENGTH` returns the byte length times eight.
@@ -343,9 +350,11 @@ expressions use UTC. On NixOS, run the event-duration report with
   named joins. A DATE can also be stored in a TIMESTAMP column.
 - `EXTRACT(field FROM value)` supports YEAR, QUARTER, MONTH, DAY, DOY, WEEK,
   ISOYEAR, ISODOW, HOUR, MINUTE, SECOND and MICROSECOND. WEEK and ISOYEAR
-  follow ISO week dates. ISODOW counts Monday as 1. SECOND returns exact
-  DECIMAL seconds with six fractional places. MICROSECOND includes the
-  whole seconds within the minute.
+  follow ISO week dates. ISODOW counts Monday as 1. Every field is a
+  DECIMAL, as PostgreSQL's EXTRACT gives it (`EXTRACT(MONTH FROM d) / 2`
+  keeps its half); SECOND has six fractional places, the others none.
+  MICROSECOND includes the whole seconds within the minute. `YEAR(d)`,
+  `MONTH(d)` and the like stay INTEGERs.
 - `MAKE_DATE(year,month,day)`, `MAKE_TIME(hour,minute,second[,microsecond])`
   and `MAKE_TIMESTAMP(date,time)` construct typed values. MAKE_TIME takes
   INTEGER components, or PostgreSQL's seconds with a fraction; so do
@@ -354,7 +363,9 @@ expressions use UTC. On NixOS, run the event-duration report with
   the session's (22008 for a day or time out of range). CAST extracts the
   date or time from a timestamp.
 - `DATE_TRUNC('unit', value)` preserves the input type and clears smaller
-  fields. `TIMESTAMPADD(unit, count, value)` shifts a DATE or TIMESTAMP
+  fields, but for a DATE: PostgreSQL truncates the TIMESTAMP WITH TIME ZONE
+  of its midnight in the session's zone, and so does this.
+  `TIMESTAMPADD(unit, count, value)` shifts a DATE or TIMESTAMP
   by an INTEGER count. A sub-day unit promotes a DATE to TIMESTAMP.
   Year, quarter and month shifts clamp the day to the destination month's
   last day. `TIMESTAMPDIFF(unit, start, end)` returns signed whole units
@@ -1604,7 +1615,8 @@ The subquery's rows are hashed once per evaluation, so the common case
 without NULLs costs one lookup. A table, view or WITH query in FROM takes a
 list of column names after its alias, as derived tables do. EXTRACT adds
 DOW (Sunday 0), DECADE, CENTURY, MILLENNIUM, MILLISECONDS (exact, with the
-microseconds) and EPOCH (exact DECIMAL seconds since 1970-01-01). CAST to
+microseconds) and EPOCH (exact DECIMAL seconds since 1970-01-01, a date's
+without places). CAST to
 `VARCHAR(n)` keeps the first n characters and `CHAR(n)` also pads, as SQL
 specifies for casts; CAST to VARCHAR without a length is unbounded.
 `START TRANSACTION`/`BEGIN` and `SET TRANSACTION` accept isolation levels

@@ -3084,6 +3084,51 @@ def numeric_power(dsadb):
     db.close()
 
 
+def numeric_results(dsadb):
+    """ROUND and TRUNC with places give PostgreSQL's numeric of that many
+    places, ROUND of a double without them takes a tie to the even
+    integer, div gives a numeric, EXTRACT a numeric of every field, and
+    date_trunc of a date the timestamptz of its midnight in the session's
+    zone."""
+    db = dsadb.connect()
+    for sql, want in (
+            ("round(2.5, 3)", "2.500"), ("trunc(2.5, 3)", "2.500"), ("round(2.12345, 2)", "2.12"),
+            ("round(25, 1)", "25.0"), ("round(5, -1)", "10"), ("trunc(15, -1)", "10"), ("round(25, -1)", "30"),
+            ("round(2147483647, -1)", "2147483650"), ("round(9223372036854775807, -1)", "9223372036854775810"),
+            ("round(-2.5, 0)", "-3"), ("round(2.567, -1)", "0"), ("round(1234.5, -2)", "1200"),
+            ("trunc(1234.5678, -2)", "1200"), ("round(12.345, 10)", "12.3450000000"),
+            ("round(2.5::numeric(10,4), 2)", "2.50"), ("round(2.5)", "3"), ("trunc(-1.5)", "-1"),
+            ("round(2.5::float8)", "2"), ("round(-2.5::float8)", "-2"), ("round(3.5::float8)", "4"),
+            ("round(0.49999999999999994::float8)", "0"), ("round(-0.6::float8)", "-1"),
+            ("round(4503599627370497::float8)", "4.503599627370497e+15"),
+            ("div(7, 2)", "3"), ("div(-7, 2)", "-3"), ("div(7.5, 2)", "3"), ("div(2, 3)", "0"),
+            ("div(100000000000000000000000000000, 3)", "33333333333333333333333333333"),
+            ("div(7, 2) / 2", "1.5000000000000000"),
+            ("extract(month FROM DATE '2021-03-04') / 2", "1.5000000000000000"),
+            ("extract(year FROM DATE '2021-03-04')", "2021"), ("extract(epoch FROM DATE '2021-03-04')", "1614816000"),
+            ("extract(epoch FROM TIMESTAMP '2021-01-01 10:20:30.5')", "1609496430.500000"),
+            ("extract(second FROM TIMESTAMP '2021-01-01 10:20:30.5')", "30.500000"),
+            ("extract(dow FROM DATE '2021-03-04')", "4"), ("extract(doy FROM DATE '2021-03-04')", "63"),
+            ("extract(quarter FROM DATE '2021-03-04')", "1"), ("extract(hour FROM TIME '10:20:30')", "10"),
+            ("CAST(date_trunc('month', DATE '2021-03-04') AS TIMESTAMP)", "2021-03-01 00:00:00"),
+            ("CAST(date_trunc('day', DATE '2021-03-04') AS TIMESTAMP)", "2021-03-04 00:00:00")):
+        case(db, "SELECT CAST(" + sql + " AS TEXT)", [(want,)])
+    for sql, want in (
+            ("pg_typeof(round(25, 1))", "numeric"), ("pg_typeof(trunc(25::bigint, 1))", "numeric"),
+            ("pg_typeof(round(2.5::float8))", "double precision"), ("pg_typeof(div(7, 2))", "numeric"),
+            ("pg_typeof(extract(year FROM DATE '2021-03-04'))", "numeric"),
+            ("pg_typeof(extract(day FROM INTERVAL '5 days'))", "numeric"),
+            ("pg_typeof(date_trunc('day', DATE '2021-03-04'))", "timestamp with time zone"),
+            ("pg_typeof(round(NULL, 2))", "numeric")):
+        case(db, "SELECT CAST(" + sql + " AS TEXT)", [(want,)])
+    case(db, "SET TIME ZONE 'Asia/Tokyo'", [])
+    case(db, "SELECT CAST(extract(epoch FROM date_trunc('month', DATE '2021-03-04')) AS TEXT)",
+         [("1614524400.000000",)])
+    case(db, "SELECT CAST(round(?, 1) AS TEXT), CAST(round(?, 2) AS TEXT)", [("25.0", "2.50")],
+         [25, decimal.Decimal("2.5")])
+    db.close()
+
+
 def json_records(dsadb):
     """jsonb_to_record and jsonb_to_recordset with a column definition
     list: members cast to the columns' types, JSON columns as they are,
@@ -5050,6 +5095,7 @@ def main():
         array_functions(dsadb)
         operators(dsadb)
         numeric_power(dsadb)
+        numeric_results(dsadb)
         json_records(dsadb)
         json_populate(dsadb)
         group_keys(dsadb)

@@ -1332,8 +1332,48 @@ static db_status_t round_double(db_t *db, db_op_t op, double value, long places,
     if (op == OP_FLOOR) scaled = floor(scaled);
     else if (op == OP_CEIL) scaled = ceil(scaled);
     else if (op == OP_TRUNC) scaled = scaled < 0 ? ceil(scaled) : floor(scaled);
-    else scaled = scaled < 0 ? -floor(-scaled + 0.5) : floor(scaled + 0.5);
+    else {
+        /* The fraction apart, exactly: 0.49999999999999994 stays below a half. */
+        double whole;
+        whole = floor(fabs(scaled));
+        if (fabs(scaled) - whole >= 0.5) whole += 1.0;
+        scaled = scaled < 0 ? -whole : whole;
+    }
     return db_double_value(db, places < 0 ? scaled * factor : scaled / factor, offset, out);
+}
+
+/* ROUND of a DOUBLE without places: to the nearest integer, a tie to the
+ * even one, as PostgreSQL's (the C library's rint) rounds. */
+db_status_t db_round_even(db_t *db, double value, size_t offset, db_value_t *out)
+{
+    double whole, rest;
+    whole = floor(value);
+    rest = value - whole;
+    if (rest > 0.5 || (rest == 0.5 && fmod(whole, 2.0) != 0.0)) whole += 1.0;
+    return db_double_value(db, whole, offset, out);
+}
+
+/* ROUND and TRUNC with places of an exact number, as PostgreSQL's numeric
+ * gives them: a DECIMAL with that many places (none for fewer than none),
+ * within the 38 digits a DECIMAL holds. */
+db_status_t db_round_places(db_t *db, db_op_t op, const db_value_t *value, long places, size_t offset,
+                            db_value_t *out)
+{
+    magnitude_t a;
+    db_value_t exact;
+    db_status_t status;
+    int negative, scale, want;
+    exact = *value;
+    db_widen(&exact, DB_DECIMAL);
+    status = db_round_number(db, op, &exact, places, offset, out);
+    if (status != DB_OK) return status;
+    want = places > DB_PRECISION ? DB_PRECISION : places > 0 ? (int)places : 0;
+    unpack(out, &a, &negative, &scale);
+    if (a.n + want - scale > DB_PRECISION) want = DB_PRECISION - a.n + scale;
+    if (want <= scale) return DB_OK;
+    shift(&a, want - scale);
+    pack(out, DB_DECIMAL, &a, negative, want);
+    return DB_OK;
 }
 
 db_status_t db_round_number(db_t *db, db_op_t op, const db_value_t *value,

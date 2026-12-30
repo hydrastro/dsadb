@@ -589,7 +589,9 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
                 if (actual != type) goto mismatch;
             }
         }
-        *out = op == OP_DATE_TRUNC ? (int)args[1].u.basic.integer :
+        /* date_trunc of a date is PostgreSQL's: a timestamptz. */
+        *out = op == OP_DATE_TRUNC ? ((int)args[1].u.basic.integer == DB_DATE ? DB_TIMESTAMP_TZ :
+                                      (int)args[1].u.basic.integer) :
                op == OP_MAKE_DATE ? DB_DATE : op == OP_MAKE_TIME ? DB_TIME : DB_TIMESTAMP;
         return DB_OK;
     }
@@ -638,6 +640,9 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         if (ins->index == 2) {
             actual = (int)args[1].u.basic.integer;
             if (actual != DB_INTEGER && actual != DB_UNKNOWN && actual != DB_NULL) goto mismatch;
+            /* Places make an exact number PostgreSQL's numeric. */
+            *out = type == DB_DOUBLE ? DB_DOUBLE : DB_DECIMAL;
+            return DB_OK;
         }
         *out = type;
         return DB_OK;
@@ -2308,9 +2313,27 @@ bad_boolean:
         }
         return db_numeric_assign(db,&target,args,out);
     }
-    if (op == OP_ROUND || op == OP_TRUNC || op == OP_FLOOR || op == OP_CEIL)
+    if (op == OP_ROUND || op == OP_TRUNC || op == OP_FLOOR || op == OP_CEIL) {
+        if (ins->index == 2 && (args[0].type != DB_DOUBLE || ins->result_type == DB_DECIMAL)) {
+            db_value_t exact;
+            exact = args[0];
+            if (exact.type == DB_DOUBLE) {
+                /* A DOUBLE bound where an exact number was planned: its
+                 * fifteen digits, as PostgreSQL casts one to numeric. */
+                db_column_t decimal;
+                db_status_t rc;
+                memset(&decimal, 0, sizeof(decimal));
+                decimal.type = DB_DECIMAL;
+                rc = db_numeric_assign(db, &decimal, &args[0], &exact);
+                if (rc != DB_OK) return rc;
+            }
+            return db_round_places(db, op, &exact, args[1].u.basic.integer, ins->offset, out);
+        }
+        if (op == OP_ROUND && args[0].type == DB_DOUBLE && ins->index == 1)
+            return db_round_even(db, args[0].u.real, ins->offset, out);
         return db_round_number(db, op, args, ins->index == 2 ? args[1].u.basic.integer : 0,
                                ins->offset, out);
+    }
     if (op == OP_SUBSTRING) return substring(db, ins, args, out);
     if (op == OP_LEFT || op == OP_RIGHT) return text_edge(db, ins, args, out);
     if (op == OP_STARTS_WITH || op == OP_ENDS_WITH) {

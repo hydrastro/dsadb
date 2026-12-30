@@ -80,8 +80,10 @@ def main(path):
         "SELECT id, CASE WHEN x > 0 THEN x ELSE y END FROM t ORDER BY id",
     ]
     oracle_rewrite = {
+        # ROUND(x) takes a tie to the even integer, as PostgreSQL's.
         "SELECT id, ABS(x), SIGN(x), FLOOR(x), CEIL(x), ROUND(x), ROUND(x, 3), TRUNC(x) FROM t ORDER BY id":
-            "SELECT id, ABS(x), SIGN(x), FLOOR(x), CEIL(x), ROUND(x), ROUND(x, 3), TRUNC(x) FROM t ORDER BY id",
+            "SELECT id, ABS(x), SIGN(x), FLOOR(x), CEIL(x), CASE WHEN x - CAST(x AS INTEGER) IN (0.5, -0.5) "
+            "THEN 2 * ROUND(x / 2.0) ELSE ROUND(x) END, ROUND(x, 3), TRUNC(x) FROM t ORDER BY id",
         "SELECT id, CAST(x AS TEXT) = CAST(x AS TEXT), CAST(i AS DOUBLE) / 3, CAST('2.5e2' AS DOUBLE) FROM t ORDER BY id":
             "SELECT id, CASE WHEN x IS NULL THEN NULL ELSE 1 END, CAST(i AS REAL) / 3, 250.0 FROM t ORDER BY id",
         "SELECT g, COALESCE(MAX(x), 0), GREATEST(1.5e0, g), LEAST(2, y) FROM t GROUP BY g, y ORDER BY 1, 2, 3, 4":

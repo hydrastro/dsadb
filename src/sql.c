@@ -3006,7 +3006,7 @@ static int compat_call(parser_t *p, db_expr_t *expr)
 {
     static const struct { const char *name; size_t count; const char *body; } macros[] = {
         { "log2", 1, "LOG(2, \"$1\")" },
-        { "div", 2, "(\"$1\" DIV \"$2\")" },
+        { "div", 2, "CAST((\"$1\" DIV \"$2\") AS DECIMAL)" },
         { "len", 1, "CHAR_LENGTH(RTRIM(\"$1\"))" },
         { "locate", 2, "POSITION(\"$1\" IN \"$2\")" },
         { "charindex", 2, "POSITION(\"$1\" IN \"$2\")" },
@@ -4367,6 +4367,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         return 1;
     }
     if (!strcmp(expr->name, "extract")) {
+        db_expr_t *field;
         static const struct { const char *name; db_op_t op; } fields[] = {
             {"year",OP_YEAR}, {"month",OP_MONTH}, {"day",OP_DAY}, {"quarter",OP_QUARTER},
             {"doy",OP_DOY}, {"isodow",OP_ISODOW}, {"week",OP_WEEK}, {"isoyear",OP_ISOYEAR},
@@ -4383,11 +4384,20 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         if (i == sizeof(fields)/sizeof(fields[0])) {
             parse_fail(p,DB_SYNTAX,"unknown EXTRACT field"); return 1;
         }
-        expr->op = fields[i].op;
-        expr->index = 1;
+        /* A DECIMAL, as PostgreSQL's EXTRACT gives every field (an exact
+         * number, as SQL has it): CAST(field AS DECIMAL), as date_part
+         * casts its field to DOUBLE PRECISION. */
+        field = node(p, fields[i].op, expr->offset);
+        if (!field) return 1;
+        field->index = 1;
         expect_keyword(p,"from");
-        expr->left = expression(p,0);
+        field->left = expression(p,0);
         expect(p,TK_RPAREN);
+        expr->op = OP_CAST;
+        expr->index = 1;
+        expr->left = field;
+        db_value_clear(&expr->value);
+        expr->value.type = DB_DECIMAL;
         return 1;
     }
     if (!strcmp(expr->name, "period")) {

@@ -739,6 +739,12 @@ static db_status_t epoch_seconds(db_t *db, const db_value_t *in, size_t offset, 
     status = db_numeric_op(db, OP_MUL, &days, &scale, offset, &product);
     if (status == DB_OK) status = db_numeric_op(db, OP_ADD, &product, &seconds, offset, &days);
     if (status != DB_OK) return status;
+    if (in->type == DB_DATE) {
+        /* A date's epoch has no places, as PostgreSQL's. */
+        db_widen(&days, DB_DECIMAL);
+        *out = days;
+        return DB_OK;
+    }
     {
         db_temporal_t fraction;
         fraction = in->u.temporal;
@@ -1437,7 +1443,19 @@ db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
         return db_temporal_arithmetic(db,OP_ADD,args,args+1,ins->offset,out);
     else if (ins->op == OP_DATE_TRUNC && args[1].type == DB_INTERVAL)
         return db_pgi_trunc(db, args[0].u.basic.text.data, args[0].u.basic.text.size, &args[1], ins->offset, out);
-    else if (ins->op == OP_DATE_TRUNC) return truncate_value(db,ins->offset,args,out);
+    else if (ins->op == OP_DATE_TRUNC && args[1].type == DB_DATE) {
+        /* PostgreSQL truncates a date as the timestamptz of its midnight
+         * in the session's zone. */
+        db_value_t part[2], local;
+        db_status_t status;
+        part[0] = args[0];
+        local = args[1];
+        local.type = DB_TIMESTAMP;
+        local.u.temporal.second = local.u.temporal.microsecond = 0;
+        status = db_zone_from_local(db, &local, db_session_minutes_for(db, &local), ins->offset, &part[1]);
+        if (status != DB_OK) return status;
+        return truncate_value(db, ins->offset, part, out);
+    } else if (ins->op == OP_DATE_TRUNC) return truncate_value(db,ins->offset,args,out);
     else if (args->type == DB_INTERVAL) return db_pgi_extract(db,ins->op,args,ins->offset,out);
     else if (db_is_interval(args->type)) return db_interval_extract(db,ins->op,args,ins->offset,out);
     else if (ins->op == OP_TZ_HOUR || ins->op == OP_TZ_MINUTE || ins->op == OP_TZ_SECONDS) {

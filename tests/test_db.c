@@ -2922,8 +2922,8 @@ static void test_temporal(void)
           !strcmp(batch->columns[2].texts[0].data,"0001-01-01 00:00:00"));
     CHECK(!strcmp(batch->columns[3].texts[0].data,"2024-03-01 00:00:00"));
     db_finalize(s);
-    scalar(db,"SELECT EXTRACT(ISOYEAR FROM DATE '2021-01-01')",DB_INTEGER,2020);
-    scalar(db,"SELECT EXTRACT(WEEK FROM DATE '2021-01-01')",DB_INTEGER,53);
+    scalar(db,"SELECT CAST(EXTRACT(ISOYEAR FROM DATE '2021-01-01') AS INTEGER)",DB_INTEGER,2020);
+    scalar(db,"SELECT CAST(EXTRACT(WEEK FROM DATE '2021-01-01') AS INTEGER)",DB_INTEGER,53);
     scalar(db,"SELECT EXTRACT(SECOND FROM TIME '00:01:02.000003')=2.000003",DB_BOOLEAN,1);
     scalar(db,"SELECT DATE '9999-12-31' - DATE '0001-01-01'",DB_INTEGER,3652058);
     scalar(db,"SELECT TIMESTAMPDIFF(MICROSECOND, DATE '0001-01-01',"
@@ -6711,8 +6711,9 @@ static void test_sql_extras(void)
     scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t x(c) JOIN u AS v(p, q) ON x.c = v.p", DB_INTEGER, 2);
     expect_error(db, "SELECT * FROM t AS x(c, d, e)", DB_LIMIT);
     /* EXTRACT fields, CAST to VARCHAR(n) and CHAR(n). */
-    scalar(db, "SELECT EXTRACT(DOW FROM DATE '2026-12-13') * 1000 + EXTRACT(CENTURY FROM DATE '2001-01-01') * 10 + "
-               "EXTRACT(MILLENNIUM FROM DATE '2000-12-31')", DB_INTEGER, 212);
+    scalar(db, "SELECT CAST(EXTRACT(DOW FROM DATE '2026-12-13') * 1000 + "
+               "EXTRACT(CENTURY FROM DATE '2001-01-01') * 10 + EXTRACT(MILLENNIUM FROM DATE '2000-12-31') AS INTEGER)",
+           DB_INTEGER, 212);
     scalar(db, "SELECT EXTRACT(EPOCH FROM TIMESTAMP '1970-01-02 00:00:01.5') = 86401.5", DB_BOOLEAN, 1);
     scalar(db, "SELECT CAST('abcdef' AS VARCHAR(3)) = 'abc' AND CAST('ab' AS CHAR(4)) || '|' = 'ab  |'",
            DB_BOOLEAN, 1);
@@ -7174,7 +7175,7 @@ static void test_intervals(void)
     scalar(db, "SELECT DATE '2026-01-31' + INTERVAL '1' MONTH = DATE '2026-02-28'", DB_BOOLEAN, 1);
     scalar(db, "SELECT TIMESTAMP '2026-01-02 00:00:00' - TIMESTAMP '2026-01-01 12:00:00' = INTERVAL '12' HOUR",
            DB_BOOLEAN, 1);
-    scalar(db, "SELECT EXTRACT(MINUTE FROM INTERVAL '1 02:03:04' DAY TO SECOND)", DB_INTEGER, 3);
+    scalar(db, "SELECT CAST(EXTRACT(MINUTE FROM INTERVAL '1 02:03:04' DAY TO SECOND) AS INTEGER)", DB_INTEGER, 3);
     scalar(db, "SELECT CAST(INTERVAL '90' MINUTE AS TEXT) = '01:30:00'", DB_BOOLEAN, 1);
     expect_error(db, "SELECT INTERVAL '1' DAY + INTERVAL '1' MONTH", DB_TYPE);
     expect_error(db, "SELECT INTERVAL '1-12' YEAR TO MONTH", DB_RANGE);
@@ -7244,7 +7245,7 @@ static void test_intervals(void)
     CHECK(db_open_live(&config, dir, &db) == DB_OK);
     diagnostic_db = db;
     CHECK(db_integrity_check(db) == DB_OK);
-    scalar(db, "SELECT EXTRACT(YEAR FROM a) FROM p WHERE id = 1", DB_INTEGER, -1);
+    scalar(db, "SELECT CAST(EXTRACT(YEAR FROM a) AS INTEGER) FROM p WHERE id = 1", DB_INTEGER, -1);
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
