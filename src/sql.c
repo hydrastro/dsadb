@@ -4053,7 +4053,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "bit_count", OP_BIT_COUNT, 1, 1 },
         { "random", OP_RANDOM, 0, 0 }, { "rand", OP_RANDOM, 0, 0 },
         /* SQL/JSON's JSON_SCALAR (PostgreSQL 17): the value as JSON. */
-        { "json_scalar", OP_TO_JSONB, 1, 1 },
+        { "json_scalar", OP_TO_JSON, 1, 1 },
         { "gen_random_uuid", OP_UUID, 0, 0 }, { "uuid", OP_UUID, 0, 0 }, { "uuid_generate_v4", OP_UUID, 0, 0 },
         { "md5", OP_MD5, 1, 1 }, { "sha256", OP_SHA256, 1, 1 },
         { "sha1", OP_SHA1, 1, 1 }, { "sha", OP_SHA1, 1, 1 }, { "crc32", OP_CRC32, 1, 1 },
@@ -4577,6 +4577,22 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         if (!builtin_arguments(p, expr, &tail)) spread_arg_list(p, expr, &tail);
         if (expr->index < funcs[i].lo || expr->index > funcs[i].hi)
             parse_fail(p, DB_SYNTAX, "wrong scalar function argument count");
+        if (p->status == DB_OK && !strncmp(expr->name, "json_", 5) && expr->left &&
+            (expr->op == OP_JSONB_TYPEOF || expr->op == OP_JSONB_ARRAY_LENGTH || expr->op == OP_JSONB_EXTRACT_PATH ||
+             expr->op == OP_JSONB_EXTRACT_PATH_TEXT || expr->op == OP_JSONB_STRIP_NULLS) &&
+            expr->left->op == OP_LITERAL && expr->left->untyped && expr->left->value.type == DB_TEXT) {
+            /* json_typeof ('...') and the other json reads: a quoted
+             * string is a json value, as PostgreSQL resolves it. */
+            db_expr_t *json;
+            json = node(p, OP_JSON_IN, expr->left->offset);
+            if (json) {
+                json->left = expr->left;
+                json->index = 1;
+                json->next = expr->left->next;
+                expr->left->next = NULL;
+                expr->left = json;
+            }
+        }
         if (expr->op >= OP_SQLITE_DATE && expr->op <= OP_SQLITE_STRFTIME) {
             /* SQLite's 'now' reads the clock; 'subsec' makes unixepoch a fraction. */
             db_expr_t *arg;
@@ -17697,16 +17713,21 @@ static db_derived_t *jsonb_set_source(parser_t *p, char **alias)
         "dsadb_jsonb_key(\"jsonb value\", \"jsonb position\")",
         "dsadb_jsonb_value(\"jsonb value\", \"jsonb position\")"};
     static const char *const kinds[] = {"0", "0", "1", "2", "3", "0"};
+    /* The json spellings read the json value as written (jsonb_sql.c). */
+    static const char *const json_kinds[] = {"10", "11", "12", "13", "14"};
     static const char *const fixed[][2] = {{"value", NULL}, {"value", NULL}, {"key", "value"}, {"key", "value"},
                                            {"jsonb_object_keys", NULL}, {"jsonb_path_query", NULL}};
+    static const char *const json_names[] = {"json_array_elements", "json_array_elements_text", "json_each",
+                                             "json_each_text", "json_object_keys"};
     size_t begin, end, depth, start, size, i, width, n;
     char *names[DB_MAX_COLUMNS], *text, *at;
     unnest_map_t map;
     parser_t q;
     db_derived_t *d;
-    int kind, ordinality;
+    int kind, ordinality, json;
     kind = jsonb_set_function(p) - 1;
     if (kind >= 6) return jsonb_record_source(p, alias, kind == 7);
+    json = kind < 5 && p->end - p->start > 5 && p->sql[p->start + 4] == '_';
     start = p->start;
     advance(p);
     expect(p, TK_LPAREN);
@@ -17745,7 +17766,9 @@ static db_derived_t *jsonb_set_source(parser_t *p, char **alias)
         /* jsonb_object_keys and jsonb_path_query return a set of one
          * column: an alias names it too. */
         if (kind >= 4 && *alias) names[0] = *alias;
+        if (kind == 4 && !*alias && json) names[0] = "json_object_keys";
     }
+    if (!*alias && json) *alias = (char *)json_names[kind];
     if (!*alias) *alias = (char *)(kind < 2 ? (kind ? "jsonb_array_elements_text" : "jsonb_array_elements") :
                                    kind < 4 ? (kind == 2 ? "jsonb_each" : "jsonb_each_text") :
                                    kind == 4 ? "jsonb_object_keys" : "jsonb_path_query");
@@ -17766,9 +17789,10 @@ static db_derived_t *jsonb_set_source(parser_t *p, char **alias)
     map.size[0] = end - begin;
     at = append_text(at, p->sql + begin, end - begin, 0);
     if (kind == 5) at = append_word(at, ")");
-    at = append_word(at, ") AS JSONB) AS \"jsonb value\") AS \"jsonb values\", LATERAL (SELECT \"jsonb position\" FROM "
+    at = append_word(at, json ? ") AS JSON)" : ") AS JSONB)");
+    at = append_word(at, " AS \"jsonb value\") AS \"jsonb values\", LATERAL (SELECT \"jsonb position\" FROM "
                          "generate_series(1, COALESCE(dsadb_jsonb_items(\"jsonb value\", ");
-    at = append_word(at, kinds[kind]);
+    at = append_word(at, json ? json_kinds[kind] : kinds[kind]);
     at = append_word(at, "), 0)) AS \"jsonb series\"(\"jsonb position\")) AS \"jsonb positions\") AS ");
     at = append_text(at, *alias, strlen(*alias), 1);
     at = append_word(at, " (");

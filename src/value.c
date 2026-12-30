@@ -857,6 +857,9 @@ static int result_small(db_stmt_t *s, const db_instruction_t *ins, size_t first,
         return ins->value.u.cast.smallint != 0;
     case OP_JSON_IN: case OP_TO_JSON: case OP_ROW_TO_JSON: case OP_JSON_BUILD_OBJECT: case OP_JSON_BUILD_ARRAY:
     case OP_JSON_OBJECT_ARRAYS:
+    /* The reads of a json value that give its parts (jsonb_sql.c). */
+    case OP_JSONB_GET: case OP_JSONB_PATH: case OP_JSONB_EXTRACT_PATH: case OP_JSONB_STRIP_NULLS:
+    case OP_JSONB_ITEM_VALUE:
         return result == DB_TEXT ? DB_SMALL_PG + DB_PG_JSON : DB_SMALL_NO;
     case OP_UUID:
         return result == DB_TEXT ? DB_SMALL_PG + DB_PG_UUID : DB_SMALL_NO;

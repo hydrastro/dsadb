@@ -395,9 +395,19 @@ SELECT json_build_object('id', 1, 'tags', ARRAY['p', 'q']);
 SELECT json_object_agg(k, v) FROM kv;      -- { "b" : 1, "a" : 2 }
 ```
 
-Not yet: `->` and the other reads of a json value give jsonb's text of
-what they find, where PostgreSQL gives the json text as written, and a
-json array of two dimensions or more (QL73).
+The reads of a json value work on its text as written, as PostgreSQL's
+do: `->`, `#>` and `json_extract_path` give the part's text exactly
+(`'{"a" : [ 1 ,2 ]}'::json -> 'a'` is `[ 1 ,2 ]`, of type json), `->>`
+and the `_text` forms a string's own text, `json_each`,
+`json_array_elements` and `json_object_keys` take the members in their
+order with repeated keys kept (`->` finds the last), and
+`json_strip_nulls` writes the rest compactly. A quoted string given to
+`json_typeof`, `json_array_length`, `json_extract_path[_text]` or
+`json_strip_nulls` is a json value. `json_scalar` gives json. The
+errors (22023 for a part of the wrong kind, 22P02 for text that is no
+JSON) are PostgreSQL's.
+
+Not yet: a json array of two dimensions or more (QL73).
 
 ### jsonpath
 

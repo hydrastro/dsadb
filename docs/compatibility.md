@@ -300,12 +300,13 @@ ISFINITE, SCALE, MIN_SCALE, TRIM_SCALE and `ARRAY_AGG(DISTINCT v)`, and
 its json functions: `to_json`, `row_to_json` and `array_to_json`
 (pretty too), `json_build_object`, `json_build_array`, `json_object` of
 text arrays, `json_agg` and `json_object_agg` give json text as
-PostgreSQL writes it (see [json results](sql-json.md#json-results)),
-and the reads (`json_typeof`, `json_array_length`,
-`json_extract_path[_text]`, `json_each[_text]`,
-`json_array_elements[_text]`, `json_object_keys`) work as their jsonb
-twins, a FROM item's name in `to_json(t)` or `json_agg(t)` its rows as
-objects; its json type as a string: `CAST(x AS json)`, `x::json` and `json
+PostgreSQL writes it, and the reads (`->`, `->>`, `#>`, `#>>`,
+`json_typeof`, `json_array_length`, `json_extract_path[_text]`,
+`json_strip_nulls`, `json_each[_text]`, `json_array_elements[_text]`,
+`json_object_keys`) work on a json value's text as written (see [json
+results](sql-json.md#json-results)), a FROM item's name in `to_json(t)`
+or `json_agg(t)` its rows as objects; its json type as a string:
+`CAST(x AS json)`, `x::json` and `json
 '...'` check a string as JSON and keep it as written (22P02 otherwise)
 and give a document's text, a document stored into a json or text column
 is its text and a string stored into a jsonb column the document it reads

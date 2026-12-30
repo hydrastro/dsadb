@@ -863,6 +863,98 @@ def json_layouts(dsadb):
     db.close()
 
 
+def json_reads(dsadb):
+    """The reads of json values, PostgreSQL's: ->, ->>, #>, #>>,
+    json_extract_path[_text], json_typeof, json_array_length,
+    json_strip_nulls, json_each[_text], json_array_elements[_text] and
+    json_object_keys over the text as written: values as their text is,
+    members in their order, repeated keys kept (-> finds the last), and
+    the errors PostgreSQL 17 gives."""
+    db = dsadb.connect()
+    case(db, 'SELECT \'{"a": {"b" :  1}, "a": [2]}\'::json -> \'a\', \'{"a": 1, "a": 2}\'::json ->> \'a\'',
+         [('[2]', '2')])
+    case(db, ('SELECT \'[1, {"x":2},  "s" ]\'::json -> 1, \'[1, {"x":2},  "s" ]\'::json -> -1, \'[1, {"x":2},  "s" '
+              "]'::json ->> 2, '[1,2]'::json -> 5"),
+         [('{"x":2}', '"s"', 's', None)])
+    case(db, ('SELECT \'{"a": {"b" : [1, {"c" :  "d"}]}}\'::json #> \'{a,b,1}\', \'{"a": {"b" : [1, {"c" :  '
+              '"d"}]}}\'::json #>> \'{a,b,1,c}\''),
+         [('{"c" :  "d"}', 'd')])
+    case(db, ('SELECT pg_typeof(\'{"a":1}\'::json -> \'a\')::text, pg_typeof(\'{"a":1}\'::json ->> \'a\')::text, '
+              'pg_typeof(\'{"a":1}\'::json #> \'{a}\')::text'),
+         [('json', 'text', 'json')])
+    case(db, 'SELECT key, value, pg_typeof(value)::text FROM json_each(\'{"b" : [1,  2], "a": "x", "b": null}\')',
+         [('b', '[1,  2]', 'json'), ('a', '"x"', 'json'), ('b', 'null', 'json')])
+    case(db, 'SELECT key, value FROM json_each_text(\'{"b" : [1,  2], "a": "x\\ty", "c": null}\')',
+         [('b', '[1,  2]'), ('a', 'x\ty'), ('c', None)])
+    case(db, 'SELECT value, pg_typeof(value)::text FROM json_array_elements(\'[1, {"x" :  2}, "s", null]\')',
+         [('1', 'json'), ('{"x" :  2}', 'json'), ('"s"', 'json'), ('null', 'json')])
+    case(db, 'SELECT value FROM json_array_elements_text(\'[1, {"x" :  2}, "s\\n", null]\')',
+         [('1',), ('{"x" :  2}',), ('s\n',), (None,)])
+    case(db, 'SELECT json_object_keys(\'{"b": 1, "a": 2, "b": 3}\')',
+         [('b',), ('a',), ('b',)])
+    case(db, 'SELECT * FROM json_each(\'{"q" : {"r":1}}\') WITH ORDINALITY AS e (k, v, n)',
+         [('q', '{"r":1}', 1)])
+    case(db, ('SELECT json_typeof(\'{"a":1}\'), json_typeof(\' [1] \'), json_typeof(\'"s"\'), json_typeof(\'1.5\'), '
+              "json_typeof('true'), json_typeof('null')"),
+         [('object', 'array', 'string', 'number', 'boolean', 'null')])
+    case(db, "SELECT json_array_length('[1, [2, 3], {}]'), json_array_length('[]')",
+         [(3, 0)])
+    case(db, ('SELECT json_extract_path(\'{"a": {"b" :  [1, 2]}}\', \'a\', \'b\'), json_extract_path_text(\'{"a": '
+              '{"b" :  "x"}}\', \'a\', \'b\')'),
+         [('[1, 2]', 'x')])
+    case(db, 'SELECT json_strip_nulls(\'{"b": 1, "a": null, "c": {"d": null, "e" : [null, 1]}}\')',
+         [('{"b":1,"c":{"e":[null,1]}}',)])
+    case(db, ('SELECT json_strip_nulls(\'{"a":"\\u00e9", "b" : null, "c" : [1, null]}\'), '
+              'json_strip_nulls(\'[{"a":null}, null, 2]\'), json_strip_nulls(\'null\'), json_strip_nulls(\' 5 \')'),
+         [('{"a":"é","c":[1,null]}', '[{},null,2]', 'null', '5')])
+    case(db, 'SELECT \'{"a": 1}\'::json -> \'zz\', \'[1]\'::json -> \'a\', \'"s"\'::json -> 0, \'{"a": 1}\'::json -> 0',
+         [(None, None, None, None)])
+    case(db, 'SELECT \'{"a":"\\u00e9\\n"}\'::json ->> \'a\', \'{"a":"\\u00e9"}\'::json -> \'a\'',
+         [('é\n', '"\\u00e9"')])
+    case(db, 'SELECT j -> \'k\', j ->> \'k\' FROM (SELECT \'{"k" :  {"z" : 1}}\'::json AS j) q',
+         [('{"z" : 1}', '{"z" : 1}')])
+    case(db, ('SELECT \'{"a":[1,2,3]}\'::json #> \'{a,-1}\', \'{"a":[1,2,3]}\'::json #>> \'{a,-3}\', \'{"a":[1,2,'
+              '3]}\'::json #> \'{a,x}\', \'{"a":1}\'::json #> \'{}\', \'"s"\'::json #>> \'{}\''),
+         [('3', '1', None, '{"a":1}', 's')])
+    case(db, 'SELECT json_typeof(\'{"a":1}\'::json -> \'a\'), json_typeof(\'[1]\'::json -> 5)',
+         [('number', None)])
+    case(db, ('SELECT \'{"a" :  1}\'::json -> \'a\', \'{"a" : "x" }\'::json -> \'a\', \'{"a":  [ 1 ,2 ] }\'::json ->> '
+              "'a'"),
+         [('1', '"x"', '[ 1 ,2 ]')])
+    case(db, "SELECT ('[1, 2]'::json -> 0)::text, ('[1, 2]'::json -> 0)::jsonb::text",
+         [('1', '1')])
+    case(db, ('SELECT json_extract_path(\'{"a":{"b":[1,{"c" : 2}]}}\', \'a\', \'b\', \'1\', \'c\'), '
+              'json_extract_path_text(\'{"a":"x"}\', \'z\')'),
+         [('2', None)])
+    case(db, 'SELECT \'{"k":"a\\"b"}\'::json ->> \'k\', \'{"k":"a\\"b"}\'::json -> \'k\'',
+         [('a"b', '"a\\"b"')])
+    case(db, "SELECT json_scalar(1.5)::text, json_scalar('x')::text, pg_typeof(json_scalar(1))::text",
+         [('1.5', '"x"', 'json')])
+    case(db, 'SELECT json_array_length(\'{"a":1}\')',
+         'cannot get array length of a non-array')
+    case(db, "SELECT json_array_length('5')",
+         'cannot get array length of a scalar')
+    case(db, 'SELECT json_array_elements(\'{"a":1}\')',
+         'cannot call json_array_elements on a non-array')
+    case(db, "SELECT json_array_elements('5')",
+         'cannot call json_array_elements on a scalar')
+    case(db, 'SELECT json_array_elements_text(\'{"a":1}\')',
+         'cannot call json_array_elements_text on a non-array')
+    case(db, "SELECT * FROM json_each('[1,2]')",
+         'cannot deconstruct an array as an object')
+    case(db, "SELECT * FROM json_each('5')",
+         'cannot deconstruct a scalar')
+    case(db, "SELECT * FROM json_each_text('[1]')",
+         'cannot deconstruct an array as an object')
+    case(db, "SELECT json_object_keys('[1]')",
+         'cannot call json_object_keys on an array')
+    case(db, "SELECT json_object_keys('5')",
+         'cannot call json_object_keys on a scalar')
+    case(db, 'SELECT \'{"a":\'::json -> \'a\'',
+         'invalid input syntax for type json')
+    db.close()
+
+
 def json_values(dsadb):
     """json, a string here: CAST(x AS json) and x::json, a document stored
     into json and text columns and a json string into jsonb ones, and the
@@ -4563,6 +4655,7 @@ def main():
         changing_with(dsadb)
         json_rows(dsadb)
         json_layouts(dsadb)
+        json_reads(dsadb)
         json_values(dsadb)
         migrations(dsadb)
         structure_sample(dsadb, cli, work)

@@ -133,6 +133,13 @@ db_status_t db_jsonb_type(db_stmt_t *s, const db_instruction_t *ins, const db_va
         if (!i && actual == DB_TEXT && json_text_reader(op)) continue;
         if (wanted == DB_NULL ? !other_argument(op, i, actual) : !loose(actual, wanted)) goto mismatch;
     }
+    /* A json value's parts are json, its text as written. */
+    if (ins->index && (int)args[0].u.basic.integer == DB_TEXT &&
+        (op == OP_JSONB_GET || op == OP_JSONB_PATH || op == OP_JSONB_EXTRACT_PATH || op == OP_JSONB_STRIP_NULLS ||
+         op == OP_JSONB_ITEM_VALUE)) {
+        *out = DB_TEXT;
+        return DB_OK;
+    }
     switch (op) {
     case OP_JSONB_GET_TEXT: case OP_JSONB_PATH_TEXT: case OP_JSONB_EXTRACT_PATH_TEXT: case OP_JSONB_TYPEOF:
     case OP_JSONB_PRETTY: case OP_JSONB_ITEM_KEY: case OP_JSONB_ITEM_TEXT: case OP_JSONPATH_IN: case OP_JSON_IN:
@@ -1534,6 +1541,389 @@ done:
     return valid;
 }
 
+/* ---- reading json text ------------------------------------------------------------ */
+
+/* PostgreSQL's json reads (->, ->>, #>, #>>, json_extract_path[_text],
+ * json_typeof, json_array_length, json_strip_nulls, json_each and its
+ * kin) over the text as written, checked JSON: members in their order,
+ * repeated keys kept (-> finds the last), values as their text is. */
+
+/* The end of the value at *at, spaces before it skipped (*at its start). */
+static size_t jt_end(const char *s, size_t n, size_t *at)
+{
+    size_t i, depth;
+    i = *at;
+    while (i < n && json_space((unsigned char)s[i])) i++;
+    *at = i;
+    if (i >= n) return i;
+    if (s[i] == '"') {
+        (void)json_string(s, n, &i);
+        return i;
+    }
+    if (s[i] == '{' || s[i] == '[') {
+        depth = 0;
+        while (i < n) {
+            if (s[i] == '"') {
+                (void)json_string(s, n, &i);
+                continue;
+            }
+            if (s[i] == '{' || s[i] == '[') depth++;
+            else if ((s[i] == '}' || s[i] == ']') && !--depth) return i + 1;
+            i++;
+        }
+        return i;
+    }
+    while (i < n && !json_space((unsigned char)s[i]) && s[i] != ',' && s[i] != '}' && s[i] != ']') i++;
+    return i;
+}
+
+/* A member or element: its key's string (quotes too) and its value. */
+typedef struct jt_item {
+    size_t key, key_end, value, value_end;
+} jt_item_t;
+
+/* The next item of the container whose text from *at follows its "{" or
+ * "[", or an item: 1 and it, 0 past the last. */
+static int jt_next(const char *s, size_t n, int object, size_t *at, jt_item_t *it)
+{
+    size_t i;
+    i = *at;
+    while (i < n && json_space((unsigned char)s[i])) i++;
+    if (i < n && s[i] == ',') i++;
+    while (i < n && json_space((unsigned char)s[i])) i++;
+    if (i >= n || s[i] == '}' || s[i] == ']') return 0;
+    if (object) {
+        it->key = i;
+        (void)json_string(s, n, &i);
+        it->key_end = i;
+        while (i < n && json_space((unsigned char)s[i])) i++;
+        if (i < n) i++;
+    }
+    it->value = i;
+    it->value_end = jt_end(s, n, &it->value);
+    *at = it->value_end;
+    return 1;
+}
+
+/* A json value: its text and extent. */
+typedef struct jt {
+    const char *s;
+    size_t n, start, end;
+} jt_t;
+
+static int jt_kind(const jt_t *v)
+{
+    int c;
+    if (v->start >= v->end) return DB_JSONB_NULL;
+    c = v->s[v->start];
+    return c == '{' ? DB_JSONB_OBJECT : c == '[' ? DB_JSONB_ARRAY : c == '"' ? DB_JSONB_STRING :
+           c == 't' ? DB_JSONB_TRUE : c == 'f' ? DB_JSONB_FALSE : c == 'n' ? DB_JSONB_NULL : DB_JSONB_NUMBER;
+}
+
+/* A string token's text, its escapes read (into the statement's memory
+ * when it has any): 0 when memory is short. */
+static int jt_unquote(db_stmt_t *s, const char *t, size_t n, const char **out, size_t *size)
+{
+    db_value_t doc;
+    db_jsonb_t root;
+    db_text_t text;
+    char *copy;
+    if (n < 2) {
+        *out = "";
+        *size = 0;
+        return 1;
+    }
+    if (!memchr(t + 1, '\\', n - 2)) {
+        *out = t + 1;
+        *size = n - 2;
+        return 1;
+    }
+    if (db_jsonb_value(s->db, t, n, 0, &doc) != DB_OK) return 0;
+    db_jsonb_of(&doc, &root);
+    (void)db_jsonb_scalar(&root, &text);
+    copy = (char *)db_text_alloc(s, text.size + 1);
+    if (copy) {
+        if (text.size) memcpy(copy, text.data, text.size);
+        copy[text.size] = '\0';
+    }
+    db_value_release(s->db, &doc);
+    if (!copy) return 0;
+    *out = copy;
+    *size = text.size;
+    return 1;
+}
+
+/* An object's member of a key, the last of it as PostgreSQL's json ->
+ * finds; or an array's element at a position, from the end when
+ * negative. 1 with it in out. */
+static int jt_member(db_stmt_t *s, const jt_t *v, const char *key, size_t n, jt_t *out, int *failed)
+{
+    jt_item_t it;
+    const char *name;
+    size_t at, size;
+    int found;
+    if (jt_kind(v) != DB_JSONB_OBJECT) return 0;
+    at = v->start + 1;
+    found = 0;
+    while (jt_next(v->s, v->end, 1, &at, &it)) {
+        if (!jt_unquote(s, v->s + it.key, it.key_end - it.key, &name, &size)) {
+            *failed = 1;
+            return 0;
+        }
+        if (size == n && !memcmp(name, key, n)) {
+            *out = *v;
+            out->start = it.value;
+            out->end = it.value_end;
+            found = 1;
+        }
+    }
+    return found;
+}
+
+static long jt_count(const jt_t *v)
+{
+    jt_item_t it;
+    size_t at;
+    long n;
+    at = v->start + 1;
+    for (n = 0; jt_next(v->s, v->end, jt_kind(v) == DB_JSONB_OBJECT, &at, &it); n++) {}
+    return n;
+}
+
+static int jt_element(const jt_t *v, long at, jt_t *out)
+{
+    jt_item_t it;
+    size_t pos;
+    long i, n;
+    if (jt_kind(v) != DB_JSONB_ARRAY) return 0;
+    if (at < 0) {
+        n = jt_count(v);
+        if (at < -n) return 0;
+        at += n;
+    }
+    pos = v->start + 1;
+    for (i = 0; jt_next(v->s, v->end, 0, &pos, &it); i++)
+        if (i == at) {
+            *out = *v;
+            out->start = it.value;
+            out->end = it.value_end;
+            return 1;
+        }
+    return 0;
+}
+
+/* A step of a path, a key or a position as text. */
+static int jt_step(db_stmt_t *s, const jt_t *v, const db_text_t *key, jt_t *out, int *failed)
+{
+    long at;
+    if (jt_kind(v) == DB_JSONB_OBJECT) return jt_member(s, v, key->data, key->size, out, failed);
+    return jt_kind(v) == DB_JSONB_ARRAY && position_text(key, &at) && jt_element(v, at, out);
+}
+
+/* A value as json gives it (its text as written), or as ->> does: a
+ * string's own text, null as NULL. */
+static db_status_t jt_result(db_stmt_t *s, const jt_t *v, int text, db_value_t *out)
+{
+    const char *t;
+    size_t n;
+    db_value_clear(out);
+    if (text && jt_kind(v) == DB_JSONB_NULL) return DB_OK;
+    if (text && jt_kind(v) == DB_JSONB_STRING) {
+        if (!jt_unquote(s, v->s + v->start, v->end - v->start, &t, &n)) return db_alloc_error(s->db);
+        return text_result(s, t, n, out);
+    }
+    return text_result(s, v->s + v->start, v->end - v->start, out);
+}
+
+/* json_strip_nulls: the value without the members whose value is null, at
+ * every depth, written compactly with its strings escaped again, as
+ * PostgreSQL's. */
+static void jt_strip(db_stmt_t *s, jbuild_t *b, const jt_t *v, size_t depth)
+{
+    jt_item_t it;
+    const char *t;
+    size_t at, n;
+    int kind, first;
+    jt_t x;
+    if (b->failed) return;
+    if (depth > DB_JSONB_MAX_DEPTH) {
+        b->failed = 1;
+        return;
+    }
+    kind = jt_kind(v);
+    if (kind == DB_JSONB_STRING) {
+        if (!jt_unquote(s, v->s + v->start, v->end - v->start, &t, &n)) b->failed = 1;
+        else put_string(b, t, n);
+        return;
+    }
+    if (kind != DB_JSONB_OBJECT && kind != DB_JSONB_ARRAY) {
+        put(b, v->s + v->start, v->end - v->start);
+        return;
+    }
+    put(b, kind == DB_JSONB_OBJECT ? "{" : "[", 1);
+    at = v->start + 1;
+    first = 1;
+    x = *v;
+    while (jt_next(v->s, v->end, kind == DB_JSONB_OBJECT, &at, &it)) {
+        x.start = it.value;
+        x.end = it.value_end;
+        if (kind == DB_JSONB_OBJECT && jt_kind(&x) == DB_JSONB_NULL) continue;
+        comma(b, &first);
+        if (kind == DB_JSONB_OBJECT) {
+            if (!jt_unquote(s, v->s + it.key, it.key_end - it.key, &t, &n)) {
+                b->failed = 1;
+                return;
+            }
+            put_string(b, t, n);
+            put(b, ":", 1);
+        }
+        jt_strip(s, b, &x, depth + 1);
+    }
+    put(b, kind == DB_JSONB_OBJECT ? "}" : "]", 1);
+}
+
+/* json_each and its kin's positions (kind 10 json_array_elements, 11
+ * json_array_elements_text, 12 json_each, 13 json_each_text, 14
+ * json_object_keys), refused as PostgreSQL's are; and the n-th item. */
+static db_status_t jt_items(db_stmt_t *s, const db_instruction_t *ins, const jt_t *v, long kind, db_value_t *out)
+{
+    static const char *const names[] = {"json_array_elements", "json_array_elements_text"};
+    char message[96];
+    int k;
+    k = jt_kind(v);
+    if (kind <= 11 && k != DB_JSONB_ARRAY) {
+        sprintf(message, "cannot call %s on %s", names[kind - 10], k == DB_JSONB_OBJECT ? "a non-array" : "a scalar");
+        return refuse(s, ins, message);
+    }
+    if ((kind == 12 || kind == 13) && k != DB_JSONB_OBJECT)
+        return refuse(s, ins, k == DB_JSONB_ARRAY ? "cannot deconstruct an array as an object" :
+                      "cannot deconstruct a scalar");
+    if (kind == 14 && k != DB_JSONB_OBJECT)
+        return refuse(s, ins, k == DB_JSONB_ARRAY ? "cannot call json_object_keys on an array" :
+                      "cannot call json_object_keys on a scalar");
+    out->type = DB_INTEGER;
+    out->u.basic.integer = jt_count(v);
+    return DB_OK;
+}
+
+static db_status_t jt_item(db_stmt_t *s, const db_instruction_t *ins, const jt_t *v, const db_value_t *n,
+                           db_value_t *out)
+{
+    jt_item_t it;
+    const char *t;
+    size_t at, size;
+    long i, want;
+    int object;
+    jt_t x;
+    want = n->type == DB_INTEGER ? n->u.basic.integer : 0;
+    object = jt_kind(v) == DB_JSONB_OBJECT;
+    if (want < 1 || (!object && jt_kind(v) != DB_JSONB_ARRAY)) return DB_OK;
+    at = v->start + 1;
+    for (i = 1; jt_next(v->s, v->end, object, &at, &it); i++) {
+        if (i != want) continue;
+        if (ins->op == OP_JSONB_ITEM_KEY) {
+            if (!object) return DB_OK;
+            if (!jt_unquote(s, v->s + it.key, it.key_end - it.key, &t, &size)) return db_alloc_error(s->db);
+            return text_result(s, t, size, out);
+        }
+        x = *v;
+        x.start = it.value;
+        x.end = it.value_end;
+        return jt_result(s, &x, ins->op == OP_JSONB_ITEM_TEXT, out);
+    }
+    return DB_OK;
+}
+
+/* The reads of a json value, its text as written (22P02 if it is no
+ * JSON); NULL where nothing is there. */
+static db_status_t json_text_read(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    jt_t root, x;
+    path_t *p;
+    long at;
+    size_t i, count;
+    int valid, failed, op;
+    db_status_t status;
+    op = ins->op;
+    root.s = args[0].u.basic.text.data;
+    root.n = args[0].u.basic.text.size;
+    valid = db_json_valid(s->db, root.s, root.n);
+    if (valid < 0) return db_alloc_error(s->db);
+    if (!valid) return db_fail_state(s->db, "22P02", DB_TYPE, ins->offset, "invalid input syntax for type json");
+    root.start = 0;
+    root.end = jt_end(root.s, root.n, &root.start);
+    failed = 0;
+    x = root;
+    switch (op) {
+    case OP_JSONB_TYPEOF: {
+        const char *kind;
+        int k;
+        k = jt_kind(&root);
+        kind = k == DB_JSONB_NULL ? "null" : k == DB_JSONB_TRUE || k == DB_JSONB_FALSE ? "boolean" :
+               k == DB_JSONB_NUMBER ? "number" :
+               k == DB_JSONB_STRING ? "string" : k == DB_JSONB_ARRAY ? "array" : "object";
+        return text_result(s, kind, strlen(kind), out);
+    }
+    case OP_JSONB_ARRAY_LENGTH:
+        if (jt_kind(&root) != DB_JSONB_ARRAY)
+            return refuse(s, ins, jt_kind(&root) == DB_JSONB_OBJECT ? "cannot get array length of a non-array" :
+                          "cannot get array length of a scalar");
+        out->type = DB_INTEGER;
+        out->u.basic.integer = jt_count(&root);
+        return DB_OK;
+    case OP_JSONB_STRIP_NULLS: {
+        jbuild_t b;
+        builder(s, &b);
+        b.json = 1;
+        jt_strip(s, &b, &root, 0);
+        return finish(s, &b, ins->offset, out);
+    }
+    case OP_JSONB_ITEMS:
+        if (args[1].type != DB_INTEGER || args[1].u.basic.integer < 10) break;
+        return jt_items(s, ins, &root, args[1].u.basic.integer, out);
+    case OP_JSONB_ITEM_KEY: case OP_JSONB_ITEM_VALUE: case OP_JSONB_ITEM_TEXT:
+        return jt_item(s, ins, &root, &args[1], out);
+    case OP_JSONB_GET: case OP_JSONB_GET_TEXT:
+        if (args[1].type == DB_TEXT) {
+            if (!jt_member(s, &root, args[1].u.basic.text.data, args[1].u.basic.text.size, &x, &failed)) {
+                return failed ? db_alloc_error(s->db) : DB_OK;
+            }
+        } else {
+            if (args[1].type == DB_INTEGER) at = args[1].u.basic.integer;
+            else {
+                char number[DB_VALUE_TEXT];
+                db_text_t t;
+                t = db_text_form(&args[1], number);
+                if (!position_text(&t, &at)) return DB_OK;
+            }
+            if (!jt_element(&root, at, &x)) return DB_OK;
+        }
+        return jt_result(s, &x, op == OP_JSONB_GET_TEXT, out);
+    case OP_JSONB_PATH: case OP_JSONB_PATH_TEXT:
+        p = (path_t *)db_alloc(s->db, sizeof(*p));
+        if (!p) return db_alloc_error(s->db);
+        read_path(&args[1], p);
+        status = DB_OK;
+        if (!p->nulled && !p->cut) {
+            for (i = 0; i < p->count; i++)
+                if (!jt_step(s, &x, &p->steps[i], &x, &failed)) break;
+            if (failed) status = db_alloc_error(s->db);
+            else if (i == p->count) status = jt_result(s, &x, op == OP_JSONB_PATH_TEXT, out);
+        }
+        db_free(s->db, p);
+        return status;
+    case OP_JSONB_EXTRACT_PATH: case OP_JSONB_EXTRACT_PATH_TEXT:
+        count = ins->index - 1;
+        for (i = 0; i < count; i++)
+            if (!jt_step(s, &x, &args[i + 1].u.basic.text, &x, &failed))
+                return failed ? db_alloc_error(s->db) : DB_OK;
+        return jt_result(s, &x, op == OP_JSONB_EXTRACT_PATH_TEXT, out);
+    default:
+        break;
+    }
+    return db_fail(s->db, DB_ERROR, ins->offset, "no json text read of the operator");
+}
+
 /* CAST(x AS json): json values are strings here, a document as its text and
  * a string as written, once it reads as JSON (22P02 otherwise). */
 static db_status_t json_in(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *arg, db_value_t *out)
@@ -1607,6 +1997,10 @@ db_status_t db_jsonb_function(db_stmt_t *s, const db_instruction_t *ins, const d
     if (op == OP_JSON_OBJECT_ARRAYS) return object_of_arrays(s, ins, args, out);
     if (op == OP_JSON_IN) return json_in(s, ins, &args[0], out);
     if (op >= OP_JSONB_PATH_EXISTS && op <= OP_JSONPATH_IN) return db_jsonpath_function(s, ins, args, out);
+    /* A json value's reads: its text as written. */
+    if (args[0].type == DB_TEXT && json_text_reader(op) && op != OP_JSONB_PRETTY &&
+        !(op == OP_JSONB_ITEMS && (args[1].type != DB_INTEGER || args[1].u.basic.integer < 10)))
+        return json_text_read(s, ins, args, out);
     if (args[0].type == DB_TEXT && json_text_reader(op)) {
         status = text_document(s, ins, &args[0], &document);
         if (status != DB_OK) return status;
