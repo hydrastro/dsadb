@@ -693,7 +693,11 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
     if (db_is_assertion(t)) return db_fail(db, DB_TYPE, 0, "an assertion is not a table");
     if (t->view_text) return db_fail(db, DB_CONSTRAINT, 0, "views cannot be altered or truncated");
     if (t->disk) return db_fail(db, DB_STATE, 0, "paged database is read-only");
-    if (!new_empty_expression_index(db, t, change, definition) && !column_change_allowed(db, t, change))
+    /* SET and DROP DEFAULT and NOT NULL change the column, not its rows'
+     * layout: after the table's rows in a transaction too, as migrations
+     * do (fill a column, then make it NOT NULL). */
+    if (!(change->kind == ST_ALTER_COLUMN && action >= 1 && action <= 4) &&
+        !new_empty_expression_index(db, t, change, definition) && !column_change_allowed(db, t, change))
         return db_fail(db, DB_STATE, 0, "alter a table's columns before its rows in a transaction");
     width = ds_vec_size(&t->columns);
     col = NULL;

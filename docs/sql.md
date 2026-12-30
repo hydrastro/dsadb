@@ -1091,22 +1091,25 @@ the existing rows fail refuses the whole statement. A sequence default
 IDENTITY [(options)]` number the existing rows in their order, as
 PostgreSQL does: the column is added, gets its default or becomes an
 identity column, then an `UPDATE ... SET c = DEFAULT` fills the rows.
-That fill is a change of the table's rows, so a later column change in
-the same transaction is refused (below); a table with triggers, which
-the fill would fire, takes an identity column or a SERIAL only empty. A
-SERIAL gets its own sequence, as in CREATE TABLE; a table has one
-identity column. `DROP COLUMN` refuses the primary key, the last column
-and columns a CHECK constraint mentions. `SET NOT NULL` checks the
-existing rows. Each change is atomic and journaled: it rolls back with
-its transaction or savepoint, is written to the WAL and replays on open.
-A transaction may change a table's columns any number of times, as
-migrations do, before it changes the table's rows: after an INSERT,
-UPDATE or DELETE of the table it refuses a column change (55000). A
-table the transaction created takes column changes, renames and
-constraint changes too, and an existing table DROP COLUMN only before
-the transaction adds a constraint or index to it. Statements prepared
-before a column change report `DB_STATE` and must be prepared again;
-views over the table report a mismatch if a column they read is gone.
+That fill is a change of the table's rows, so a later ADD, DROP or SET
+DATA TYPE of the table's columns in the same transaction is refused
+(below); a table with triggers, which the fill would fire, takes an
+identity column or a SERIAL only empty. A SERIAL gets its own sequence,
+as in CREATE TABLE; a table has one identity column. `DROP COLUMN`
+refuses the primary key, the last column and columns a CHECK constraint
+mentions. `SET NOT NULL` checks the existing rows. Each change is atomic
+and journaled: it rolls back with its transaction or savepoint, is
+written to the WAL and replays on open. A transaction may change a
+table's columns any number of times, as migrations do, before it changes
+the table's rows: after an INSERT, UPDATE or DELETE of the table it
+refuses a change of the rows' layout, ADD COLUMN, DROP COLUMN or SET
+DATA TYPE (55000), but takes SET and DROP DEFAULT and NOT NULL, so a
+migration may fill a column and then make it NOT NULL. A table the
+transaction created takes column changes, renames and constraint changes
+too, and an existing table DROP COLUMN only before the transaction adds
+a constraint or index to it. Statements prepared before a column change
+report `DB_STATE` and must be prepared again; views over the table
+report a mismatch if a column they read is gone.
 
 One ALTER TABLE takes several actions, separated by commas (`ALTER TABLE
 t ADD COLUMN a int, ALTER COLUMN b SET NOT NULL, DROP CONSTRAINT c`):

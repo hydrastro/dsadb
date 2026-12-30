@@ -3974,6 +3974,51 @@ def serial_columns(dsadb, work):
     db.close()
 
 
+def column_changes_after_rows(dsadb, work):
+    """A migration's transaction: add a column, fill it, then SET NOT NULL
+    and the defaults, after the table's rows changed, as PostgreSQL
+    allows; the log replays it, ROLLBACK undoes it. A change of the rows'
+    layout (ADD, DROP or SET DATA TYPE) after them is still 55000."""
+    path = os.path.join(work, "after_rows")
+    db = dsadb.connect(live=path)
+    case(db, "CREATE TABLE ar (id INTEGER PRIMARY KEY, a INTEGER, b TEXT)", [])
+    case(db, "INSERT INTO ar VALUES (1, NULL, 'x'), (2, 5, NULL)", [])
+    case(db, "BEGIN", [])
+    case(db, "ALTER TABLE ar ADD COLUMN c INTEGER", [])
+    case(db, "UPDATE ar SET a = 0 WHERE a IS NULL", [])
+    case(db, "UPDATE ar SET c = id * 10", [])
+    case(db, "ALTER TABLE ar ALTER COLUMN a SET NOT NULL", [])
+    case(db, "ALTER TABLE ar ALTER COLUMN c SET NOT NULL", [])
+    case(db, "ALTER TABLE ar ALTER COLUMN c SET DEFAULT 7", [])
+    case(db, "ALTER TABLE ar ALTER COLUMN b SET DEFAULT 'none'", [])
+    case(db, "INSERT INTO ar (id, a) VALUES (3, 1)", [])
+    case(db, "ALTER TABLE ar ALTER COLUMN b DROP DEFAULT", [])
+    case(db, "COMMIT", [])
+    db.close()
+    db = dsadb.connect(live=path)
+    case(db, "SELECT * FROM ar ORDER BY id", [(1, 0, "x", 10), (2, 5, None, 20), (3, 1, "none", 7)])
+    case(db, "SELECT column_name, is_nullable, column_default FROM information_schema.columns "
+             "WHERE table_name = 'ar' ORDER BY ordinal_position",
+         [("id", "NO", None), ("a", "NO", None), ("b", "YES", None), ("c", "NO", "7")])
+    case(db, "BEGIN", [])
+    case(db, "UPDATE ar SET b = 'set' WHERE b IS NULL", [])
+    case(db, "ALTER TABLE ar ALTER COLUMN b SET NOT NULL", [])
+    case(db, "ALTER TABLE ar ALTER COLUMN a DROP NOT NULL", [])
+    case(db, "ROLLBACK", [])
+    case(db, "SELECT column_name, is_nullable FROM information_schema.columns WHERE table_name = 'ar' "
+             "ORDER BY ordinal_position", [("id", "NO"), ("a", "NO"), ("b", "YES"), ("c", "NO")])
+    case(db, "BEGIN", [])
+    case(db, "UPDATE ar SET b = NULL", [])
+    case(db, "ALTER TABLE ar ALTER COLUMN b SET NOT NULL", 'column "b" of relation "ar" contains null values')
+    case(db, "ROLLBACK", [])
+    case(db, "BEGIN", [])
+    case(db, "INSERT INTO ar VALUES (9, 9, 'nine', 90)", [])
+    case(db, "ALTER TABLE ar ALTER COLUMN c TYPE BIGINT", "alter a table's columns before its rows")
+    case(db, "ROLLBACK", [])
+    case(db, "SELECT count(*) FROM ar", [(3,)])
+    db.close()
+
+
 def drop_dependents(dsadb, work):
     """DROP COLUMN as PostgreSQL 17's: the table's own CHECKs that read
     the column, keys (primary, UNIQUE, EXCLUDE), indexes and foreign keys
@@ -4241,6 +4286,7 @@ def main():
         exclusion_constraints(dsadb, cli, work)
         like_copies(dsadb)
         drop_dependents(dsadb, work)
+        column_changes_after_rows(dsadb, work)
         integrity_errors(dsadb, cli, work)
         added_column_constraints(dsadb)
         serial_columns(dsadb, work)
