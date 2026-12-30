@@ -1359,6 +1359,13 @@ int db_small_meet(int a, int b);
 #define DB_VECTOR_TEXT_AT 22
 /* A quoted string's value as a type t: numbers keep their own exactness. */
 db_status_t db_untyped_value(db_t *db, const db_value_t *text, int type, db_value_t *out, size_t offset);
+/* A program that is a quoted string with no type alone (a VALUES cell, a
+ * set operation's item), and the same read as type in place, as
+ * PostgreSQL resolves an unknown literal to the type beside it: 1
+ * coerced, 0 not such a program or a type no string is read as, -1 an
+ * error (22P02, 22007 and the like). */
+int db_program_untyped(const struct db_program *program);
+int db_coerce_untyped(struct db_stmt *stmt, struct db_program *program, int type);
 /* PostgreSQL's bytea input: \x and hexadecimal pairs (spaces between them
  * allowed), else the bytes with \\ and \ooo escapes. Into out (room for n
  * bytes: never more); *size its length. */

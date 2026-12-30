@@ -401,6 +401,20 @@ static db_status_t coerce_at(db_stmt_t *stmt, db_program_t *program, size_t root
     return DB_OK;
 }
 
+int db_program_untyped(const db_program_t *program)
+{
+    return ds_vec_size((ds_vec_t *)&program->code) == 1 && untyped_at(program, 0);
+}
+
+int db_coerce_untyped(db_stmt_t *stmt, db_program_t *program, int type)
+{
+    int slot;
+    if (!db_program_untyped(program) || !coercible(type)) return 0;
+    if (coerce_at(stmt, program, 0, type, &slot) != DB_OK) return -1;
+    program->type = slot;
+    return 1;
+}
+
 /* An untyped string beside a value of a PostgreSQL type kept as text (a
  * mark of db_small_pg): read as that type, as PostgreSQL's unknown
  * literal is, so it compares as one (22P02 if it is none). json has no

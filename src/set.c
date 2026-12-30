@@ -1,7 +1,29 @@
 #include "internal.h"
 
+/* Column i's quoted strings with no type at and under node read as type,
+ * as PostgreSQL resolves an unknown literal to the other input's type. */
+static db_status_t coerce_arms(db_set_t *node, size_t i, int type)
+{
+    db_projection_t *p;
+    db_status_t status;
+    int coerced;
+    if (node->op == SET_INPUT) {
+        p = (db_projection_t *)ds_vec_at(&node->input->projections, i);
+        if (node->input->values_query || !p->program || !db_program_untyped(p->program)) return DB_OK;
+        coerced = db_coerce_untyped(node->input, p->program, type);
+        if (coerced < 0) return node->input->db->error.code;
+        node->types[i] = coerced ? type : DB_TEXT;
+        return DB_OK;
+    }
+    status = coerce_arms(node->left, node->left_map ? node->left_map[i] : i, type);
+    if (status == DB_OK) status = coerce_arms(node->right, node->right_map ? node->right_map[i] : i, type);
+    return status;
+}
+
 /* Each binary operation compares its operands in their common type.
- * Widen again when a parent combines that result with another input. */
+ * Widen again when a parent combines that result with another input. A
+ * quoted string with no type takes the other input's type, text when
+ * every input's is one. */
 db_status_t db_set_types(db_stmt_t *s, db_set_t *node)
 {
     size_t i;
@@ -10,7 +32,8 @@ db_status_t db_set_types(db_stmt_t *s, db_set_t *node)
     if (node->op == SET_INPUT) {
         for (i = 0; i < node->width; i++) {
             p = (db_projection_t *)ds_vec_at(&node->input->projections, i);
-            node->types[i] = node->input->values_query ? p->values_type : p->program->type;
+            node->types[i] = node->input->values_query ? p->values_type :
+                             db_program_untyped(p->program) ? DB_UNKNOWN : p->program->type;
             node->collations[i] = (unsigned char)(node->input->values_query ? 0 : db_program_collation(p->program));
             node->smallints[i] = (unsigned char)db_result_small(node->input, i);
         }
@@ -26,6 +49,14 @@ db_status_t db_set_types(db_stmt_t *s, db_set_t *node)
         node->types[i] = node->left->types[node->left_map ? node->left_map[i] : i];
         if (!db_unify_types(&node->types[i], node->right->types[node->right_map ? node->right_map[i] : i]))
             return db_fail(s->db, DB_TYPE, 0, "incompatible set operation column types");
+        if (node->types[i] != DB_UNKNOWN) {
+            status = coerce_arms(node, i, node->types[i]);
+            if (status != DB_OK) return status;
+        } else if (node == s->compound) {
+            node->types[i] = DB_TEXT;
+            status = coerce_arms(node, i, DB_TEXT);
+            if (status != DB_OK) return status;
+        }
         /* SMALLINT when both operands' columns are, as PostgreSQL's. */
         node->smallints[i] = (unsigned char)db_small_meet(
             node->left->smallints[node->left_map ? node->left_map[i] : i],

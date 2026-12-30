@@ -4537,17 +4537,30 @@ static db_status_t bind_default(db_stmt_t *s, db_expr_t *expr, size_t slot)
     return DB_OK;
 }
 
+/* Each VALUES column's type from its rows'; a quoted string with no type
+ * waits for the others' and is read as their type, as PostgreSQL resolves
+ * an unknown literal, text when every row's is one. */
 db_status_t db_values_types(db_stmt_t *s)
 {
     db_program_t **programs;
     db_projection_t *cols;
     size_t i,width;
+    int coerced;
     programs = (db_program_t **)ds_vec_data(&s->programs);
     cols = (db_projection_t *)ds_vec_data(&s->projections);
     width = ds_vec_size(&s->projections);
     for (i=0;i<width;i++) cols[i].values_type = DB_NULL;
     for (i=0;i<ds_vec_size(&s->programs);i++) {
+        if (db_program_untyped(programs[i])) continue;
         if (!db_unify_types(&cols[i%width].values_type,programs[i]->type))
+            return db_fail(s->db,DB_TYPE,0,"incompatible VALUES column types");
+    }
+    for (i=0;i<ds_vec_size(&s->programs);i++) {
+        if (!db_program_untyped(programs[i])) continue;
+        coerced = cols[i%width].values_type == DB_NULL ? 0 :
+                  db_coerce_untyped(s, programs[i], cols[i%width].values_type);
+        if (coerced < 0) return s->db->error.code;
+        if (!coerced && !db_unify_types(&cols[i%width].values_type, programs[i]->type))
             return db_fail(s->db,DB_TYPE,0,"incompatible VALUES column types");
     }
     return DB_OK;

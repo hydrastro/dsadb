@@ -3869,6 +3869,45 @@ def infinite_datetimes(dsadb, work=None):
     db.close()
 
 
+def unknown_literals(dsadb):
+    """A quoted string with no type in a VALUES column or a set operation's
+    item takes the type of the other rows or input, as PostgreSQL resolves
+    an unknown literal: a date, a number, a boolean, an interval, a
+    document; text when every one is such a string; 22P02 when it does not
+    read as the type."""
+    D = decimal.Decimal
+    db = dsadb.connect()
+    for sql in ("SET interval_model = postgresql", "SET timestamptz_model = postgresql"):
+        run(db, sql)
+    case(db, "SELECT CAST(x AS TEXT) FROM (VALUES (CAST('2020-01-01' AS DATE)), ('2021-02-03')) v(x) ORDER BY x",
+         [("2020-01-01",), ("2021-02-03",)])
+    case(db, "SELECT CAST(x AS TEXT) FROM (VALUES ('2020-01-01'), (CAST('2021-02-03' AS DATE))) v(x) ORDER BY x",
+         [("2020-01-01",), ("2021-02-03",)])
+    case(db, "SELECT x FROM (VALUES (TRUE), ('false')) v(x) ORDER BY x", [(False,), (True,)])
+    case(db, "SELECT x + 1 FROM (VALUES ('1'), (CAST(2 AS INTEGER))) v(x) ORDER BY 1", [(2,), (3,)])
+    case(db, "SELECT x * 2 FROM (VALUES (1.5), ('2.25')) v(x) ORDER BY 1", [(D("3.0"),), (D("4.50"),)])
+    case(db, "SELECT CAST(x AS TEXT) FROM (VALUES (INTERVAL '1 day'), ('2 hours')) v(x) ORDER BY x",
+         [("02:00:00",), ("1 day",)])
+    case(db, "SELECT CAST(x -> 'a' AS TEXT) FROM (VALUES (CAST('{\"a\": 1}' AS JSONB)), ('{\"a\": 2}')) v(x) "
+             "ORDER BY 1", [("1",), ("2",)])
+    case(db, "SELECT x, y FROM (VALUES ('a', 1), ('b', '2')) v(x, y) ORDER BY y", [("a", 1), ("b", 2)])
+    case(db, "SELECT x FROM (VALUES (1), ('x')) v(x)", "invalid input syntax")
+    case(db, "SELECT 1 UNION SELECT '2' ORDER BY 1", [(1,), (2,)])
+    case(db, "SELECT '1' UNION ALL SELECT 2 UNION ALL SELECT '3' ORDER BY 1", [(1,), (2,), (3,)])
+    case(db, "SELECT CAST(x AS TEXT) FROM (SELECT CAST('2020-01-01' AS DATE) AS x UNION ALL SELECT '2021-01-01') s "
+             "ORDER BY 1", [("2020-01-01",), ("2021-01-01",)])
+    case(db, "SELECT CAST(x AS TEXT) FROM (SELECT '2020-01-01' AS x UNION SELECT CAST('2021-01-01' AS DATE) EXCEPT "
+             "SELECT '2021-01-01') s", [("2020-01-01",)])
+    case(db, "SELECT 'a' UNION SELECT 'b' ORDER BY 1", [("a",), ("b",)])
+    case(db, "SELECT * FROM (SELECT 1 AS x UNION ALL SELECT '7') s WHERE x > 3", [(7,)])
+    case(db, "SELECT 1, 'x' UNION SELECT '2', CAST(NULL AS TEXT) ORDER BY 1", [(1, "x"), (2, None)])
+    case(db, "SELECT 'abc' UNION SELECT 1", "invalid input syntax")
+    case(db, "CREATE TEMPORARY TABLE ul (d DATE, n INTEGER)", [])
+    case(db, "INSERT INTO ul SELECT CAST('2020-05-05' AS DATE), 1 UNION ALL SELECT '2020-06-06', '2'", [])
+    case(db, "SELECT CAST(d AS TEXT), n FROM ul ORDER BY n", [("2020-05-05", 1), ("2020-06-06", 2)])
+    db.close()
+
+
 def datetime_assignments(dsadb):
     """PostgreSQL's assignment casts that narrow a datetime: a timestamp
     stored into a DATE or TIME column (its date or time of day, in the
@@ -5619,6 +5658,7 @@ def main():
         json_records(dsadb)
         json_populate(dsadb)
         group_keys(dsadb)
+        unknown_literals(dsadb)
         datetime_assignments(dsadb)
         special_datetimes(dsadb)
         infinite_datetimes(dsadb, work)

@@ -812,8 +812,10 @@ as PostgreSQL's unknown-typed literals do: compared with a number,
 BOOLEAN, datetime or interval column or expression (=, <, IN, BETWEEN,
 and COALESCE, NULLIF, GREATEST, LEAST), in arithmetic with a number
 (also MOD, `&`, `|`, `#`, `<<` and `>>` with an integer), as a CASE
-result beside such results, or assigned to such a column in INSERT,
-UPDATE, upserts and DEFAULT. Beside a SMALLINT it is a SMALLINT. Beside
+result beside such results, in a VALUES column or a UNION, INTERSECT or
+EXCEPT item beside the other rows' or input's type (text when every one
+is such a string), or assigned to such a column in INSERT, UPDATE,
+upserts and DEFAULT. Beside a SMALLINT it is a SMALLINT. Beside
 `x = ANY (...)` or `x <> ALL (...)`, a string in PostgreSQL's array text
 (`'{1,2}'`) is an array of x's type, so `id = ANY ('{1,2}')` probes the
 key for each element; a parameter there wants that array. So it is
