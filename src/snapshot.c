@@ -620,7 +620,7 @@ static size_t collated_columns(const db_table_t *table)
 {
     size_t i, n;
     for (i = n = 0; i < ds_vec_size(&table->columns); i++)
-        n += ((db_column_t *)ds_vec_at((ds_vec_t *)&table->columns, i))->collation != 0;
+        n += db_collation_visible(((db_column_t *)ds_vec_at((ds_vec_t *)&table->columns, i))->collation);
     return n;
 }
 
@@ -2008,7 +2008,8 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
             write_byte(s, (int)collated_columns(table));
             for (i = 0; i < width; i++) {
                 col = (db_column_t *)ds_vec_at(&table->columns, i);
-                if (!col->collation) continue;
+                /* A range's is its type's, not written. */
+                if (!db_collation_visible(col->collation)) continue;
                 write_byte(s, (int)i);
                 write_byte(s, col->collation);
             }
@@ -7031,6 +7032,8 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
             if (db_base_type(type) != DB_TEXT || !cols[i].pg_type || cols[i].pg_type >= DB_PG_TYPES) {
                 corrupt(s); return;
             }
+            /* A range compares under its type's collation. */
+            if (db_pg_range(cols[i].pg_type)) cols[i].collation = db_range_collation(cols[i].pg_type);
             flags &= ~COLUMN_PG_TYPE;
         }
         cols[i].fixed_char = (flags & COLUMN_CHAR) != 0;
@@ -7334,8 +7337,8 @@ static void write_column_def(snapshot_stream_t *s, const db_column_t *col, const
     write_byte(s, col->type | (col->domain ? COLUMN_DOMAIN : 0));
     write_byte(s, col->not_null | (col->primary << 1) | character_flags(col) |
                (col->smallint ? COLUMN_SMALLINT : 0) | default_flags(col) |
-               (col->collation ? COLUMN_COLLATED : 0));
-    if (col->collation) write_byte(s, col->collation);
+               (db_collation_visible(col->collation) ? COLUMN_COLLATED : 0));
+    if (db_collation_visible(col->collation)) write_byte(s, col->collation);
     if (db_base_type(col->type) == DB_DECIMAL || db_is_any_interval(db_base_type(col->type))) {
         write_byte(s, col->precision); write_byte(s, col->scale);
     } else if (db_zoneless(db_base_type(col->type)) == DB_TIME ||
@@ -7398,6 +7401,7 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
         col->fixed_char = 0;
         col->pg_type = (unsigned char)read_byte(s);
         if (type != DB_TEXT || !col->pg_type || col->pg_type >= DB_PG_TYPES) { corrupt(s); return; }
+        if (db_pg_range(col->pg_type)) col->collation = db_range_collation(col->pg_type);
     } else if (flags & (COLUMN_CHAR | COLUMN_VARCHAR)) {
         if (type != DB_TEXT && type != DB_BINARY) { corrupt(s); return; }
         limit = read_u32(s);

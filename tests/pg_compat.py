@@ -2480,6 +2480,104 @@ def text_kept_types(dsadb):
     case(db, "SELECT fp()", [("uuid a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 1.2.3.4/32",)])
     db.close()
 
+def range_types(dsadb):
+    """int4range, int8range, numrange, daterange, tsrange and tstzrange
+    columns, casts and constructors hold PostgreSQL's text (discrete ones
+    canonical, [lower,upper)), sort and compare as ranges, @>, <@, &&,
+    <<, >>, &<, &>, -|-, +, * and - and the functions give PostgreSQL's
+    results, and bad ranges fail as PostgreSQL's do."""
+    from decimal import Decimal
+    db = dsadb.connect()
+    q = db.execute
+    q("SET TIME ZONE 'UTC'")
+    q("CREATE TABLE bk (id integer PRIMARY KEY, during tstzrange, slots int4range, price numrange, days daterange, "
+      "ts tsrange, big int8range)")
+    q("INSERT INTO bk VALUES (1, '[2020-01-01 10:00,2020-01-01 12:00)', '[1,5)', '[1.50,2.5)', "
+      "'[2020-01-01,2020-01-10)', '[2020-01-01 10:00,2020-01-01 11:00]', '[1,10]'), "
+      "(2, '[2020-01-01 11:00,2020-01-01 13:00)', '(4,9]', '[1.5,3)', '(2020-01-05,2020-01-07]', "
+      "'(2020-01-01 09:00,)', '(5,)'), (3, 'empty', '[10,20)', '(,1]', 'empty', '(,)', 'empty'), "
+      "(4, '(,2020-01-01 09:00]', '(,0)', NULL, '[2019-12-01,2019-12-02)', 'empty', '(,-5)')")
+    case(db, "SELECT id, during, slots, price, days, ts, big FROM bk ORDER BY id", [
+        (1, '["2020-01-01 10:00:00+00","2020-01-01 12:00:00+00")', "[1,5)", "[1.50,2.5)", "[2020-01-01,2020-01-10)",
+         '["2020-01-01 10:00:00","2020-01-01 11:00:00"]', "[1,11)"),
+        (2, '["2020-01-01 11:00:00+00","2020-01-01 13:00:00+00")', "[5,10)", "[1.5,3)", "[2020-01-06,2020-01-08)",
+         '("2020-01-01 09:00:00",)', "[6,)"),
+        (3, "empty", "[10,20)", "(,1]", "empty", "(,)", "empty"),
+        (4, '(,"2020-01-01 09:00:00+00"]', "(,0)", None, "[2019-12-01,2019-12-02)", "empty", "(,-5)")])
+    case(db, "SELECT pg_typeof(during), pg_typeof(slots), pg_typeof(price), pg_typeof(days), pg_typeof(ts), "
+             "pg_typeof(big) FROM bk WHERE id = 1",
+         [("tstzrange", "int4range", "numrange", "daterange", "tsrange", "int8range")])
+    case(db, "SELECT column_name, data_type, udt_name FROM information_schema.columns WHERE table_name = 'bk' "
+             "AND column_name <> 'id' ORDER BY ordinal_position",
+         [("during", "tstzrange", "tstzrange"), ("slots", "int4range", "int4range"), ("price", "numrange", "numrange"),
+          ("days", "daterange", "daterange"), ("ts", "tsrange", "tsrange"), ("big", "int8range", "int8range")])
+    case(db, "SELECT '[1,5)'::int4range, '(1,5]'::int4range, '[1,5]'::int4range, '(1,5)'::int4range, "
+             "'[5,5)'::int4range, 'EMPTY'::int4range, '[,5)'::int4range, '(,)'::int4range, ' [ 1 , 5 ) '::int4range",
+         [("[1,5)", "[2,6)", "[1,6)", "[2,5)", "empty", "empty", "(,5)", "(,)", "[1,5)")])
+    case(db, "SELECT '[1.5,2.50)'::numrange, '[1.50,1.5]'::numrange, '(2020-01-01,2020-02-01]'::daterange, "
+             "'[2020-01-01 10:00,2020-01-01 10:00]'::tsrange",
+         [("[1.5,2.50)", "[1.50,1.5]", "[2020-01-02,2020-02-02)", '["2020-01-01 10:00:00","2020-01-01 10:00:00"]')])
+    case(db, "SELECT int4range(1, 5, '[]'), int8range(5, 10), numrange(1.5, 2.50, '()'), "
+             "daterange('2020-01-01', '2020-01-03', '(]'), tsrange('2020-01-01 10:00', NULL), "
+             "tstzrange(NULL, '2020-01-01 10:00+05'), int4range(NULL, NULL), int4range(5, 5)",
+         [("[1,6)", "[5,10)", "(1.5,2.50)", "[2020-01-02,2020-01-04)", '["2020-01-01 10:00:00",)',
+           '(,"2020-01-01 05:00:00+00")', "(,)", "empty")])
+    case(db, "SELECT id FROM bk ORDER BY slots, id", [(4,), (1,), (2,), (3,)])
+    case(db, "SELECT id FROM bk ORDER BY during DESC, id", [(2,), (1,), (4,), (3,)])
+    case(db, "SELECT id FROM bk WHERE slots @> 4 ORDER BY id", [(1,)])
+    case(db, "SELECT id FROM bk WHERE slots @> '[2,3)' OR '[12,13)' <@ slots ORDER BY id", [(1,), (3,)])
+    case(db, "SELECT id FROM bk WHERE 5 <@ slots OR days @> '2020-01-06'::date ORDER BY id", [(1,), (2,)])
+    case(db, "SELECT id FROM bk WHERE during @> '2020-01-01 11:30+00'::timestamptz OR "
+             "ts @> '2020-01-01 08:30'::timestamp ORDER BY id", [(1,), (2,), (3,)])
+    case(db, "SELECT a.id, b.id FROM bk a, bk b WHERE a.during && b.during AND a.id < b.id ORDER BY 1, 2", [(1, 2)])
+    case(db, "SELECT id, slots << '[9,11)', slots >> '[0,1)', slots &< '[0,6)', slots &> '[3,4)', "
+             "slots -|- '[5,6)' FROM bk ORDER BY id",
+         [(1, True, True, True, False, True), (2, False, True, False, True, False),
+          (3, False, True, False, True, False), (4, True, False, True, False, False)])
+    case(db, "SELECT id, slots + '[3,12)', slots * '[3,12)', range_merge(slots, '[30,40)') FROM bk "
+             "WHERE id IN (1, 2) ORDER BY id", [(1, "[1,12)", "[3,5)", "[1,40)"), (2, "[3,12)", "[5,10)", "[5,40)")])
+    case(db, "SELECT '[1,5)'::int4range - '[3,12)'::int4range, '[1,5)'::int4range - '[0,2)'::int4range, "
+             "'[1,5)'::int4range - '[0,9)'::int4range, '[1,5)'::int4range * '[6,7)'::int4range",
+         [("[1,3)", "[2,5)", "empty", "empty")])
+    case(db, "SELECT id, lower(slots), upper(slots), upper(price), lower(big), upper(big) FROM bk ORDER BY id",
+         [(1, 1, 5, Decimal("2.5"), 1, 11), (2, 5, 10, Decimal("3"), 6, None), (3, 10, 20, Decimal("1"), None, None),
+          (4, None, 0, None, None, -5)])
+    case(db, "SELECT id, isempty(slots), lower_inc(slots), upper_inc(slots), lower_inf(slots), upper_inf(slots) "
+             "FROM bk ORDER BY id",
+         [(1, False, True, False, False, False), (2, False, True, False, False, False),
+          (3, False, True, False, False, False), (4, False, False, False, True, False)])
+    case(db, "SELECT pg_typeof(lower(slots)), pg_typeof(upper(big)), pg_typeof(lower(price)), "
+             "pg_typeof(lower(days)), pg_typeof(lower(ts)), pg_typeof(lower(during)) FROM bk WHERE id = 1",
+         [("integer", "bigint", "numeric", "date", "timestamp without time zone", "timestamp with time zone")])
+    case(db, "SELECT slots, count(*) FROM (SELECT slots FROM bk UNION ALL SELECT '[1,4]'::int4range) s "
+             "GROUP BY slots ORDER BY slots", [("(,0)", 1), ("[1,5)", 2), ("[5,10)", 1), ("[10,20)", 1)])
+    case(db, "SELECT count(DISTINCT price), count(*) FROM (SELECT price FROM bk UNION ALL "
+             "SELECT '[1.5000,2.5)'::numrange) s", [(3, 5)])
+    case(db, "SELECT count(*) FROM bk WHERE price = '[1.5,2.5)' OR slots = '[5,10)'", [(2,)])
+    q("CREATE TABLE bk2 AS SELECT id, slots, int4range(id, id + 2) AS r, slots * '[0,3)' AS cut FROM bk")
+    case(db, "SELECT pg_typeof(slots), pg_typeof(r), pg_typeof(cut) FROM bk2 WHERE id = 1",
+         [("int4range", "int4range", "int4range")])
+    case(db, "SELECT id, r FROM bk2 ORDER BY r DESC", [(4, "[4,6)"), (3, "[3,5)"), (2, "[2,4)"), (1, "[1,3)")])
+    q("CREATE TABLE uq (r numrange PRIMARY KEY)")
+    q("INSERT INTO uq VALUES ('[1.5,2)')")
+    case(db, "INSERT INTO uq VALUES ('[1.50,2.0)')", "duplicate")
+    case(db, "SELECT r FROM uq WHERE r = '[1.500,2)'", [("[1.5,2)",)])
+    for sql, want in (
+            ("INSERT INTO bk (id, slots) VALUES (9, '[5,1)')",
+             "range lower bound must be less than or equal to range upper bound"),
+            ("INSERT INTO bk (id, slots) VALUES (9, '5')", 'malformed range literal: "5"'),
+            ("INSERT INTO bk (id, slots) VALUES (9, '[a,5)')", 'invalid input syntax for type integer: "a"'),
+            ("INSERT INTO bk (id, slots) VALUES (9, '[1,2147483647]')", "integer out of range"),
+            ("INSERT INTO bk (id, ts) VALUES (9, '[\"a b\",c)')", 'invalid input syntax for type timestamp: "a b"'),
+            ("SELECT int4range(1, 2, 'xx')", "invalid range bound flags"),
+            ("SELECT '[1,5)'::int4range + '[7,9)'::int4range", "result of range union would not be contiguous"),
+            ("SELECT '[1,9)'::int4range - '[4,6)'::int4range", "result of range difference would not be contiguous"),
+            ("SELECT '[1,5)'::int4range @> '3'", 'malformed range literal: "3"')):
+        case(db, sql, want)
+    case(db, "SELECT '[1,2)'::int4range @> NULL::int, NULL::int4range @> 1, lower(NULL::int4range), "
+             "lower('empty'::int4range), upper('[1,)'::int4range)", [(None, None, None, None, None)])
+    db.close()
+
 def statement_trigger_events(dsadb):
     """A statement trigger for several events fires once for each event a
     MERGE's clauses or an upsert can cause, in PostgreSQL 17's order
@@ -3466,6 +3564,7 @@ def main():
         numeric_statistics(dsadb)
         integer_input(dsadb)
         text_kept_types(dsadb)
+        range_types(dsadb)
         type_names(dsadb)
         recursive_reads(dsadb)
         computed_defaults(dsadb, work)

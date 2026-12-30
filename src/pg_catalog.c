@@ -45,6 +45,9 @@ static const pg_type_t types[] = {
     {2206, "regtype", "regtype", 4, 'N', 2211, 0}, {2249, "record", "record", -1, 'P', 2287, 0},
     {2278, "void", "void", 4, 'P', 0, 0}, {2279, "trigger", "trigger", 4, 'P', 0, 0},
     {2950, "uuid", "uuid", 16, 'U', 2951, 0}, {3614, "tsvector", "tsvector", -1, 'U', 3643, 0},
+    {3904, "int4range", "int4range", -1, 'R', 3905, 0}, {3906, "numrange", "numrange", -1, 'R', 3907, 0},
+    {3908, "tsrange", "tsrange", -1, 'R', 3909, 0}, {3910, "tstzrange", "tstzrange", -1, 'R', 3911, 0},
+    {3912, "daterange", "daterange", -1, 'R', 3913, 0}, {3926, "int8range", "int8range", -1, 'R', 3927, 0},
     {3615, "tsquery", "tsquery", -1, 'U', 3645, 0}, {3802, "jsonb", "jsonb", -1, 'U', 3807, 0},
     {4089, "regnamespace", "regnamespace", 4, 'N', 4090, 0},
     {199, "_json", NULL, -1, 'A', 0, 114}, {651, "_cidr", NULL, -1, 'A', 0, 650},
@@ -60,7 +63,10 @@ static const pg_type_t types[] = {
     {1183, "_time", NULL, -1, 'A', 0, 1083}, {1185, "_timestamptz", NULL, -1, 'A', 0, 1184},
     {1187, "_interval", NULL, -1, 'A', 0, 1186}, {1231, "_numeric", NULL, -1, 'A', 0, 1700},
     {1270, "_timetz", NULL, -1, 'A', 0, 1266}, {2951, "_uuid", NULL, -1, 'A', 0, 2950},
-    {3807, "_jsonb", NULL, -1, 'A', 0, 3802}
+    {3807, "_jsonb", NULL, -1, 'A', 0, 3802}, {3905, "_int4range", NULL, -1, 'A', 0, 3904},
+    {3907, "_numrange", NULL, -1, 'A', 0, 3906}, {3909, "_tsrange", NULL, -1, 'A', 0, 3908},
+    {3911, "_tstzrange", NULL, -1, 'A', 0, 3910}, {3913, "_daterange", NULL, -1, 'A', 0, 3912},
+    {3927, "_int8range", NULL, -1, 'A', 0, 3926}
 };
 #define TYPE_COUNT (sizeof(types) / sizeof(types[0]))
 
@@ -77,6 +83,11 @@ static void type_io(const pg_type_t *t, char in[80], char out[80])
     if (t->name[0] == '_') {
         strcpy(in, "array_in");
         strcpy(out, "array_out");
+        return;
+    }
+    if (t->category == 'R') {
+        strcpy(in, "range_in");
+        strcpy(out, "range_out");
         return;
     }
     for (i = 0; i < sizeof(underscored) / sizeof(underscored[0]); i++)
@@ -139,7 +150,8 @@ long db_pg_type_oid(const db_column_t *c, long *typmod)
     case DB_BOOLEAN: oid = 16; break;
     case DB_TEXT:
         if (c->pg_type) {
-            static const long oids[DB_PG_TYPES] = {25, 2950, 114, 869, 650, 829, 774};
+            static const long oids[DB_PG_TYPES] = {25, 2950, 114, 869, 650, 829, 774, 3904, 3926, 3906, 3912,
+                                                   3908, 3910};
             oid = c->pg_type < DB_PG_TYPES ? oids[c->pg_type] : 25;
         } else if (c->fixed_char) {
             oid = 1042;
@@ -1471,10 +1483,11 @@ static db_status_t type_rows(db_t *db, db_table_t *view)
         v[3] = integer(10);
         v[4] = integer(t->length);
         v[5] = boolean(t->length > 0 && t->length <= 8);
-        v[6] = text(t->category == 'P' ? "p" : "b");
+        v[6] = text(t->category == 'P' ? "p" : t->category == 'R' ? "r" : "b");
         v[7] = text(t->category == 'Z' ? "Z" : t->category == 'A' ? "A" : t->category == 'B' ? "B" :
                     t->category == 'N' ? "N" : t->category == 'S' ? "S" : t->category == 'D' ? "D" :
-                    t->category == 'T' ? "T" : t->category == 'P' ? "P" : t->category == 'X' ? "X" : "U");
+                    t->category == 'T' ? "T" : t->category == 'P' ? "P" : t->category == 'X' ? "X" :
+                    t->category == 'R' ? "R" : t->category == 'I' ? "I" : "U");
         v[8] = boolean(t->oid == 25 || t->oid == 701 || t->oid == 1184 || t->oid == 16 || t->oid == 1186);
         v[9] = boolean(1);
         v[10] = text(",");
@@ -3078,6 +3091,23 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
     case INFO_PG_CLASS: return class_rows(db, view);
     case INFO_PG_ATTRIBUTE: return attribute_rows(db, view);
     case INFO_PG_TYPE: return type_rows(db, view);
+    case INFO_PG_RANGE: {
+        /* The built-in ranges: each one's subtype and multirange. */
+        static const long ranges[][3] = {{3904, 23, 4451}, {3906, 1700, 4532}, {3908, 1114, 4533},
+                                         {3910, 1184, 4534}, {3912, 1082, 4535}, {3926, 20, 4536}};
+        for (i = 0; status == DB_OK && i < sizeof(ranges) / sizeof(ranges[0]); i++) {
+            nulls(v, 7);
+            v[0] = integer(ranges[i][0]);
+            v[1] = integer(ranges[i][1]);
+            v[2] = integer(ranges[i][2]);
+            v[3] = integer(0);
+            v[4] = integer(0);
+            v[5] = integer(0);
+            v[6] = integer(0);
+            status = db_info_append(db, view, v);
+        }
+        return status;
+    }
     case INFO_PG_DEFAULT_ACL: return default_acl_rows(db, view);
     case INFO_PG_INDEX: return index_rows(db, view);
     case INFO_PG_CONSTRAINT: return constraint_rows(db, view);

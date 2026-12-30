@@ -425,7 +425,9 @@ db_status_t db_inet_cast(db_stmt_t *s, int kind, const db_value_t *in, size_t of
 
 const char *db_pg_type_name(int pg_type)
 {
-    static const char *const names[DB_PG_TYPES] = {"text", "uuid", "json", "inet", "cidr", "macaddr", "macaddr8"};
+    static const char *const names[DB_PG_TYPES] = {"text", "uuid", "json", "inet", "cidr", "macaddr", "macaddr8",
+                                                   "int4range", "int8range", "numrange", "daterange", "tsrange",
+                                                   "tstzrange"};
     return pg_type > 0 && pg_type < DB_PG_TYPES ? names[pg_type] : names[0];
 }
 
@@ -477,6 +479,7 @@ db_status_t db_pg_normal(db_t *db, int pg_type, const db_text_t *in, size_t offs
         *size = strlen(out);
         return DB_OK;
     }
+    if (db_pg_range(pg_type)) return db_range_normal(db, pg_type, in, offset, out, size);
     return db_fail(db, DB_ERROR, offset, "unknown PostgreSQL type");
 }
 

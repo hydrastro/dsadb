@@ -60,7 +60,25 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {"network_overlap", CONTRIB_INET_OVERLAP, 2, 2, DB_BOOLEAN},
     {"sha224", CONTRIB_SHA224, 1, 1, DB_BINARY}, {"sha384", CONTRIB_SHA384, 1, 1, DB_BINARY},
     {"sha512", CONTRIB_SHA512, 1, 1, DB_BINARY},
-    {"crypt", CONTRIB_CRYPT, 2, 2, DB_TEXT}, {"gen_salt", CONTRIB_GEN_SALT, 1, 2, DB_TEXT}
+    {"crypt", CONTRIB_CRYPT, 2, 2, DB_TEXT}, {"gen_salt", CONTRIB_GEN_SALT, 1, 2, DB_TEXT},
+    /* Ranges (range.c): the constructors, the functions, and the operators
+     * db_check_program and the parser put in (no names to call). */
+    {"int4range", CONTRIB_INT4RANGE, 2, 3, DB_TEXT}, {"int8range", CONTRIB_INT8RANGE, 2, 3, DB_TEXT},
+    {"numrange", CONTRIB_NUMRANGE, 2, 3, DB_TEXT}, {"daterange", CONTRIB_DATERANGE, 2, 3, DB_TEXT},
+    {"tsrange", CONTRIB_TSRANGE, 2, 3, DB_TEXT}, {"tstzrange", CONTRIB_TSTZRANGE, 2, 3, DB_TEXT},
+    {"isempty", CONTRIB_RANGE_ISEMPTY, 1, 1, DB_BOOLEAN}, {"lower_inc", CONTRIB_RANGE_LOWER_INC, 1, 1, DB_BOOLEAN},
+    {"upper_inc", CONTRIB_RANGE_UPPER_INC, 1, 1, DB_BOOLEAN},
+    {"lower_inf", CONTRIB_RANGE_LOWER_INF, 1, 1, DB_BOOLEAN},
+    {"upper_inf", CONTRIB_RANGE_UPPER_INF, 1, 1, DB_BOOLEAN}, {"range_merge", CONTRIB_RANGE_MERGE, 2, 2, DB_TEXT},
+    {" range @>", CONTRIB_RANGE_CONTAINS, 2, 2, DB_BOOLEAN}, {" range <@", CONTRIB_RANGE_CONTAINED, 2, 2, DB_BOOLEAN},
+    {" range @> element", CONTRIB_RANGE_CONTAINS_ELEM, 2, 2, DB_BOOLEAN},
+    {" element <@ range", CONTRIB_ELEM_CONTAINED, 2, 2, DB_BOOLEAN},
+    {" range &&", CONTRIB_RANGE_OVERLAPS, 2, 2, DB_BOOLEAN}, {" range <<", CONTRIB_RANGE_BEFORE, 2, 2, DB_BOOLEAN},
+    {" range >>", CONTRIB_RANGE_AFTER, 2, 2, DB_BOOLEAN}, {" range &<", CONTRIB_RANGE_OVERLEFT, 2, 2, DB_BOOLEAN},
+    {" range &>", CONTRIB_RANGE_OVERRIGHT, 2, 2, DB_BOOLEAN},
+    {" range -|-", CONTRIB_RANGE_ADJACENT, 2, 2, DB_BOOLEAN}, {" range +", CONTRIB_RANGE_UNION, 2, 2, DB_TEXT},
+    {" range *", CONTRIB_RANGE_INTERSECT, 2, 2, DB_TEXT}, {" range -", CONTRIB_RANGE_MINUS, 2, 2, DB_TEXT},
+    {" range lower", CONTRIB_RANGE_LOWER, 1, 1, DB_TEXT}, {" range upper", CONTRIB_RANGE_UPPER, 1, 1, DB_TEXT}
 };
 
 #define FUNCTION_COUNT (sizeof(functions) / sizeof(functions[0]))
@@ -111,6 +129,16 @@ int db_contrib_small(int code, const db_value_t *args, size_t count)
     case CONTRIB_CIDR_IN: case CONTRIB_INET_NETWORK: case CONTRIB_INET_MERGE: pg = DB_PG_CIDR; break;
     case CONTRIB_MACADDR_IN: pg = DB_PG_MACADDR; break;
     case CONTRIB_MACADDR8_IN: pg = DB_PG_MACADDR8; break;
+    case CONTRIB_INT4RANGE: case CONTRIB_INT8RANGE: case CONTRIB_NUMRANGE: case CONTRIB_DATERANGE:
+    case CONTRIB_TSRANGE: case CONTRIB_TSTZRANGE:
+        pg = DB_PG_INT4RANGE + (code - CONTRIB_INT4RANGE);
+        break;
+    case CONTRIB_RANGE_UNION: case CONTRIB_RANGE_INTERSECT: case CONTRIB_RANGE_MINUS: case CONTRIB_RANGE_MERGE:
+        /* Its operands' range. */
+        pg = count ? db_small_pg(args[0].zone) : 0;
+        if (!db_pg_range(pg) && count > 1) pg = db_small_pg(args[1].zone);
+        if (!db_pg_range(pg)) return DB_SMALL_NO;
+        break;
     default: return DB_SMALL_NO;
     }
     return DB_SMALL_PG + pg;
@@ -125,6 +153,14 @@ db_status_t db_contrib_type(db_t *db, int code, const db_value_t *args, size_t c
     for (i = 0; i < FUNCTION_COUNT && functions[i].code != code; i++) continue;
     if (i == FUNCTION_COUNT) return db_fail(db, DB_ERROR, offset, "unknown contrib function");
     *out = functions[i].type;
+    if (code >= CONTRIB_INT4RANGE && code <= CONTRIB_RANGE_UPPER_INF) {
+        /* Ranges: their bounds' types, lower and upper a bound's; the
+         * values themselves are checked as they are read. */
+        if ((code == CONTRIB_RANGE_LOWER || code == CONTRIB_RANGE_UPPER) && count &&
+            db_pg_range(db_small_pg(args[0].zone)))
+            *out = db_range_subtype(db_small_pg(args[0].zone));
+        return DB_OK;
+    }
     for (i = 0; i < count; i++) {
         type = (int)args[i].u.basic.integer;
         if (type == DB_NULL || type == DB_UNKNOWN) continue;
@@ -967,6 +1003,7 @@ db_status_t db_contrib_call(db_stmt_t *s, const db_instruction_t *ins, const db_
         };
         return text_result(s, fixed[code - CONTRIB_UUID_NIL], out);
     }
+    if (code >= CONTRIB_INT4RANGE && code <= CONTRIB_RANGE_UPPER_INF) return db_range_function(s, code, ins, args, out);
     /* The rest are strict: NULL for a NULL argument. */
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
     if (code >= CONTRIB_INET_IN && code <= CONTRIB_MACADDR8_IN)

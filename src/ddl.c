@@ -76,7 +76,8 @@ static void put_scalar_type(db_sql_text_t *b, const db_column_t *c, int type)
     default:
         if (c->pg_type) {
             static const char *const names[DB_PG_TYPES] = {"TEXT", "UUID", "JSON", "INET", "CIDR", "MACADDR",
-                                                           "MACADDR8"};
+                                                           "MACADDR8", "INT4RANGE", "INT8RANGE", "NUMRANGE",
+                                                           "DATERANGE", "TSRANGE", "TSTZRANGE"};
             strcpy(out, names[c->pg_type < DB_PG_TYPES ? c->pg_type : 0]);
         } else if (c->fixed_char && c->char_limit > 0) sprintf(out, "CHAR(%ld)", c->char_limit);
         else if (c->char_limit > 0) sprintf(out, "VARCHAR(%ld)", c->char_limit);
@@ -480,7 +481,7 @@ static db_status_t table_ddl(db_t *db, const char *key, const db_table_t *t, db_
         put_name(b, c->name);
         db_sql_put(b, " ");
         put_type(b, c);
-        if (c->collation && !c->domain) {
+        if (db_collation_visible(c->collation) && !c->domain) {
             db_sql_put(b, " COLLATE ");
             db_sql_put(b, db_collation_name(c->collation));
         }

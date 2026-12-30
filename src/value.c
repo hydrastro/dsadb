@@ -424,6 +424,82 @@ static db_status_t pg_literal(db_stmt_t *stmt, db_program_t *program, size_t roo
     return DB_OK;
 }
 
+/* The range kind (DB_PG_*RANGE) a type stack entry is, or 0. */
+static int stack_range(const db_value_t *slot)
+{
+    int pg;
+    pg = db_small_pg(slot->zone);
+    return (int)slot->u.basic.integer == DB_TEXT && db_pg_range(pg) ? pg : 0;
+}
+
+/* PostgreSQL's range operators and functions where an operand is a range
+ * (a string beside one reads as one): @>, <@ (of a range or an element),
+ * &&, <<, >>, +, *, -, lower and upper become range.c's functions, which
+ * the parser's &<, &> and -|- and the named functions are already; each
+ * keeps its range's kind in value.zone. */
+static db_status_t range_operator(db_stmt_t *stmt, db_program_t *program, db_instruction_t *ins, size_t first,
+                                  size_t arity)
+{
+    db_value_t *x;
+    int left, right, kind, code;
+    size_t k;
+    db_status_t status;
+    x = stmt->stack + first;
+    left = stack_range(&x[0]);
+    right = arity > 1 ? stack_range(&x[1]) : 0;
+    kind = left ? left : right;
+    if (!kind) return DB_OK;
+    code = 0;
+    switch (ins->op) {
+    case OP_JSONB_CONTAINS:
+        code = right || !left || ((int)x[1].u.basic.integer == DB_TEXT && untyped_at(program, x[1].u.basic.text.size)) ?
+               CONTRIB_RANGE_CONTAINS : CONTRIB_RANGE_CONTAINS_ELEM;
+        break;
+    case OP_JSONB_CONTAINED:
+        code = left || !right || ((int)x[0].u.basic.integer == DB_TEXT && untyped_at(program, x[0].u.basic.text.size)) ?
+               CONTRIB_RANGE_CONTAINED : CONTRIB_ELEM_CONTAINED;
+        break;
+    case OP_ARRAY_OVERLAP: code = CONTRIB_RANGE_OVERLAPS; break;
+    case OP_SHIFT_LEFT: code = CONTRIB_RANGE_BEFORE; break;
+    case OP_SHIFT_RIGHT: code = CONTRIB_RANGE_AFTER; break;
+    case OP_ADD: case OP_MUL: case OP_SUB:
+        /* Two ranges, or a range and a string. */
+        if (arity != 2) return DB_OK;
+        for (k = 0; k < 2; k++)
+            if (!stack_range(&x[k]) &&
+                !((int)x[k].u.basic.integer == DB_TEXT && untyped_at(program, x[k].u.basic.text.size)))
+                return DB_OK;
+        code = ins->op == OP_ADD ? CONTRIB_RANGE_UNION :
+               ins->op == OP_MUL ? CONTRIB_RANGE_INTERSECT : CONTRIB_RANGE_MINUS;
+        break;
+    case OP_LOWER: code = CONTRIB_RANGE_LOWER; break;
+    case OP_UPPER: code = CONTRIB_RANGE_UPPER; break;
+    case OP_CONTRIB:
+        code = (int)ins->value.u.basic.integer;
+        if (code < CONTRIB_RANGE_CONTAINS || code > CONTRIB_RANGE_UPPER_INF) return DB_OK;
+        break;
+    default:
+        return DB_OK;
+    }
+    if (code == CONTRIB_RANGE_LOWER || code == CONTRIB_RANGE_UPPER || code >= CONTRIB_RANGE_ISEMPTY) {
+        if (arity != 1 || !left) return DB_OK;
+    } else if (arity != 2) return DB_OK;
+    /* The strings beside it are ranges of its kind, but an element's. */
+    for (k = 0; k < arity; k++) {
+        if ((code == CONTRIB_RANGE_CONTAINS_ELEM && k == 1) || (code == CONTRIB_ELEM_CONTAINED && k == 0)) continue;
+        if ((int)x[k].u.basic.integer == DB_TEXT) {
+            status = pg_literal(stmt, program, x[k].u.basic.text.size, kind);
+            if (status != DB_OK) return status;
+        }
+    }
+    db_value_clear(&ins->value);
+    ins->op = OP_CONTRIB;
+    ins->index = arity;
+    ins->value.u.basic.integer = code;
+    ins->value.zone = (short)kind;
+    return DB_OK;
+}
+
 /* A CASE's operand i of n that is one of its results (THEN or ELSE). */
 static int case_result(db_op_t op, size_t i, size_t n)
 {
@@ -809,6 +885,9 @@ static int result_small(db_stmt_t *s, const db_instruction_t *ins, size_t first,
         return arity && x[0].zone == DB_SMALL_YES;
     case OP_NEG: case OP_POS: case OP_ABS: case OP_BITNOT:
         return arity ? x[0].zone : DB_SMALL_NO;
+    case OP_COLLATE:
+        /* A column's collation over it (a range's, say) keeps its type. */
+        return arity ? x[0].zone : DB_SMALL_NO;
     case OP_ELEMENT_AT: case OP_ELEMENT_OR_NULL:
         /* An array's element is of the array's type. */
         return arity && db_is_collection((int)x[0].u.basic.integer) ? x[0].zone : DB_SMALL_NO;
@@ -876,6 +955,11 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
         }
         if (ins->op == OP_TS_MATCH && top >= 2 && (int)stmt->stack[top - 2].u.basic.integer == DB_JSONB)
             ins->op = OP_JSONB_PATH_MATCH;   /* jsonb @@ jsonpath, not a text search */
+        if (top >= arity && arity && arity <= 3) {
+            db_status_t status;
+            status = range_operator(stmt, program, ins, top - arity, arity);
+            if (status != DB_OK) return status;
+        }
         if ((ins->op == OP_JSONB_CONTAINS || ins->op == OP_JSONB_CONTAINED) && top >= 2 &&
             (db_is_array((int)stmt->stack[top - 2].u.basic.integer) ||
              db_is_array((int)stmt->stack[top - 1].u.basic.integer)))
@@ -2861,8 +2945,10 @@ static short result_collation(const db_instruction_t *ins, const db_value_t *arg
 {
     size_t i;
     int tag, pick;
-    /* A label chosen among the operands keeps its type's position. */
+    /* A label chosen among the operands keeps its type's position, and a
+     * range made by a cast or a function its range's collation. */
     if ((zone & 0x6000) == DB_ENUM_TAG) return zone;
+    if ((zone & 0x7F00) == DB_COLLATE_TAG && (zone & 0x7F) > DB_COLLATE_RANGE) return zone;
     switch (ins->op) {
     case OP_COLLATE: return zone;
     case OP_PIPE: case OP_CONCAT: case OP_CONCAT_WS: case OP_UPPER: case OP_LOWER: case OP_SUBSTRING:
@@ -2872,6 +2958,10 @@ static short result_collation(const db_instruction_t *ins, const db_value_t *arg
         pick = 0;
         for (i = 0; i < n; i++) {
             tag = db_collation_tag(&args[i]);
+            /* A range's text in a string function is text; the one NULLIF,
+             * GREATEST or LEAST chooses stays a range. */
+            if ((tag & 0x7F) > DB_COLLATE_RANGE && ins->op != OP_NULLIF && ins->op != OP_GREATEST &&
+                ins->op != OP_LEAST) tag = 0;
             if (tag && (!pick || ((tag & DB_COLLATE_EXPLICIT) && !(pick & DB_COLLATE_EXPLICIT)))) pick = tag;
         }
         return pick ? (short)(DB_COLLATE_TAG | pick) : 0;

@@ -635,7 +635,7 @@ static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *value
     size_t g;
     owned = NULL;
     memset(values+3, 0, 27*sizeof(*values));
-    if (col->collation) {
+    if (db_collation_visible(col->collation)) {
         /* The column's collation, when not the default (F690). */
         values[22] = values[0];
         values[23] = text_value("information_schema");

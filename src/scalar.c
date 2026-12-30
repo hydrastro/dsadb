@@ -1558,7 +1558,9 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
             out->u.basic.text.data = db_is_collection(type) ? "smallint[]" : "smallint";
         if (db_small_pg(ins->value.zone) && base == DB_TEXT) {
             static const char *const pg_arrays[DB_PG_TYPES] = {"text[]", "uuid[]", "json[]", "inet[]", "cidr[]",
-                                                               "macaddr[]", "macaddr8[]"};
+                                                               "macaddr[]", "macaddr8[]", "int4range[]",
+                                                               "int8range[]", "numrange[]", "daterange[]",
+                                                               "tsrange[]", "tstzrange[]"};
             out->u.basic.text.data = db_is_collection(type) ? pg_arrays[db_small_pg(ins->value.zone)] :
                                      db_pg_type_name(db_small_pg(ins->value.zone));
         }
@@ -2084,7 +2086,11 @@ bad_boolean:
             db_status_t status;
             char normal[DB_PG_TEXT];
             status = db_pg_normal(db, ins->value.u.cast.pg_type, &out->u.basic.text, ins->offset, normal, &len);
-            if (status != DB_OK || len == DB_NONE) return status;
+            if (status != DB_OK) return status;
+            /* A range compares as one, under its own collation. */
+            if (db_pg_range(ins->value.u.cast.pg_type))
+                out->zone = (short)(DB_COLLATE_TAG | db_range_collation(ins->value.u.cast.pg_type));
+            if (len == DB_NONE) return DB_OK;
             copy = (char *)db_text_alloc(stmt, len + 1);
             if (!copy) return db_alloc_error(db);
             memcpy(copy, normal, len + 1);

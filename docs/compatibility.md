@@ -393,6 +393,15 @@ sort as their text, where PostgreSQL sorts by family, network and
 mask, and `inet || text` takes the address as written, without the
 `/32` PostgreSQL's `text(inet)` adds there.
 
+The built-in [range types](sql.md#range-types) give PostgreSQL's text,
+order, operators and functions. A `tstzrange` keeps its bounds in the
+time zone of the session that wrote them, where PostgreSQL shows them in
+the reading session's; dates, timestamps and numbers have no infinite
+values here, so neither do their ranges' bounds; multiranges,
+`range_agg`, `CREATE TYPE ... AS RANGE` and EXCLUDE constraints are not
+there yet. `min` and `max` of ranges work, where PostgreSQL 17 has
+none.
+
 More of PostgreSQL's built-in functions give what PostgreSQL's give,
 their errors and SQLSTATEs too (`src/builtins.c`):
 

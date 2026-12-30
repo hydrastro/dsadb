@@ -1157,6 +1157,8 @@ int db_collate_compare(int collation, const db_value_t *a, const db_value_t *b)
     db_text_t x, y;
     int c;
     collation &= 0x7F;
+    if (collation > DB_COLLATE_RANGE)
+        return db_range_compare(DB_PG_INT4RANGE + collation - DB_COLLATE_RANGE - 1, a, b);
     x = collated_text(collation, a);
     y = collated_text(collation, b);
     switch (collation) {
@@ -1177,6 +1179,7 @@ unsigned long db_collate_hash(int collation, const db_value_t *v)
     db_text_t t;
     unsigned long hash, c;
     collation &= 0x7F;
+    if (collation > DB_COLLATE_RANGE) return db_range_hash(DB_PG_INT4RANGE + collation - DB_COLLATE_RANGE - 1, v);
     t = collated_text(collation, v);
     if (collation != DB_COLLATE_NOCASE && collation != DB_COLLATE_NOACCENT)
         return ds_hash_fnv1a32(t.data, t.size);

@@ -3959,9 +3959,10 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
     /* A SMALLINT expression's column is SMALLINT, as PostgreSQL's. */
     if ((out->type == DB_INTEGER || out->type == DB_ARRAY + DB_INTEGER) && db_result_small(s, i) == DB_SMALL_YES)
         out->smallint = 1;
-    /* A uuid, json or address expression's is of that type too. */
+    /* A uuid, json, address or range expression's is of that type too. */
     if (out->type == DB_TEXT || out->type == DB_ARRAY + DB_TEXT)
         out->pg_type = (unsigned char)db_small_pg(db_result_small(s, i));
+    if (db_pg_range(out->pg_type)) out->collation = db_range_collation(out->pg_type);
     if (out->type == DB_DECIMAL) out->precision = DB_PRECISION;
     if (db_zoneless(out->type) == DB_TIME || db_zoneless(out->type) == DB_TIMESTAMP) out->precision = 6;
     /* A collection made by an expression keeps its elements' fractions:
@@ -4015,6 +4016,7 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
         out->pg_subscript = in->pg_subscript;
         out->smallint = in->smallint;
         out->pg_type = in->pg_type;
+        if (db_pg_range(in->pg_type)) out->collation = db_range_collation(in->pg_type);
         out->precision = in->precision;
         out->scale = in->scale;
         /* A column of a domain is of the domain, as in PostgreSQL (the
@@ -4027,6 +4029,7 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
     } else if (ins->op == OP_CAST || ins->op == OP_TRY_CAST || ins->op == OP_JSON_VALUE) {
         out->smallint = ins->value.u.cast.smallint;
         out->pg_type = ins->value.u.cast.pg_type;
+        if (db_pg_range(out->pg_type)) out->collation = db_range_collation(out->pg_type);
         out->precision = ins->value.u.cast.precision;
         out->scale = ins->value.u.cast.scale;
         out->char_limit = ins->value.u.cast.char_limit;
@@ -5451,6 +5454,7 @@ static void retype_correlated(db_derived_t *d)
                                db_result_small(q, i) == DB_SMALL_YES;
             if (type == DB_TEXT || type == DB_ARRAY + DB_TEXT)
                 column->pg_type = (unsigned char)db_small_pg(db_result_small(q, i));
+            if (db_pg_range(column->pg_type)) column->collation = db_range_collation(column->pg_type);
         }
     }
 }
@@ -5492,6 +5496,7 @@ static void retype_compound(db_derived_t *d)
                                db_result_small(q, i) == DB_SMALL_YES;
             if (type == DB_TEXT || type == DB_ARRAY + DB_TEXT)
                 column->pg_type = (unsigned char)db_small_pg(db_result_small(q, i));
+            if (db_pg_range(column->pg_type)) column->collation = db_range_collation(column->pg_type);
         }
     }
 }

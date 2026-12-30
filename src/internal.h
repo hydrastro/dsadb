@@ -356,9 +356,33 @@ typedef struct db_column {
 /* PostgreSQL types kept as TEXT, in their normal form: uuid's lower case
  * hexadecimal with hyphens, json's text as given, the network and MAC
  * addresses as PostgreSQL writes them (inet.c). */
-enum { DB_PG_NONE, DB_PG_UUID, DB_PG_JSON, DB_PG_INET, DB_PG_CIDR, DB_PG_MACADDR, DB_PG_MACADDR8, DB_PG_TYPES };
-/* The longest normal form: an IPv6 address with its mask. */
-#define DB_PG_TEXT 64
+enum {
+    DB_PG_NONE, DB_PG_UUID, DB_PG_JSON, DB_PG_INET, DB_PG_CIDR, DB_PG_MACADDR, DB_PG_MACADDR8,
+    /* The built-in ranges (range.c), canonical where discrete. */
+    DB_PG_INT4RANGE, DB_PG_INT8RANGE, DB_PG_NUMRANGE, DB_PG_DATERANGE, DB_PG_TSRANGE, DB_PG_TSTZRANGE,
+    DB_PG_TYPES
+};
+#define db_pg_range(pg) ((pg) >= DB_PG_INT4RANGE && (pg) <= DB_PG_TSTZRANGE)
+/* The longest normal form: a range of two numbers of the most digits. */
+#define DB_PG_TEXT 160
+/* A range compares and hashes as a range, its text under a collation of
+ * its own, hidden from the catalogs: DB_COLLATE_RANGE + 1 for int4range
+ * and so on (string.c). */
+#define DB_COLLATE_RANGE 0x40
+#define db_range_collation(pg) (DB_COLLATE_RANGE + 1 + (pg) - DB_PG_INT4RANGE)
+#define db_collation_visible(collation) ((collation) > 0 && ((collation) & 0x7F) < DB_COLLATE_RANGE)
+/* A range's text in its normal form (as db_pg_normal), PostgreSQL's
+ * order of ranges and a hash that equal ranges share. */
+db_status_t db_range_normal(db_t *db, int kind, const db_text_t *in, size_t offset, char out[DB_PG_TEXT],
+                            size_t *size);
+int db_range_compare(int kind, const db_value_t *a, const db_value_t *b);
+unsigned long db_range_hash(int kind, const db_value_t *v);
+/* A range's subtype (DB_INTEGER ... DB_TIMESTAMP_TZ), its name and the
+ * subtype's, as pg_typeof writes them. */
+int db_range_subtype(int kind);
+const char *db_range_kind_name(int kind);
+const char *db_range_subtype_name(int kind);
+
 /* Checks text as the type's input does (22P02, at offset) and writes its
  * normal form to out, *size its bytes; when the text is its own normal
  * form (json's always is), out is left and *size is DB_NONE. */
@@ -4316,7 +4340,17 @@ enum {
     /* pgcrypto's password hashing (crypt.c). */
     CONTRIB_CRYPT, CONTRIB_GEN_SALT,
     /* fuzzystrmatch's other phonetic codes (phonetic.c). */
-    CONTRIB_METAPHONE, CONTRIB_DMETAPHONE, CONTRIB_DMETAPHONE_ALT, CONTRIB_DAITCH_MOKOTOFF
+    CONTRIB_METAPHONE, CONTRIB_DMETAPHONE, CONTRIB_DMETAPHONE_ALT, CONTRIB_DAITCH_MOKOTOFF,
+    /* Ranges (range.c): the constructors in DB_PG_*RANGE's order, the
+     * operators (@>, <@ of a range and of an element, &&, <<, >>, &<, &>,
+     * -|-, +, *, -) and the functions. */
+    CONTRIB_INT4RANGE, CONTRIB_INT8RANGE, CONTRIB_NUMRANGE, CONTRIB_DATERANGE, CONTRIB_TSRANGE,
+    CONTRIB_TSTZRANGE, CONTRIB_RANGE_CONTAINS, CONTRIB_RANGE_CONTAINED, CONTRIB_RANGE_CONTAINS_ELEM,
+    CONTRIB_ELEM_CONTAINED, CONTRIB_RANGE_OVERLAPS, CONTRIB_RANGE_BEFORE, CONTRIB_RANGE_AFTER,
+    CONTRIB_RANGE_OVERLEFT, CONTRIB_RANGE_OVERRIGHT, CONTRIB_RANGE_ADJACENT, CONTRIB_RANGE_UNION,
+    CONTRIB_RANGE_INTERSECT, CONTRIB_RANGE_MINUS, CONTRIB_RANGE_MERGE, CONTRIB_RANGE_LOWER, CONTRIB_RANGE_UPPER,
+    CONTRIB_RANGE_ISEMPTY, CONTRIB_RANGE_LOWER_INC, CONTRIB_RANGE_UPPER_INC, CONTRIB_RANGE_LOWER_INF,
+    CONTRIB_RANGE_UPPER_INF
 };
 int db_contrib_function(const char *name, size_t args);
 int db_contrib_named(const char *name);
@@ -4326,6 +4360,10 @@ db_status_t db_contrib_type(db_t *db, int code, const db_value_t *args, size_t c
  * PostgreSQL type, from its arguments on the type stack; DB_SMALL_NO for
  * text. */
 int db_contrib_small(int code, const db_value_t *args, size_t count);
+/* The CONTRIB_*RANGE* functions; ins->value.zone the range's kind, else
+ * the operands' collation tags tell it. */
+db_status_t db_range_function(db_stmt_t *s, int code, const db_instruction_t *ins, const db_value_t *args,
+                              db_value_t *out);
 db_status_t db_contrib_call(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 /* builtins.c: PostgreSQL's built-in functions beside contrib.c's, OP_CONTRIB
  * codes from BUILTIN_FIRST (to_regclass, clock_timestamp, convert_from,

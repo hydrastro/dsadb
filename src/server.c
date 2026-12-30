@@ -1888,7 +1888,8 @@ static int value_binary(buffer_t *b, int type, long integer, const db_text_t *vi
 static int text_oid(unsigned long oid)
 {
     return oid == 0 || oid == 25 || oid == 1043 || oid == 1042 || oid == 19 || oid == 705 || oid == 114 ||
-           oid == 3802 || oid == 2950 || oid == 869 || oid == 650 || oid == 829 || oid == 774;
+           oid == 3802 || oid == 2950 || oid == 869 || oid == 650 || oid == 829 || oid == 774 || oid == 3904 ||
+           oid == 3926 || oid == 3906 || oid == 3912 || oid == 3908 || oid == 3910;
 }
 
 /* The type of $n that Parse did not declare: that of its first ?, as the
@@ -1939,6 +1940,111 @@ static unsigned char *bytea_text(const char *s, size_t n, size_t *out)
 }
 
 /* One value for engine parameter index (from one), as the client sent it. */
+/* A binary numeric's text (malloc'd), NULL with *bad for one that is
+ * none (or without memory). */
+static char *numeric_text(const unsigned char *data, long length, int *bad)
+{
+    int count, weight, sign, dscale, k, digit;
+    char *t;
+    size_t o;
+    *bad = 1;
+    if (length < 8) return NULL;
+    count = get_int16(data);
+    weight = get_int16(data + 2);
+    sign = get_int16(data + 4) & 0xFFFF;
+    dscale = get_int16(data + 6);
+    if (count < 0 || length != 8 + 2 * count || dscale < 0 || weight > 1000 || weight < -1000) return NULL;
+    *bad = 0;
+    t = (char *)malloc((size_t)(count + (weight > 0 ? weight : 0) + 4) * 4 + (size_t)dscale + 16);
+    if (!t) return NULL;
+    o = 0;
+    if (sign == 0x4000) t[o++] = '-';
+    if (weight < 0) t[o++] = '0';
+    for (k = 0; k <= weight; k++) {
+        digit = k < count ? get_int16(data + 8 + 2 * k) : 0;
+        o += (size_t)sprintf(t + o, k ? "%04d" : "%d", digit);
+    }
+    if (dscale > 0) {
+        int written;
+        t[o++] = '.';
+        written = 0;
+        for (k = weight + 1; written < dscale; k++) {
+            char group[8];
+            int j;
+            digit = k >= 0 && k < count ? get_int16(data + 8 + 2 * k) : 0;
+            sprintf(group, "%04d", digit);
+            for (j = 0; j < 4 && written < dscale; j++, written++) t[o++] = group[j];
+        }
+    }
+    t[o] = '\0';
+    return t;
+}
+
+/* A binary range's text (malloc'd), PostgreSQL's range_recv read: its
+ * flags, then each bounded side's value in the subtype's binary form.
+ * NULL with *bad for one that is none. */
+static char *range_text(unsigned long oid, const unsigned char *data, long length, int *bad)
+{
+    char *t, value[96], *number;
+    size_t o;
+    long at, size;
+    int flags, k;
+    *bad = 1;
+    if (length < 1) return NULL;
+    flags = data[0];
+    t = (char *)malloc(64 + 2 * (size_t)length * 6);
+    if (!t) {
+        *bad = 0;
+        return NULL;
+    }
+    if (flags & 1) {
+        strcpy(t, "empty");
+        return t;
+    }
+    o = 0;
+    t[o++] = (flags & 2) ? '[' : '(';
+    at = 1;
+    for (k = 0; k < 2; k++) {
+        if (k) t[o++] = ',';
+        if (flags & (k ? 16 : 8)) continue;
+        if (at + 4 > length) { free(t); return NULL; }
+        size = get_int32_signed(data + at);
+        at += 4;
+        if (size < 0 || at + size > length) { free(t); return NULL; }
+        value[0] = '\0';
+        if (oid == 3904 && size == 4) sprintf(value, "%ld", get_int32_signed(data + at));
+        else if (oid == 3926 && size == 8) be64_text(data + at, value);
+        else if (oid == 3912 && size == 4) {
+            long y, m, d;
+            civil_from_days(get_int32_signed(data + at) + PG_EPOCH_DAYS, &y, &m, &d);
+            sprintf(value, "%04ld-%02ld-%02ld", y, m, d);
+        } else if ((oid == 3908 || oid == 3910) && size == 8) {
+            long days, seconds, micros, y, m, d;
+            be64_micros(data + at, &days, &seconds, &micros);
+            civil_from_days(days + PG_EPOCH_DAYS, &y, &m, &d);
+            sprintf(value, "\"%04ld-%02ld-%02ld %02ld:%02ld:%02ld.%06ld%s\"", y, m, d, seconds / 3600,
+                    seconds / 60 % 60, seconds % 60, micros, oid == 3910 ? "+00" : "");
+        } else if (oid == 3906) {
+            int none;
+            number = numeric_text(data + at, size, &none);
+            if (!number) { free(t); *bad = none; return NULL; }
+            if (strlen(number) >= sizeof(value)) { free(number); free(t); return NULL; }
+            strcpy(value, number);
+            free(number);
+        } else {
+            free(t);
+            return NULL;
+        }
+        memcpy(t + o, value, strlen(value));
+        o += strlen(value);
+        at += size;
+    }
+    t[o++] = (flags & 4) ? ']' : ')';
+    t[o] = '\0';
+    if (at != length) { free(t); return NULL; }
+    return t;
+}
+
 static db_status_t bind_one(db_stmt_t *stmt, size_t index, unsigned long oid, int format, const unsigned char *data,
                             long length)
 {
@@ -2011,39 +2117,23 @@ static db_status_t bind_one(db_stmt_t *stmt, size_t index, unsigned long oid, in
             return db_bind_interval(stmt, index, text);
         }
         case 1700: {
-            int count, weight, sign, dscale, k, digit;
             char *t;
-            size_t o;
             db_status_t status;
-            if (length < 8) return DB_TYPE;
-            count = get_int16(data);
-            weight = get_int16(data + 2);
-            sign = get_int16(data + 4) & 0xFFFF;
-            dscale = get_int16(data + 6);
-            if (count < 0 || length != 8 + 2 * count || dscale < 0) return DB_TYPE;
-            t = (char *)malloc((size_t)(count + weight + 4) * 4 + (size_t)dscale + 16);
-            if (!t) return DB_NOMEM;
-            o = 0;
-            if (sign == 0x4000) t[o++] = '-';
-            if (weight < 0) t[o++] = '0';
-            for (k = 0; k <= weight; k++) {
-                digit = k < count ? get_int16(data + 8 + 2 * k) : 0;
-                o += (size_t)sprintf(t + o, k ? "%04d" : "%d", digit);
-            }
-            if (dscale > 0) {
-                int written;
-                t[o++] = '.';
-                written = 0;
-                for (k = weight + 1; written < dscale; k++) {
-                    char group[8];
-                    int j;
-                    digit = k >= 0 && k < count ? get_int16(data + 8 + 2 * k) : 0;
-                    sprintf(group, "%04d", digit);
-                    for (j = 0; j < 4 && written < dscale; j++, written++) t[o++] = group[j];
-                }
-            }
-            t[o] = '\0';
+            int bad;
+            t = numeric_text(data, length, &bad);
+            if (!t) return bad ? DB_TYPE : DB_NOMEM;
             status = db_bind_decimal(stmt, index, t);
+            free(t);
+            return status;
+        }
+        case 3904: case 3926: case 3906: case 3912: case 3908: case 3910: {
+            /* A range's binary form: its text, the parameter's type to read. */
+            char *t;
+            db_status_t status;
+            int bad;
+            t = range_text(oid, data, length, &bad);
+            if (!t) return bad ? DB_TYPE : DB_NOMEM;
+            status = db_bind_text(stmt, index, t, strlen(t));
             free(t);
             return status;
         }
@@ -2156,6 +2246,11 @@ static unsigned long describe_column(db_stmt_t *stmt, size_t i, int *size, long 
  * (db_pg_binary). */
 #define WIDTH_PG 16
 static const unsigned long text_types[] = {2950, 869, 650, 829, 774};
+/* ... and for a range WIDTH_RANGE and its place in range_types, beside
+ * its subtype's in range_subtypes. */
+#define WIDTH_RANGE 32
+static const unsigned long range_types[] = {3904, 3926, 3906, 3912, 3908, 3910};
+static const int range_subtypes[] = {DB_INTEGER, DB_BIGINT, DB_DECIMAL, DB_DATE, DB_TIMESTAMP, DB_TIMESTAMP_TZ};
 static void integer_widths(db_stmt_t *stmt, unsigned char *widths, size_t count)
 {
     size_t i, k;
@@ -2171,7 +2266,65 @@ static void integer_widths(db_stmt_t *stmt, unsigned char *widths, size_t count)
         oid = describe_column(stmt, i, &size, &typmod);
         for (k = 0; k < sizeof(text_types) / sizeof(text_types[0]); k++)
             if (text_types[k] == oid) widths[i] = (unsigned char)(WIDTH_PG + k);
+        for (k = 0; k < sizeof(range_types) / sizeof(range_types[0]); k++)
+            if (range_types[k] == oid) widths[i] = (unsigned char)(WIDTH_RANGE + k);
     }
+}
+
+/* A range's binary form (PostgreSQL's range_send) from its text: a flags
+ * byte (empty 1, lower inclusive 2, upper inclusive 4, lower unbounded 8,
+ * upper unbounded 16), then each bounded side's value in its subtype's
+ * binary form; 0 for text that is no range. */
+static int range_binary(buffer_t *b, int subtype, const db_text_t *view)
+{
+    const char *s;
+    size_t n, i, start[2], end[2], mark;
+    int flags, k;
+    s = view->data;
+    n = view->size;
+    mark = b->used;
+    put_int32(b, 0);
+    if (n == 5 && !memcmp(s, "empty", 5)) {
+        put_byte(b, 1);
+        set_int32(b->data + mark, 1);
+        return !b->failed;
+    }
+    if (n < 3 || (s[0] != '[' && s[0] != '(') || (s[n - 1] != ']' && s[n - 1] != ')')) return 0;
+    flags = (s[0] == '[' ? 2 : 0) | (s[n - 1] == ']' ? 4 : 0);
+    i = 1;
+    for (k = 0; k < 2; k++) {
+        if (i < n && s[i] == '"') {
+            start[k] = ++i;
+            while (i < n && s[i] != '"') i++;
+            end[k] = i++;
+        } else {
+            start[k] = i;
+            while (i < n - 1 && s[i] != ',') i++;
+            end[k] = i;
+            if (end[k] == start[k]) flags |= k ? 16 : 8;
+        }
+        if (!k && (i >= n || s[i++] != ',')) return 0;
+    }
+    if (i != n - 1) return 0;
+    put_byte(b, flags);
+    for (k = 0; k < 2; k++) {
+        db_text_t bound;
+        long integer;
+        if (flags & (k ? 16 : 8)) continue;
+        bound.data = s + start[k];
+        bound.size = end[k] - start[k];
+        integer = 0;
+        if (subtype == DB_INTEGER) {
+            char digits[24];
+            if (bound.size >= sizeof(digits)) return 0;
+            memcpy(digits, bound.data, bound.size);
+            digits[bound.size] = '\0';
+            integer = strtol(digits, NULL, 10);
+        }
+        if (!value_binary(b, subtype, integer, &bound)) return 0;
+    }
+    set_int32(b->data + mark, (unsigned long)(b->used - mark - 4));
+    return !b->failed;
 }
 
 static void row_description(client_t *c, db_stmt_t *stmt, const short *formats, int format_count)
@@ -2271,6 +2424,12 @@ static int data_row(client_t *c, const db_batch_t *batch, size_t r, const short 
                                (unsigned char)(integer < 0 ? 0xFF : 0);
             put_int32(&c->held, n);
             put_bytes(&c->held, x, (size_t)n);
+        } else if (format == 1 && v->type == DB_TEXT && widths && widths[k] >= WIDTH_RANGE && v->texts) {
+            /* A range: PostgreSQL's range_send. */
+            if (!range_binary(&c->held, range_subtypes[widths[k] - WIDTH_RANGE], &v->texts[r])) {
+                c->held.used = start;
+                return 0;
+            }
         } else if (format == 1 && v->type == DB_TEXT && widths && widths[k] >= WIDTH_PG && v->texts) {
             /* A uuid, inet, cidr or MAC address: PostgreSQL's send. */
             unsigned char x[20];

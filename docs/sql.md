@@ -164,6 +164,39 @@ engine, in the form PostgreSQL's output writes:
   read UUID, document and address objects, and it sends and reads
   their binary forms.
 
+### Range types
+
+```sql
+CREATE TABLE bookings (room integer, during tstzrange, seats int4range);
+INSERT INTO bookings VALUES (1, '[2020-01-01 10:00,2020-01-01 12:00)', '(4,9]');
+SELECT seats FROM bookings;                          -- [5,10)
+SELECT room FROM bookings WHERE during @> now() AND seats @> 6;
+SELECT int4range(1, 5, '[]') * '[3,12)', lower(seats), upper_inc(seats);
+```
+
+PostgreSQL's built-in ranges `int4range`, `int8range`, `numrange`,
+`daterange`, `tsrange` and `tstzrange` are column types, casts
+(`'[1,5)'::int4range`) and constructors (`int4range(lower, upper[,
+'[)'])`, NULL for an unbounded side). A range is stored as the text
+PostgreSQL's output writes: `empty`, or its bounds in brackets, an
+unbounded side empty (`(,5)`), timestamps quoted; the discrete ranges
+(`int4range`, `int8range`, `daterange`) are canonical, `[lower,upper)`,
+so `'(1,5]'` reads as `[2,6)`. Input takes PostgreSQL's forms (spaces,
+quoted bounds, `empty` in any case) and fails as PostgreSQL's does:
+22P02 for a malformed range, 22000 when the lower bound is above the
+upper one, the subtype's errors for a bound that is none of its values.
+
+Ranges compare, sort, group and are unique as ranges (empty first, then
+by lower and upper bound), so `'[1.50,2)'::numrange = '[1.5,2)'` is
+true and a UNIQUE numrange column refuses both. The operators are
+PostgreSQL's: `@>` and `<@` of a range or of an element, `&&`, `<<`,
+`>>`, `&<`, `&>`, `-|-`, `+` (union, 22000 if not contiguous), `*`
+(intersection) and `-` (difference); the functions `lower` and `upper`
+(of the subtype), `isempty`, `lower_inc`, `upper_inc`, `lower_inf`,
+`upper_inf` and `range_merge`. pg_typeof, the catalogs, `pg_range` and
+the server name the types, and the server sends and reads PostgreSQL's
+binary forms, so drivers read range objects.
+
 `SUBSTRING(text FROM start FOR count)` uses one-based character positions.
 Omit FOR to take the suffix or omit FROM to take the prefix. Positions before
 one consume part of the requested count. A negative count reports DB_RANGE.

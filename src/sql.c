@@ -18,6 +18,7 @@ enum token_kind {
     TK_EXISTS_ANY, TK_EXISTS_ALL, TK_PATH_EXISTS,      /* ... and jsonpath's @? */
     TK_AMP, TK_BAR, TK_HASH, TK_SHIFT_LEFT, TK_SHIFT_RIGHT, /* & | # << >>: PostgreSQL's bitwise operators */
     TK_SUBNET_EQ, TK_SUPERNET_EQ,  /* <<= >>=: network addresses' (inet.c) */
+    TK_OVERLEFT, TK_OVERRIGHT, TK_ADJACENT, /* &< &> -|-: ranges' (range.c) */
     TK_CARET_AT                    /* ^@: PostgreSQL's starts_with */
 };
 
@@ -638,10 +639,14 @@ static void advance(parser_t *p)
             } else p->token = TK_HASH;
             break;
         case '&':
-            /* && PostgreSQL's array overlap; & bitwise AND. */
+            /* && PostgreSQL's array overlap; &< and &> a range's ends; &
+             * bitwise AND. */
             if (p->position < p->size && p->sql[p->position] == '&') {
                 p->position++;
                 p->token = TK_OVERLAP;
+            } else if (p->position < p->size && (p->sql[p->position] == '<' || p->sql[p->position] == '>')) {
+                p->token = p->sql[p->position] == '<' ? TK_OVERLEFT : TK_OVERRIGHT;
+                p->position++;
             } else p->token = TK_AMP;
             break;
         case '^':
@@ -682,9 +687,12 @@ static void advance(parser_t *p)
             break;
         case '+': p->token = TK_PLUS; break;
         case '-':
-            /* JSONB's -> and ->>. */
+            /* JSONB's -> and ->>, ranges' -|-. */
             p->token = TK_MINUS;
-            if (p->position < p->size && p->sql[p->position] == '>') {
+            if (p->position + 1 < p->size && p->sql[p->position] == '|' && p->sql[p->position + 1] == '-') {
+                p->position += 2;
+                p->token = TK_ADJACENT;
+            } else if (p->position < p->size && p->sql[p->position] == '>') {
                 p->position++;
                 p->token = TK_ARROW;
                 if (p->position < p->size && p->sql[p->position] == '>') {
@@ -859,6 +867,14 @@ static int keyword(const parser_t *p, const char *word)
     for (i = 0; i < n; i++)
         if (lower_ascii((unsigned char)p->sql[p->start + i]) != word[i]) return 0;
     return 1;
+}
+
+/* The built-in range type the keyword names (DB_PG_*RANGE), or 0. */
+static int range_type(const parser_t *p)
+{
+    return keyword(p, "int4range") ? DB_PG_INT4RANGE : keyword(p, "int8range") ? DB_PG_INT8RANGE :
+           keyword(p, "numrange") ? DB_PG_NUMRANGE : keyword(p, "daterange") ? DB_PG_DATERANGE :
+           keyword(p, "tsrange") ? DB_PG_TSRANGE : keyword(p, "tstzrange") ? DB_PG_TSTZRANGE : 0;
 }
 
 static int take_keyword(parser_t *p, const char *word)
@@ -2600,7 +2616,7 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
              keyword(p, "nvarchar") || keyword(p, "national") || keyword(p, "clob") || keyword(p, "nclob") ||
              keyword(p, "uuid") || (keyword(p, "uniqueidentifier") && !domain_named(p)) || keyword(p, "bit") ||
              ((keyword(p, "json") || keyword(p, "inet") || keyword(p, "cidr") || keyword(p, "macaddr") ||
-               keyword(p, "macaddr8")) && !p->quoted && !domain_named(p)))
+               keyword(p, "macaddr8") || range_type(p)) && !p->quoted && !domain_named(p)))
         /* A uuid, json or address array: their texts' (the PostgreSQL
          * type, its elements' input). */
         column_type(p, &target);
@@ -6001,7 +6017,9 @@ static int infix(parser_t *p, db_op_t *op)
     case TK_HASH: *op = OP_BITXOR; return 45;
     case TK_SHIFT_LEFT: *op = OP_SHIFT_LEFT; return 45;
     case TK_SHIFT_RIGHT: *op = OP_SHIFT_RIGHT; return 45;
-    case TK_SUBNET_EQ: case TK_SUPERNET_EQ: *op = OP_CONTRIB; return 45;
+    case TK_SUBNET_EQ: case TK_SUPERNET_EQ: case TK_OVERLEFT: case TK_OVERRIGHT: case TK_ADJACENT:
+        *op = OP_CONTRIB;
+        return 45;
     case TK_PLUS: *op = OP_ADD; return 50;
     case TK_MINUS: *op = OP_SUB; return 50;
     case TK_STAR: *op = OP_MUL; return 60;
@@ -6506,11 +6524,16 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
             continue;
         }
         if (op == OP_CONTRIB) {
-            /* <<= and >>= of network addresses (inet.c). */
+            /* <<= and >>= of network addresses (inet.c), &<, &> and -|- of
+             * ranges (range.c). */
             parent = node(p, OP_CONTRIB, offset);
             if (!parent) break;
             db_value_clear(&parent->value);
-            parent->value.u.basic.integer = p->sql[offset] == '<' ? CONTRIB_INET_SUBNET_EQ : CONTRIB_INET_SUPERNET_EQ;
+            parent->value.u.basic.integer = p->sql[offset] == '<' ? CONTRIB_INET_SUBNET_EQ :
+                                            p->sql[offset] == '>' ? CONTRIB_INET_SUPERNET_EQ :
+                                            p->sql[offset] == '-' ? CONTRIB_RANGE_ADJACENT :
+                                            p->sql[offset + 1] == '<' ? CONTRIB_RANGE_OVERLEFT :
+                                            CONTRIB_RANGE_OVERRIGHT;
             tail = NULL;
             add_arg(parent, &tail, left);
             add_arg(parent, &tail, expression(p, precedence + 1));
@@ -10785,6 +10808,7 @@ static void collection_suffix(parser_t *p, db_column_t *column)
 
 static void base_column_type(parser_t *p, db_column_t *column);
 
+
 static void column_type(parser_t *p, db_column_t *column)
 {
     base_column_type(p, column);
@@ -10825,6 +10849,14 @@ static void base_column_type(parser_t *p, db_column_t *column)
          * PostgreSQL writes it (inet.c). */
         column->pg_type = (unsigned char)(keyword(p, "inet") ? DB_PG_INET : keyword(p, "cidr") ? DB_PG_CIDR :
                                           keyword(p, "macaddr") ? DB_PG_MACADDR : DB_PG_MACADDR8);
+        advance(p);
+        column->type = DB_TEXT;
+    }
+    else if (range_type(p) && !p->quoted && !domain_named(p)) {
+        /* PostgreSQL's built-in ranges: their text, canonical, comparing
+         * as ranges (range.c). */
+        column->pg_type = (unsigned char)range_type(p);
+        column->collation = db_range_collation(column->pg_type);
         advance(p);
         column->type = DB_TEXT;
     }

@@ -262,6 +262,41 @@ def text_kept_types(psycopg, server):
     conn.close()
 
 
+def range_wire(psycopg, server):
+    """Range columns are described with PostgreSQL's range types, so
+    psycopg reads Range objects, in text and in binary (PostgreSQL's
+    range_send), and binary Range parameters (range_recv) bind."""
+    from psycopg.types.range import Range
+    conn = psycopg.connect(server.dsn(), autocommit=True)
+    conn.execute("SET TIME ZONE 'UTC'")
+    conn.execute("CREATE TABLE range_t (id int, a int4range, b int8range, n numrange, d daterange, t tsrange, "
+                 "z tstzrange)")
+    conn.execute("INSERT INTO range_t VALUES (1, '[1,5)', '[10,20]', '[1.5,2.50)', '[2020-01-01,2020-02-01)', "
+                 "'[2020-01-01 10:00,2020-01-01 11:00)', '[2020-01-01 10:00+00,)'), "
+                 "(2, 'empty', '(,)', '(,3]', 'empty', 'empty', 'empty')")
+    conn.execute("INSERT INTO range_t (id, a, n, d) VALUES (3, %s, %s, %s)",
+                 (Range(3, 7, "[]"), Range(decimal.Decimal("1.5"), None),
+                  Range(datetime.date(2021, 1, 1), datetime.date(2021, 1, 5))))
+    want = [(Range(1, 5), Range(10, 21), Range(decimal.Decimal("1.5"), decimal.Decimal("2.50")),
+             Range(datetime.date(2020, 1, 1), datetime.date(2020, 2, 1)),
+             Range(datetime.datetime(2020, 1, 1, 10), datetime.datetime(2020, 1, 1, 11)),
+             Range(datetime.datetime(2020, 1, 1, 10, tzinfo=datetime.timezone.utc), None)),
+            (Range(empty=True), Range(None, None, "()"), Range(None, decimal.Decimal("3"), "(]"), Range(empty=True),
+             Range(empty=True), Range(empty=True)),
+            (Range(3, 8), None, Range(decimal.Decimal("1.5"), None), Range(datetime.date(2021, 1, 1),
+                                                                           datetime.date(2021, 1, 5)), None, None)]
+    for binary in (False, True):
+        cur = conn.cursor(binary=binary)
+        cur.execute("SELECT a, b, n, d, t, z FROM range_t ORDER BY id")
+        check([d.type_code for d in cur.description], [3904, 3926, 3906, 3912, 3908, 3910], ("range types", binary))
+        check(cur.fetchall(), want, ("ranges", binary))
+    cur = conn.cursor(binary=True)
+    cur.execute("SELECT id FROM range_t WHERE a && %s ORDER BY id", (Range(4, 6),))
+    check(cur.fetchall(), [(1,), (3,)], "a binary range parameter")
+    conn.execute("DROP TABLE range_t")
+    conn.close()
+
+
 def prepared_again(psycopg, server):
     """A statement prepared on the server (psycopg prepares one after a few
     runs; here at once) goes on after DDL elsewhere, prepared again as
@@ -3218,6 +3253,7 @@ def main():
                 timestamptz_reading(psycopg, server)
                 wire_types(psycopg, server)
                 text_kept_types(psycopg, server)
+                range_wire(psycopg, server)
                 errors_and_blocks(psycopg, server)
                 copy(psycopg, server)
                 sessions(psycopg, server)
