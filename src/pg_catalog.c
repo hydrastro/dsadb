@@ -128,6 +128,11 @@ unsigned long db_column_pg_type(db_stmt_t *stmt, size_t column, int *size, long 
     *typmod = -1;
     *size = -1;
     type = (int)db_column_type(stmt, column);
+    if (type == DB_RECORD) {
+        /* A composite type's value: its oid; an anonymous one record's. */
+        db_result_wire(stmt, column, &c, &bigint);
+        return c.domain ? (unsigned long)db_pg_name_oid(c.domain) : 2249UL;
+    }
     if (type == DB_ARRAY + DB_TEXT || type == DB_ARRAY + DB_INTEGER) {
         /* An array of uuids, addresses or SMALLINTs: PostgreSQL's array
          * type of them. */
@@ -186,6 +191,7 @@ long db_pg_type_oid(const db_column_t *c, long *typmod)
     case DB_INTERVAL_YM: case DB_INTERVAL_DT: case DB_INTERVAL: oid = 1186; break;
     case DB_BINARY: oid = 17; break;
     case DB_JSONB: oid = 3802; break;
+    case DB_RECORD: oid = 2249; break;
     default: oid = 25; break;
     }
     if (c->domain && !db_is_collection(c->type)) return db_pg_name_oid(c->domain);
@@ -317,14 +323,15 @@ static int listed(db_t *db, db_table_t *t)
 {
     if (db_history_name(t->name) || t->name[0] == '.') return 0;
     if (t->temporary && !strncmp(t->name, "dsadb cursor ", 13)) return 0;
-    if (db_is_schema(t) || db_is_function(t) || db_is_trigger(t) || db_is_assertion(t) || db_is_domain(t) ||
-        db_is_module(t) || t->info)
+    if (db_is_schema(t) || db_is_function(t) || db_is_trigger(t) || db_is_assertion(t) ||
+        (db_is_domain(t) && !db_is_composite(t)) || db_is_module(t) || t->info)
         return 0;
     return db_auth_visible(db, t);
 }
 
 static char table_kind(db_t *db, db_table_t *t)
 {
+    if (db_is_composite(t)) return 'c';
     if (t->sequence) return 'S';
     if (t->view_text) return 'v';
     if (!t->temporary && db_is_matview(db, t->name)) return 'm';
@@ -427,6 +434,8 @@ static int relation_next(db_t *db, walk_t *w, relation_t *r)
         r->table = *(db_table_t **)entry;
         r->kind = table_kind(db, r->table);
         r->oid = db_pg_name_oid(r->table->name);
+        /* A composite type's relation: its fields as columns. */
+        if (r->kind == 'c' && !(r->table = db_composite_shape(db, r->table->name))) continue;
         if (r->kind == 'r' || r->kind == 'm' || r->kind == 'f') {
             w->table = r->table;
             w->step = 0;
@@ -1440,15 +1449,15 @@ static db_status_t class_rows(db_t *db, db_table_t *view)
         v[6] = integer(r.kind == 'i' ? method_oid(&r) : r.kind == 'r' || r.kind == 'm' ? 2 : 0);
         v[7] = integer(r.oid);
         v[8] = integer(0);
-        v[9] = integer(r.kind == 'v' || r.kind == 'S' ? 0 : rows_of(t) / 100 + 1);
-        v[10] = real(r.kind == 'v' ? -1.0 : r.kind == 'S' ? 1.0 : (double)rows_of(t));
+        v[9] = integer(r.kind == 'v' || r.kind == 'S' || r.kind == 'c' ? 0 : rows_of(t) / 100 + 1);
+        v[10] = real(r.kind == 'v' || r.kind == 'c' ? -1.0 : r.kind == 'S' ? 1.0 : (double)rows_of(t));
         v[11] = integer(0);
         v[12] = integer(0);
-        v[13] = boolean(r.kind != 'i' && index_count(t) > 0 && r.kind != 'v' && r.kind != 'S');
+        v[13] = boolean(r.kind != 'i' && index_count(t) > 0 && r.kind != 'v' && r.kind != 'S' && r.kind != 'c');
         v[14] = boolean(0);
         v[15] = text(t->temporary ? "t" : "p");
         v[16] = text(r.kind == 'r' ? "r" : r.kind == 'v' ? "v" : r.kind == 'm' ? "m" : r.kind == 'f' ? "f" :
-                     r.kind == 'S' ? "S" : "i");
+                     r.kind == 'S' ? "S" : r.kind == 'c' ? "c" : "i");
         v[17] = integer(r.kind == 'i' ? (long)r.count : (long)visible_count(t));
         v[18] = integer(r.kind == 'i' ? 0 : (long)ds_vec_size(&t->checks));
         v[19] = v[20] = v[21] = v[22] = v[23] = boolean(0);
@@ -1595,6 +1604,26 @@ static db_status_t type_rows(db_t *db, db_table_t *view)
         v[3] = integer(db_pg_role_oid(db_schema_owner(db, d->name)));
         v[4] = integer(-1);
         v[5] = boolean(0);
+        if (db_is_composite(d)) {
+            /* A composite type: its relation (relkind c) holds its fields. */
+            v[6] = text("c");
+            v[7] = text("C");
+            v[8] = boolean(0);
+            v[9] = boolean(1);
+            v[10] = text(",");
+            v[11] = integer(db_pg_name_oid(d->name));
+            v[12] = text("-");
+            v[13] = v[14] = v[25] = integer(0);
+            v[15] = text("record_in");
+            v[16] = text("record_out");
+            v[22] = text("d");
+            v[23] = text("x");
+            v[24] = boolean(0);
+            v[26] = integer(-1);
+            v[27] = v[28] = integer(0);
+            status = db_info_append(db, view, v);
+            continue;
+        }
         v[6] = text(db_enum_labels(db, d->name) ? "e" : "d");
         v[7] = text(db_enum_labels(db, d->name) ? "E" : "U");
         v[8] = boolean(0);

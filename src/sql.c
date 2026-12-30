@@ -2639,6 +2639,18 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
         } else parse_fail(p,DB_SYNTAX,"expected CAST target type");
     }
 made:
+    if (domain && db_is_composite(domain) && p->status == DB_OK) {
+        /* A composite type: text read as its record literal, a record
+         * as its fields (record.c). */
+        if (expr->op == OP_TRY_CAST) { parse_fail(p, DB_TYPE, "TRY_CAST cannot target a composite type"); return; }
+        if (close) expect(p, TK_RPAREN);
+        expr->op = OP_RECORD_CAST;
+        expr->index = 1;
+        db_value_clear(&expr->value);
+        expr->value.type = DB_RECORD;
+        expr->value.u.relation = domain;
+        return;
+    }
     if (!domain) collection_suffix(p, &target);
     if (target.type == DB_TEXT && expr->op == OP_CAST && expr->left && expr->left->op == OP_LITERAL &&
         expr->left->name && !strncmp(expr->left->name, "dsadb reg", 9) && !expr->left->next) {
@@ -5065,7 +5077,10 @@ static db_expr_t *row_compare(parser_t *p, db_expr_t *first, size_t offset)
         case TK_LE: cmp=OP_LE; break;
         case TK_GT: cmp=OP_GT; break;
         case TK_GE: cmp=OP_GE; break;
-        default: parse_fail(p,DB_SYNTAX,"expected row comparison"); return NULL;
+        default:
+            /* ROW (a, b) or (a, b) as a value: a record of its fields. */
+            expr->op = OP_RECORD;
+            return expr;
         }
         advance(p);
     }
@@ -6156,10 +6171,10 @@ static int record_field(const parser_t *p)
     if (!i || p->sql[i - 1] != ')') return 0;
     look = *p;
     advance(&look);
-    if (look.status != DB_OK || look.token != TK_NAME || look.quoted || !(keyword(&look, "x") || keyword(&look, "n")))
-        return 0;
+    if (look.status != DB_OK || (look.token != TK_NAME && look.token != TK_STAR)) return 0;
+    if (look.token == TK_STAR) return 1;
     advance(&look);
-    return look.status == DB_OK && look.token != TK_LPAREN && look.token != TK_DOT;
+    return look.status == DB_OK && look.token != TK_LPAREN;
 }
 
 static db_expr_t *expression(parser_t *p, int minimum)
@@ -6206,21 +6221,23 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
             left = period_predicate(p, left);
             continue;
         }
-        if (!negative && p->token == TK_DOT && record_field(p)) {
-            /* (record).x and (record).n: the fields of the record
-             * _pg_expandarray returns, ARRAY[x, n] here (expand_projection). */
-            db_expr_t *at;
+        if (!negative && p->token == TK_DOT &&
+            (record_field(p) || (left && left->op == OP_RECORD_FIELD && strcmp(left->name, "*") &&
+                                 followed_by(p, TK_NAME, NULL)))) {
+            /* (record).name, and (record).* in a select list: a field of
+             * a composite value, or each (plan.c); (k).x and (k).n of the
+             * record _pg_expandarray returns, ARRAY[x, n] here. */
             offset = p->start;
             advance(p);
-            parent = node(p, OP_ELEMENT_AT, offset);
-            at = node(p, OP_LITERAL, offset);
-            if (!parent || !at) break;
-            at->value.type = DB_INTEGER;
-            at->value.u.basic.integer = keyword(p, "x") ? 1 : 2;
-            advance(p);
+            parent = node(p, OP_RECORD_FIELD, offset);
+            if (!parent) break;
+            if (p->token == TK_STAR) {
+                parent->name = "*";
+                advance(p);
+            } else parent->name = identifier(p);
+            if (p->status != DB_OK) break;
             tail = NULL;
             add_arg(parent, &tail, left);
-            add_arg(parent, &tail, at);
             left = parent;
             continue;
         }
@@ -10133,6 +10150,82 @@ int db_is_domain(const db_table_t *t)
     return t->view_text && !strncmp(t->view_text, "DOMAIN ", 7);
 }
 
+int db_is_composite(const db_table_t *t)
+{
+    return t->view_text && !strncmp(t->view_text, "DOMAIN RECORD (", 15);
+}
+
+/* A composite type's fields, name type [COLLATE c], ..., up to ), as
+ * columns (names in the statement's arena): their count, or DB_NONE with
+ * the status set. */
+static size_t composite_fields(parser_t *p, db_column_t *fields)
+{
+    size_t count, i;
+    count = 0;
+    if (p->token == TK_RPAREN) return 0;
+    while (p->status == DB_OK) {
+        if (count == DB_MAX_COLUMNS) {
+            parse_fail(p, DB_LIMIT, "a composite type has at most 64 attributes");
+            return DB_NONE;
+        }
+        memset(&fields[count], 0, sizeof(fields[count]));
+        fields[count].name = identifier(p);
+        column_type(p, &fields[count]);
+        if (p->status == DB_OK && keyword(p, "collate")) {
+            size_t at;
+            at = p->start;
+            advance(p);
+            column_collation(p, &fields[count], at);
+        }
+        if (p->status != DB_OK) return DB_NONE;
+        for (i = 0; i < count; i++)
+            if (!strcmp(fields[i].name, fields[count].name)) {
+                char message[120];
+                sprintf(message, "column \"%.63s\" specified more than once", fields[count].name);
+                p->status = db_fail_state(p->stmt->db, "42701", DB_CONSTRAINT, p->start, message);
+                return DB_NONE;
+            }
+        count++;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    return p->status == DB_OK ? count : DB_NONE;
+}
+
+db_table_t *db_composite_shape(db_t *db, const char *key)
+{
+    db_table_t **found, *t;
+    db_stmt_t *scratch;
+    db_column_t fields[DB_MAX_COLUMNS];
+    db_scope_t scope;
+    parser_t q;
+    size_t count;
+    found = key ? (db_table_t **)ds_rh_map_get(&db->catalog, &key) : NULL;
+    if (!found) return NULL;
+    t = *found;
+    if (!db_is_composite(t)) {
+        /* A table's row type: its columns. */
+        if (t->view_text || t->sequence || t->info || db_is_function(t) || db_is_trigger(t) || db_is_schema(t) ||
+            db_is_assertion(t) || db_is_module(t))
+            return NULL;
+        return t;
+    }
+    if (t->shape) return t->shape;
+    if (db_statement_new(db, &scratch) != DB_OK) return NULL;
+    db_scope_enter(db, &scope, t->name);
+    memset(&q, 0, sizeof(q));
+    q.stmt = scratch;
+    q.sql = t->view_text + 15;
+    q.size = strlen(q.sql);
+    advance(&q);
+    count = composite_fields(&q, fields);
+    if (q.status == DB_OK && q.token != TK_RPAREN) parse_fail(&q, DB_CORRUPT, "invalid stored composite type");
+    db_scope_leave(db, &scope);
+    if (q.status == DB_OK) q.status = db_make_table(db, t->name, fields, count, &t->shape);
+    db_finalize(scratch);
+    return q.status == DB_OK ? t->shape : NULL;
+}
+
 static const char *const builtin_types[] = {
     "integer", "int", "smallint", "bigint", "decimal", "numeric", "real", "float", "float4", "float8",
     "double", "text", "varchar", "char", "character", "boolean", "bool", "date", "time", "timestamp", "uuid",
@@ -10364,6 +10457,13 @@ db_status_t db_domain_parse(db_stmt_t *stmt, const char *owner, const char *text
 {
     parser_t q;
     db_scope_t scope;
+    if (!strncmp(text, "DOMAIN RECORD (", 15)) {
+        /* A composite type: a record, its fields its own (db_composite_shape). */
+        memset(def, 0, sizeof(*def));
+        def->type.type = DB_RECORD;
+        def->type_text = (char *)"RECORD";
+        return DB_OK;
+    }
     db_scope_enter(stmt->db, &scope, owner);
     memset(&q, 0, sizeof(q));
     q.stmt = stmt;
@@ -10531,8 +10631,34 @@ static void create_type(parser_t *p)
         parse_fail(p, DB_CONSTRAINT, "a built-in type has this name"); return;
     }
     expect_keyword(p, "as");
+    if (p->status == DB_OK && p->token == TK_LPAREN) {
+        /* A composite type, AS (field type, ...): a domain whose value is
+         * a record of them, the fields kept as written. */
+        db_column_t fields[DB_MAX_COLUMNS], value;
+        size_t begin, end;
+        char *text;
+        advance(p);
+        begin = p->start;
+        if (composite_fields(p, fields) == DB_NONE) return;
+        end = p->token == TK_END ? p->size : p->start;
+        expect(p, TK_RPAREN);
+        if (p->status != DB_OK) return;
+        while (end > begin && space((unsigned char)p->sql[end - 1])) end--;
+        text = (char *)db_arena_alloc(p->stmt, 15 + (end - begin) + 2);
+        if (!text) { p->status = db_alloc_error(p->stmt->db); return; }
+        memcpy(text, "DOMAIN RECORD (", 15);
+        memcpy(text + 15, p->sql + begin, end - begin);
+        strcpy(text + 15 + (end - begin), ")");
+        memset(&value, 0, sizeof(value));
+        value.name = "value";
+        value.type = DB_RECORD;
+        add_column(p, &value);
+        p->stmt->view_text = text;
+        return;
+    }
     if (p->status == DB_OK && !take_keyword(p, "enum")) {
-        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, p->start, "CREATE TYPE takes AS ENUM (labels)");
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, p->start,
+                                  "CREATE TYPE takes AS (attributes) or AS ENUM (labels)");
         return;
     }
     def = (db_domain_def_t *)db_arena_alloc(p->stmt, sizeof(*def));
@@ -10583,6 +10709,12 @@ static void alter_domain(parser_t *p)
     key = p->stmt->table_name;
     found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
     if (!found || !db_is_domain(*found)) { parse_fail(p, DB_NOT_FOUND, "unknown domain"); return; }
+    if (db_is_composite(*found)) {
+        char message[120];
+        sprintf(message, "%.63s is not a domain", db_bare_name((*found)->name));
+        p->status = db_fail_state(p->stmt->db, "42809", DB_TYPE, p->start, message);
+        return;
+    }
     if (owner_to_follows(p)) {
         owner_to(p, p->stmt->table_name);
         return;
@@ -10817,6 +10949,11 @@ static void collection_suffix(parser_t *p, db_column_t *column)
     }
     if (column->type == DB_JSONB) {
         parse_fail(p, DB_TYPE, "a collection's elements cannot be JSONB documents"); return;
+    }
+    if (column->type == DB_RECORD) {
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_UNSUPPORTED, p->start,
+                                  "arrays of composite types are not supported");
+        return;
     }
     multiset = keyword(p, "multiset");
     if (p->token != TK_LBRACKET) advance(p);
@@ -24031,9 +24168,15 @@ static void projection_list(parser_t *p)
             p->stmt->star = 1;
             projection.name = "*";
             star_modifiers(p, &projection);
+        } else if (projection.expr->op == OP_RECORD_FIELD && !strcmp(projection.expr->name, "*")) {
+            /* (record).*: its fields, once its type is known (plan.c). */
+            p->stmt->star = 1;
+            projection.name = "*";
         } else if (take_keyword(p, "as") || bare_alias(p)) {
             projection.name = identifier(p);
             projection.named = 1;
+        } else if (projection.expr->op == OP_RECORD_FIELD) {
+            projection.name = projection.expr->name;
         } else if (projection.expr->op == OP_COLUMN || projection.expr->op == OP_AGG) {
             projection.name = projection.expr->name;
             projection.named = projection.expr->op == OP_COLUMN;
@@ -31754,7 +31897,7 @@ static void parse_statement(parser_t *pp)
             if (stmt->drop_specific && !stmt->drop_function) expect_keyword(&p, "function");
             if (!stmt->drop_function) stmt->drop_trigger = take_keyword(&p, "trigger");
             if (!stmt->drop_function && !stmt->drop_trigger)
-                stmt->drop_domain = take_keyword(&p, "domain") || take_keyword(&p, "type");
+                stmt->drop_domain = take_keyword(&p, "domain") ? 1 : take_keyword(&p, "type") ? 2 : 0;
             if (!stmt->drop_function && !stmt->drop_trigger && !stmt->drop_domain)
                 stmt->drop_assertion = take_keyword(&p, "assertion");
             stmt->drop_view = stmt->drop_function || stmt->drop_trigger || stmt->drop_domain ||

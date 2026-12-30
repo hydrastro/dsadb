@@ -630,15 +630,16 @@ static int append(stream_state_t *x, builder_t *b, int valid, long integer, cons
         break;
     }
     case K_UTF8: case K_BINARY:
-        if (b->type == DB_JSONB) {
-            /* A document as its JSON text. */
+        if (b->type == DB_JSONB || b->type == DB_RECORD) {
+            /* A document as its JSON text, a composite value as its text. */
             size_t n;
             char *json;
             int put;
-            n = db_jsonb_view_text(text, NULL, 0);
+            n = b->type == DB_RECORD ? db_record_pg_text(text, NULL, 0) : db_jsonb_view_text(text, NULL, 0);
             json = (char *)malloc(n + 1);
             if (!json) return failure(x, "no memory");
-            (void)db_jsonb_view_text(text, json, n);
+            if (b->type == DB_RECORD) (void)db_record_pg_text(text, json, n);
+            else (void)db_jsonb_view_text(text, json, n);
             put = put_bytes(b, json, n);
             free(json);
             if (!put) return failure(x, "a chunk's text passed 2 GiB, or no memory");
@@ -684,7 +685,7 @@ static int kind_of(int type)
     case DB_INTERVAL_DT: return K_DURATION;
     case DB_INTERVAL_YM: return K_MONTHS;
     case DB_INTERVAL: return K_MONTH_DAY_NANO;
-    case DB_TEXT: case DB_TIME_TZ: case DB_JSONB: return K_UTF8;
+    case DB_TEXT: case DB_TIME_TZ: case DB_JSONB: case DB_RECORD: return K_UTF8;
     case DB_BINARY: return K_BINARY;
     default: return K_NULL;
     }

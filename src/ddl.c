@@ -132,6 +132,25 @@ static db_status_t put_literal(db_t *db, db_sql_text_t *b, const db_column_t *c,
         db_sql_text_literal(b, v->u.basic.text.data, v->u.basic.text.size);
         return DB_OK;
     }
+    if (v->type == DB_RECORD) {
+        /* CAST('(a,b)' AS type): the record's text, as record_in reads it. */
+        char *data;
+        size_t n;
+        n = db_record_pg_text(&v->u.basic.text, NULL, 0);
+        data = (char *)db_alloc(db, n + 1);
+        if (!data) return db_alloc_error(db);
+        (void)db_record_pg_text(&v->u.basic.text, data, n);
+        data[n] = '\0';
+        if (c->domain) db_sql_put(b, "CAST(");
+        db_sql_text_literal(b, data, n);
+        if (c->domain) {
+            db_sql_put(b, " AS ");
+            put_type(b, c);
+            db_sql_put(b, ")");
+        }
+        db_free(db, data);
+        return DB_OK;
+    }
     if (v->type == DB_BINARY) {
         static const char digits[] = "0123456789ABCDEF";
         char pair[2];

@@ -387,8 +387,9 @@ static void write_cell(snapshot_stream_t *s, const db_column_t *column, const db
 {
     unsigned char buf[4];
     write_byte(s, cell->type != DB_NULL);
-    if (db_is_collection(cell->type)) {
-        /* A collection's encoding is portable as it is (collection.c). */
+    if (db_is_collection(cell->type) || cell->type == DB_RECORD) {
+        /* A collection's or a record's encoding is portable as it is
+         * (collection.c, record.c). */
         write_u32(s, cell->u.basic.text.size);
         write_bytes(s, cell->u.basic.text.data, cell->u.basic.text.size);
         return;
@@ -444,7 +445,7 @@ static void write_cell(snapshot_stream_t *s, const db_column_t *column, const db
     case DB_TEXT: case DB_BINARY: case DB_JSONB:
         write_u32(s, cell->u.basic.text.size);
         write_bytes(s, cell->u.basic.text.data, cell->u.basic.text.size); break;
-    case DB_NULL: case DB_ARRAY: case DB_MULTISET: break;
+    case DB_NULL: case DB_ARRAY: case DB_MULTISET: case DB_RECORD: break;
     }
 }
 
@@ -2290,6 +2291,11 @@ static void read_cell(snapshot_stream_t *s, const db_column_t *col, db_value_t *
             corrupt(s);
         return;
     }
+    if (col->type == DB_RECORD) {
+        read_text(s, &cell->u.basic.text);
+        if (s->status == DB_OK && !db_record_valid(cell->u.basic.text.data, cell->u.basic.text.size)) corrupt(s);
+        return;
+    }
     switch (col->type) {
     case DB_BIGINT: {
         db_key_t key;
@@ -2424,17 +2430,18 @@ static void read_cell(snapshot_stream_t *s, const db_column_t *col, db_value_t *
             !db_jsonb_check((const unsigned char *)cell->u.basic.text.data, cell->u.basic.text.size))
             corrupt(s);
         break;
-    case DB_NULL: case DB_ARRAY: case DB_MULTISET: corrupt(s); break;
+    case DB_NULL: case DB_ARRAY: case DB_MULTISET: case DB_RECORD: corrupt(s); break;
     }
 }
 
 /* Paged open already validated every cell. Walk counted fields without
  * allocating or converting unreferenced values during SQL execution. */
 /* A present cell's bytes after its flag: its fixed size, 0 for a length
- * and bytes (strings, documents, collections), -1 for no stored type. */
+ * and bytes (strings, documents, collections, records), -1 for no stored
+ * type. */
 static long cell_size(const db_column_t *col)
 {
-    switch (db_is_collection(col->type) ? DB_TEXT : col->type) {
+    switch (db_is_collection(col->type) || col->type == DB_RECORD ? DB_TEXT : col->type) {
     case DB_TEXT: case DB_BINARY: case DB_JSONB: return 0;
     case DB_INTEGER: return col->smallint ? 2 : 4;
     case DB_BOOLEAN: return 1;

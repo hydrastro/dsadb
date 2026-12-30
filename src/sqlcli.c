@@ -948,7 +948,7 @@ static SQLSMALLINT sql_type_of(db_type_t type)
     case DB_INTERVAL_YM: return SQL_INTERVAL_YEAR_TO_MONTH;
     case DB_INTERVAL_DT: return SQL_INTERVAL_DAY_TO_SECOND;
     case DB_BINARY: return SQL_VARBINARY;
-    case DB_JSONB: return SQL_VARCHAR;
+    case DB_JSONB: case DB_RECORD: return SQL_VARCHAR;
     default: return (SQLSMALLINT)((int)type >= DB_MULTISET ? SQL_MULTISET : SQL_UNKNOWN_TYPE);
     }
 }
@@ -1104,10 +1104,11 @@ static int cell_text(stmt_t *s, SQLUSMALLINT column, char *buffer, const char **
     const db_vector_t *v;
     v = &s->batch->columns[column - 1];
     if (!v->valid[s->row]) return 0;
-    if (v->type == DB_JSONB) {
-        /* A document as its JSON text. */
+    if (v->type == DB_JSONB || v->type == DB_RECORD) {
+        /* A document as its JSON text, a composite value as its text. */
         size_t length;
-        length = db_jsonb_view_text(&v->texts[s->row], NULL, 0);
+        length = v->type == DB_RECORD ? db_record_pg_text(&v->texts[s->row], NULL, 0) :
+                 db_jsonb_view_text(&v->texts[s->row], NULL, 0);
         if (length + 1 > s->json_room) {
             char *grown;
             grown = (char *)realloc(s->json, length + 1);
@@ -1119,7 +1120,8 @@ static int cell_text(stmt_t *s, SQLUSMALLINT column, char *buffer, const char **
             s->json = grown;
             s->json_room = length + 1;
         }
-        *n = db_jsonb_view_text(&v->texts[s->row], s->json, length + 1);
+        *n = v->type == DB_RECORD ? db_record_pg_text(&v->texts[s->row], s->json, length) :
+             db_jsonb_view_text(&v->texts[s->row], s->json, length + 1);
         s->json[*n] = '\0';
         *text = s->json;
     } else if (v->type == DB_INTEGER) {

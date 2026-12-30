@@ -27,6 +27,8 @@ static PyObject *Missing;
 typedef struct KeyView KeyView;
 typedef struct VectorIndex VectorIndex;
 static PyObject *decimal_type, *datetime_type, *date_type, *time_type, *counter_type, *json_dumps;
+/* A record literal's quoting (record_text). */
+static PyObject *backslash_text, *double_backslash_text, *quote_text, *double_quote_text, *comma_text;
 
 typedef struct {
     PyObject_HEAD
@@ -273,6 +275,85 @@ static int bind_document(db_stmt_t *stmt, size_t i, PyObject *v, db_t *db)
     return 0;
 }
 
+/* An item of a tuple as a record literal's field: its text, quoted as
+ * record_out quotes one (empty, or holding a quote, a backslash, a
+ * parenthesis, a comma or a space), "" for an empty string. */
+static PyObject *record_text(PyObject *v, int depth);
+
+static PyObject *field_text(PyObject *item, int depth)
+{
+    PyObject *text, *quoted;
+    const char *data;
+    Py_ssize_t size, k;
+    int quote;
+    if (PyTuple_Check(item)) text = record_text(item, depth + 1);
+    else if (PyBool_Check(item)) text = PyUnicode_FromString(item == Py_True ? "t" : "f");
+    else if (PyBytes_Check(item) || PyByteArray_Check(item)) {
+        PyObject *hex;
+        hex = PyObject_CallMethod(item, "hex", NULL);
+        text = hex ? PyUnicode_FromFormat("\\x%U", hex) : NULL;
+        Py_XDECREF(hex);
+    } else if (PyUnicode_Check(item)) {
+        Py_INCREF(item);
+        text = item;
+    } else if (PyList_Check(item) || PyAnySet_Check(item) || PyDict_Check(item)) {
+        PyErr_SetString(PyExc_TypeError, "a tuple parameter's items are scalars or tuples");
+        return NULL;
+    } else if (PyObject_IsInstance(item, datetime_type) == 1) text = PyObject_CallMethod(item, "isoformat", "s", " ");
+    else text = PyObject_Str(item);
+    if (!text) return NULL;
+    data = PyUnicode_AsUTF8AndSize(text, &size);
+    if (!data) {
+        Py_DECREF(text);
+        return NULL;
+    }
+    quote = size == 0;
+    for (k = 0; k < size && !quote; k++)
+        quote = data[k] == '"' || data[k] == '\\' || data[k] == '(' || data[k] == ')' || data[k] == ',' ||
+                data[k] == ' ' || (data[k] >= '\t' && data[k] <= '\r');
+    if (!quote) return text;
+    {
+        PyObject *a, *b;
+        a = PyUnicode_Replace(text, backslash_text, double_backslash_text, -1);
+        b = a ? PyUnicode_Replace(a, quote_text, double_quote_text, -1) : NULL;
+        quoted = b ? PyUnicode_FromFormat("\"%U\"", b) : NULL;
+        Py_XDECREF(a);
+        Py_XDECREF(b);
+    }
+    Py_DECREF(text);
+    return quoted;
+}
+
+/* A tuple: the composite value's text as record_in reads it, None an
+ * empty field (NULL). */
+static PyObject *record_text(PyObject *v, int depth)
+{
+    PyObject *pieces, *item, *joined, *result;
+    Py_ssize_t i, n;
+    if (depth > 32) {
+        PyErr_SetString(PyExc_ValueError, "a tuple parameter nests too deeply");
+        return NULL;
+    }
+    n = PyTuple_GET_SIZE(v);
+    pieces = PyList_New(n);
+    if (!pieces) return NULL;
+    for (i = 0; i < n; i++) {
+        item = PyTuple_GET_ITEM(v, i);
+        item = item == Py_None ? PyUnicode_FromString("") : field_text(item, depth);
+        if (!item) {
+            Py_DECREF(pieces);
+            return NULL;
+        }
+        PyList_SET_ITEM(pieces, i, item);
+    }
+    joined = PyUnicode_Join(comma_text, pieces);
+    Py_DECREF(pieces);
+    if (!joined) return NULL;
+    result = PyUnicode_FromFormat("(%U)", joined);
+    Py_DECREF(joined);
+    return result;
+}
+
 static int bind_one(db_stmt_t *stmt, size_t i, PyObject *v, db_t *db)
 {
     db_status_t status;
@@ -317,6 +398,18 @@ static int bind_one(db_stmt_t *stmt, size_t i, PyObject *v, db_t *db)
         PyBuffer_Release(&view);
     }
     else if (PyList_Check(v)) return bind_list(stmt, i, v, db, DB_ARRAY);
+    else if (PyTuple_Check(v)) {
+        /* A tuple: a composite value, as its record literal. */
+        PyObject *text;
+        const char *data;
+        Py_ssize_t size;
+        text = record_text(v, 0);
+        if (!text) return -1;
+        data = PyUnicode_AsUTF8AndSize(text, &size);
+        status = data ? db_bind_text(stmt, i, data, (size_t)size) : DB_ERROR;
+        Py_DECREF(text);
+        if (!data) return -1;
+    }
     else if (PyAnySet_Check(v)) {
         /* A set or frozenset: a multiset of its elements, once each. */
         PyObject *list;
@@ -423,11 +516,49 @@ static PyObject *collection_cell(db_type_t type, const db_text_t *view)
     return list;
 }
 
+/* A composite value: a tuple of its fields, each converted as a one-row
+ * vector of the field's type would be. */
+static PyObject *record_cell(const db_text_t *view)
+{
+    PyObject *tuple, *item;
+    db_vector_t field;
+    db_text_t text;
+    char buffer[DB_ELEMENT_BUFFER];
+    unsigned char valid;
+    size_t offset, i, count;
+    long integer;
+    int type, ok;
+    count = db_record_size(view);
+    tuple = PyTuple_New((Py_ssize_t)count);
+    if (!tuple) return NULL;
+    field.valid = &valid;
+    field.integers = &integer;
+    field.texts = &text;
+    field.reals = NULL;
+    offset = 0;
+    for (i = 0; i < count && db_record_next(view, &offset, &type, &ok, &integer, &text, buffer); i++) {
+        field.type = (db_type_t)type;
+        valid = (unsigned char)ok;
+        item = cell(&field, 0);
+        if (!item) {
+            Py_DECREF(tuple);
+            return NULL;
+        }
+        PyTuple_SET_ITEM(tuple, (Py_ssize_t)i, item);
+    }
+    for (; i < count; i++) {
+        Py_INCREF(Py_None);
+        PyTuple_SET_ITEM(tuple, (Py_ssize_t)i, Py_None);
+    }
+    return tuple;
+}
+
 static PyObject *cell(const db_vector_t *v, size_t r)
 {
     const db_text_t *t;
     if (!v->valid[r]) Py_RETURN_NONE;
     if (v->type >= DB_ARRAY) return collection_cell(v->type, &v->texts[r]);
+    if (v->type == DB_RECORD) return record_cell(&v->texts[r]);
     switch (v->type) {
     case DB_INTEGER: return PyLong_FromLong(v->integers[r]);
     case DB_BOOLEAN: return PyBool_FromLong(v->integers[r]);
@@ -3362,6 +3493,15 @@ PyMODINIT_FUNC PyInit_dsadb(void)
     json_dumps = PyObject_GetAttrString(decimal, "dumps");
     Py_DECREF(decimal);
     if (!json_dumps) { Py_DECREF(m); return NULL; }
+    backslash_text = PyUnicode_FromString("\\");
+    double_backslash_text = PyUnicode_FromString("\\\\");
+    quote_text = PyUnicode_FromString("\"");
+    double_quote_text = PyUnicode_FromString("\"\"");
+    comma_text = PyUnicode_FromString(",");
+    if (!backslash_text || !double_backslash_text || !quote_text || !double_quote_text || !comma_text) {
+        Py_DECREF(m);
+        return NULL;
+    }
     {
         PyObject *fields;
         size_t i;

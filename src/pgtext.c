@@ -108,9 +108,18 @@ static void array_text(pgtext_t *b, int type, const db_text_t *view)
     if (pgtext_reserve(b, n)) b->used += db_array_pg_text(type, view, (char *)b->data + b->used, n);
 }
 
+/* A composite value as PostgreSQL's record_out writes it (record.c). */
+static void record_text(pgtext_t *b, const db_text_t *view)
+{
+    size_t n;
+    n = db_record_pg_text(view, NULL, 0);
+    if (pgtext_reserve(b, n)) b->used += db_record_pg_text(view, (char *)b->data + b->used, n);
+}
+
 void pgtext_value(pgtext_t *b, int type, long integer, const db_text_t *view)
 {
     if (type >= DB_ARRAY) array_text(b, type, view);
+    else if (type == DB_RECORD) record_text(b, view);
     else scalar_text(b, type, integer, view ? view->data : NULL, view ? view->size : 0);
 }
 

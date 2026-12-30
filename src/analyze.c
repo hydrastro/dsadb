@@ -182,7 +182,7 @@ static double value_width(const db_value_t *v)
     switch (v->type) {
     case DB_BOOLEAN: return 1;
     case DB_INTEGER: case DB_DATE: return 4;
-    case DB_TEXT: case DB_BINARY: case DB_JSONB: return (double)v->u.basic.text.size + 1;
+    case DB_TEXT: case DB_BINARY: case DB_JSONB: case DB_RECORD: return (double)v->u.basic.text.size + 1;
     case DB_DECIMAL: return 12;
     case DB_TIME_TZ: return 12;
     case DB_INTERVAL_YM: case DB_INTERVAL_DT: return 16;
@@ -520,14 +520,17 @@ static void put_element(db_t *db, text_out_t *b, const db_value_t *v)
         put(db, b, "\"", 1);
         return;
     }
-    if (v->type == DB_JSONB) {
-        /* A document as its text, quoted as an element. */
+    if (v->type == DB_JSONB || v->type == DB_RECORD) {
+        /* A document or a composite value as its text, quoted as an
+         * element. */
         char *json;
         size_t n;
-        n = db_jsonb_value_text(v, DB_JSONB_TEXT_SQL, NULL, 0);
+        n = v->type == DB_RECORD ? db_record_pg_text(&v->u.basic.text, NULL, 0) :
+            db_jsonb_value_text(v, DB_JSONB_TEXT_SQL, NULL, 0);
         json = (char *)db_alloc(db, n + 1);
         if (!json) return;
-        (void)db_jsonb_value_text(v, DB_JSONB_TEXT_SQL, json, n);
+        if (v->type == DB_RECORD) (void)db_record_pg_text(&v->u.basic.text, json, n);
+        else (void)db_jsonb_value_text(v, DB_JSONB_TEXT_SQL, json, n);
         put(db, b, "\"", 1);
         for (i = 0; i < n; i++) {
             if (json[i] == '"' || json[i] == '\\') put(db, b, "\\", 1);

@@ -667,12 +667,13 @@ static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *value
         if (strcmp(gen->text, "ROW START") && strcmp(gen->text, "ROW END")) values[19] = text_value(gen->text);
     }
     /* The type PostgreSQL's catalog names (udt_name): a domain's base
-     * type's, an enumerated type's own, which is no domain there. */
+     * type's, an enumerated or composite type's own, which is no domain
+     * there. */
     values[27] = values[0];
     values[28] = text_value("pg_catalog");
     values[29] = text_value(db_pg_udt_name(col));
     values[7] = text_value(data_type(col));
-    if (col->domain && db_enum_labels(db, col->domain)) {
+    if (col->domain && (col->type == DB_RECORD || db_enum_labels(db, col->domain))) {
         values[7] = text_value("USER-DEFINED");
         values[28] = schema_value(col->domain, domain_schema);
         values[29] = text_value(db_bare_name(col->domain));
@@ -2104,8 +2105,9 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
             }
             status = append(db, view, v);
         } else if (db_is_domain(table)) {
-            if (view->info != INFO_DOMAINS && view->info != INFO_DOMAIN_CONSTRAINTS && view->info != INFO_CHECKS &&
-                view->info != INFO_ELEMENT_TYPES)
+            /* A composite type is no domain. */
+            if ((view->info != INFO_DOMAINS && view->info != INFO_DOMAIN_CONSTRAINTS && view->info != INFO_CHECKS &&
+                 view->info != INFO_ELEMENT_TYPES) || db_is_composite(table))
                 continue;
             status = describe_domain(db, view, v, table);
         } else if (db_is_module(table)) {

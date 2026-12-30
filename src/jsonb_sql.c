@@ -831,11 +831,50 @@ static void put_binary(jbuild_t *b, const db_text_t *t)
 }
 
 /* An SQL value as JSON: to_jsonb's. */
+static void sql_value(jbuild_t *b, const db_value_t *v);
+
+/* A composite value: an object of its fields, named by its type's columns
+ * when the type is known, f1, f2, ... otherwise, as PostgreSQL's. */
+static void record_value(jbuild_t *b, const db_value_t *v, const db_table_t *shape, size_t depth)
+{
+    const db_column_t *c;
+    db_value_t field;
+    char name[32];
+    size_t offset, i;
+    int first;
+    if (depth > DB_JSONB_MAX_DEPTH) {
+        b->failed = 1;
+        return;
+    }
+    first = 1;
+    put(b, "{", 1);
+    offset = 0;
+    for (i = 0; db_record_field(v, &offset, &field); i++) {
+        c = shape && i < ds_vec_size((ds_vec_t *)&shape->columns) ?
+            (const db_column_t *)ds_vec_at((ds_vec_t *)&shape->columns, i) : NULL;
+        comma(b, &first);
+        if (c) put_string(b, c->name, strlen(c->name));
+        else {
+            sprintf(name, "f%lu", (unsigned long)i + 1);
+            put_string(b, name, strlen(name));
+        }
+        put(b, ":", 1);
+        if (field.type == DB_RECORD)
+            record_value(b, &field, c && c->domain ? db_composite_shape(b->db, c->domain) : NULL, depth + 1);
+        else sql_value(b, &field);
+    }
+    put(b, "}", 1);
+}
+
 static void sql_value(jbuild_t *b, const db_value_t *v)
 {
     char buffer[DB_NUMBER_BUFFER + 32];
     db_text_t text;
     if (b->failed) return;
+    if (v->type == DB_RECORD) {
+        record_value(b, v, b->shape, 0);
+        return;
+    }
     if (v->type == DB_NULL) {
         puts_(b, "null");
         return;
@@ -887,7 +926,7 @@ static const char *sql_key(jbuild_t *b, const db_value_t *v)
 {
     char buffer[DB_NUMBER_BUFFER + 32];
     db_text_t text;
-    if (v->type == DB_JSONB || v->type == DB_JSON_FRAGMENT || db_is_collection(v->type))
+    if (v->type == DB_JSONB || v->type == DB_JSON_FRAGMENT || v->type == DB_RECORD || db_is_collection(v->type))
         return "key value must be scalar, not array, composite, or json";
     if (v->type == DB_BINARY) put_binary(b, &v->u.basic.text);
     else {
@@ -909,6 +948,8 @@ static db_status_t build(db_stmt_t *s, const db_instruction_t *ins, const db_val
     op = ins->op;
     builder(s, &b);
     if (op == OP_TO_JSONB) {
+        /* A composite value's type (plan.c). */
+        b.shape = ins->value.u.relation;
         sql_value(&b, &args[0]);
         return finish(s, &b, ins->offset, out);
     }

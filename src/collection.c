@@ -237,6 +237,23 @@ static int valid_header(const db_value_t *v, size_t *count)
     return *count <= (size_t)DB_MAX_CARDINALITY;
 }
 
+/* The element codec, for a record's fields (record.c): an element's
+ * bytes after its tag, its tag and bytes written, and read back. */
+size_t db_element_size(int type, const db_value_t *v)
+{
+    return element_size(type, v);
+}
+
+unsigned char *db_element_put(unsigned char *p, int type, const db_value_t *v)
+{
+    return put_element(p, type, v);
+}
+
+int db_element_get(const unsigned char **at, const unsigned char *end, int type, db_value_t *out)
+{
+    return get_element(at, end, type, out);
+}
+
 int db_collection_valid(int type, const char *data, size_t size)
 {
     const unsigned char *at, *end;

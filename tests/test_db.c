@@ -8649,6 +8649,91 @@ static void test_binary_set_functions(void)
     }
 }
 
+/* Composite types through the public API: a record's fields one by one
+ * (db_record_next) and its text (db_record_pg_text); and statements that
+ * build, read and cast records, each allocation of them failed in turn,
+ * leave nothing behind. */
+static void test_composite_types(void)
+{
+    static const char *const statements[] = {
+        "INSERT INTO ct VALUES (3, ROW(ROW(5, 'q r'), 2.50, NULL))",
+        "UPDATE ct SET c = '(\"(6,\"\"x\"\")\",1,{a})' WHERE id = 1",
+        "SELECT ((c).p).b, (c).* FROM ct ORDER BY c",
+        "SELECT CAST(c AS TEXT), to_jsonb(c) FROM ct WHERE c IS NOT NULL",
+        "SELECT ROW(1, 'x')::pair = (1, 'x')::pair, '(7,y)'::pair",
+        "SELECT c, count(*) FROM ct GROUP BY c"
+    };
+    db_config_t config;
+    fault_allocator_t fault;
+    db_t *db;
+    db_stmt_t *s;
+    const db_batch_t *b;
+    db_text_t text;
+    char buffer[DB_ELEMENT_BUFFER], written[80];
+    size_t offset, n, k, nth, before;
+    long integer;
+    int type, valid;
+    db_status_t status;
+    memset(&fault, 0, sizeof(fault));
+    db_config_init(&config);
+    config.allocate = fault_allocate; config.release = fault_release; config.allocator_user = &fault;
+    db = open_db(&config);
+    execute(db, "CREATE TYPE pair AS (a integer, b text)");
+    execute(db, "CREATE TYPE combo AS (p pair, n numeric(5,2), tags text[])");
+    execute(db, "CREATE TABLE ct (id integer PRIMARY KEY, c combo)");
+    execute(db, "INSERT INTO ct VALUES (1, ROW(ROW(1, 'a,b'), 1.5, ARRAY['x'])), (2, NULL)");
+    s = prepare(db, "SELECT c, (c).p FROM ct WHERE id = 1");
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
+    CHECK(b->columns[0].type == DB_RECORD && b->columns[1].type == DB_RECORD);
+    CHECK(db_record_size(&b->columns[0].texts[0]) == 3);
+    offset = 0;
+    CHECK(db_record_next(&b->columns[0].texts[0], &offset, &type, &valid, &integer, &text, buffer));
+    CHECK(type == DB_RECORD && valid && db_record_size(&text) == 2);
+    CHECK(db_record_next(&b->columns[0].texts[0], &offset, &type, &valid, &integer, &text, buffer));
+    CHECK(type == DB_DECIMAL && valid && text.size == 4 && !memcmp(text.data, "1.50", 4));
+    CHECK(db_record_next(&b->columns[0].texts[0], &offset, &type, &valid, &integer, &text, buffer));
+    CHECK(type == DB_ARRAY + DB_TEXT && valid);
+    CHECK(!db_record_next(&b->columns[0].texts[0], &offset, &type, &valid, &integer, &text, buffer));
+    offset = 0;
+    CHECK(db_record_next(&b->columns[1].texts[0], &offset, &type, &valid, &integer, &text, buffer));
+    CHECK(type == DB_INTEGER && valid && integer == 1);
+    n = db_record_pg_text(&b->columns[0].texts[0], written, sizeof(written));
+    CHECK(n == 24 && !memcmp(written, "(\"(1,\"\"a,b\"\")\",1.50,{x})", n));
+    /* Cut to the room given, the length whole. */
+    CHECK(db_record_pg_text(&b->columns[0].texts[0], written, 3) == 24 && !memcmp(written, "(\"(", 3));
+    db_finalize(s);
+    scalar(db, "SELECT ((c).p).a FROM ct WHERE id = 1", DB_INTEGER, 1);
+    expect_error(db, "SELECT '(1,2,3)'::pair", DB_TYPE);
+    CHECK(!strcmp(db_last_error(db)->sqlstate, "22P02"));
+    CHECK(db_last_error_field(db, 'D') && !strcmp(db_last_error_field(db, 'D'), "Too many columns."));
+    expect_error(db, "DROP TYPE pair", DB_CONSTRAINT);
+    CHECK(!strcmp(db_last_error(db)->sqlstate, "2BP01"));
+    CHECK(db_last_error_field(db, 'D') &&
+          !strcmp(db_last_error_field(db, 'D'), "column p of composite type combo depends on type pair"));
+    for (k = 0; k < sizeof(statements) / sizeof(statements[0]); k++) {
+        for (nth = 1; nth < 2000; nth++) {
+            before = fault.bytes;
+            execute(db, "BEGIN");
+            fault.calls = 0; fault.fail_at = nth;
+            s = NULL;
+            status = db_prepare(db, statements[k], &s);
+            if (status == DB_OK) status = db_execute(s);
+            while (status == DB_OK && (status = db_next(s, &b)) == DB_ROW) status = DB_OK;
+            if (status == DB_DONE) status = DB_OK;
+            fault.fail_at = 0;
+            db_finalize(s);
+            if (status != DB_OK && status != DB_NOMEM) fprintf(stderr, "composite: %s\n", statements[k]);
+            CHECK(status == DB_NOMEM || status == DB_OK);
+            execute(db, "ROLLBACK");
+            CHECK(before == fault.bytes);
+            if (status == DB_OK) break;
+        }
+        CHECK(nth < 2000);
+    }
+    scalar(db, "SELECT count(*) FROM ct", DB_BIGINT, 2);
+    close_db(db);
+}
+
 static void test_replace_view(void)
 {
     char dir[] = "dsadb-test-replace-XXXXXX", path[128];
@@ -8955,6 +9040,7 @@ int main(void)
     test_ordered_aggregates();
     test_binary_set_functions();
     test_replace_view();
+    test_composite_types();
     test_merge();
     test_unique_constraints();
     test_alter_columns();

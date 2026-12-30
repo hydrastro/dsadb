@@ -3974,6 +3974,108 @@ def serial_columns(dsadb, work):
     db.close()
 
 
+def composite_types(dsadb, cli, work):
+    """CREATE TYPE name AS (fields): columns of it, ROW (...) and (a, b)
+    values, record literals in and out as PostgreSQL's record_in and
+    record_out read and write them, casts, (value).field and (value).*,
+    comparisons, sorting and grouping field by field, IS NULL of every
+    field, to_jsonb, pg_typeof, the catalogs (pg_type, pg_class,
+    pg_attribute, information_schema), the errors PostgreSQL 17 gives,
+    and a reopening and a dump that keep them."""
+    path = os.path.join(work, "composite")
+    db = dsadb.connect(live=path)
+    case(db, "CREATE TYPE pair AS (a integer, b text)", [])
+    case(db, "CREATE TYPE pair AS (x int)", 'type "pair" already exists')
+    case(db, "CREATE TYPE dup AS (a int, a text)", 'column "a" specified more than once')
+    case(db, "CREATE TYPE empty AS ()", [])
+    case(db, "SELECT typname, typtype, typcategory FROM pg_type WHERE typname IN ('pair', 'empty') ORDER BY 1",
+         [("empty", "c", "C"), ("pair", "c", "C")])
+    case(db, "SELECT relname, relkind, relnatts FROM pg_class WHERE relname IN ('pair', 'empty') ORDER BY 1",
+         [("empty", "c", 0), ("pair", "c", 2)])
+    case(db, "SELECT attname, atttypid::regtype::text FROM pg_attribute WHERE attrelid = 'pair'::regclass "
+             "AND attnum > 0 ORDER BY attnum", [("a", "integer"), ("b", "text")])
+    case(db, "CREATE TABLE ct (id integer PRIMARY KEY, p pair)", [])
+    case(db, "SELECT column_name, data_type, udt_name FROM information_schema.columns WHERE table_name = 'ct' "
+             "ORDER BY ordinal_position", [("id", "integer", "int4"), ("p", "USER-DEFINED", "pair")])
+    case(db, "INSERT INTO ct VALUES (1, ROW(1, 'x')), (2, (2, 'y')::pair), (3, '(3,z)'), (4, NULL), "
+             "(5, ROW(NULL, NULL)), (6, '(,)')", [])
+    case(db, "SELECT id, p::text FROM ct ORDER BY id",
+         [(1, "(1,x)"), (2, "(2,y)"), (3, "(3,z)"), (4, None), (5, "(,)"), (6, "(,)")])
+    case(db, "SELECT id, (p).a, (p).b FROM ct ORDER BY id",
+         [(1, 1, "x"), (2, 2, "y"), (3, 3, "z"), (4, None, None), (5, None, None), (6, None, None)])
+    case(db, "SELECT (p).* FROM ct ORDER BY id",
+         [(1, "x"), (2, "y"), (3, "z"), (None, None), (None, None), (None, None)])
+    case(db, "SELECT p::text FROM ct WHERE (p).a > 1 ORDER BY id", [("(2,y)",), ("(3,z)",)])
+    case(db, "SELECT ROW(1, 'x')::pair = (1, 'x')::pair, ROW(1, 'x')::pair < ROW(2, 'a')::pair", [(True, True)])
+    case(db, "SELECT p IS NULL, p IS NOT NULL FROM ct ORDER BY id",
+         [(False, True), (False, True), (False, True), (True, False), (True, False), (True, False)])
+    case(db, "SELECT pg_typeof(p)::text, pg_typeof(ROW(1, 'x'))::text FROM ct LIMIT 1", [("pair", "record")])
+    case(db, "SELECT ROW(1, 'x')::text, (ROW(1, 2)).f2", [("(1,x)", 2)])
+    case(db, "SELECT '(1,\"a b\")'::pair::text, '(1,\"a\\\"b\")'::pair::text, '(1,\"a,b\")'::pair::text, "
+             "'(1,)'::pair::text, '(1,\"\")'::pair::text",
+         [('(1,"a b")', '(1,"a""b")', '(1,"a,b")', "(1,)", '(1,"")')])
+    case(db, "SELECT ('(1,x)'::pair).b", [("x",)])
+    case(db, "SELECT '(1,x,3)'::pair", 'malformed record literal: "(1,x,3)"')
+    case(db, "SELECT '(1)'::pair", 'malformed record literal: "(1)"')
+    case(db, "SELECT 'junk'::pair", 'malformed record literal: "junk"')
+    case(db, "SELECT ROW(1, 2, 3)::pair", "cannot cast type record to pair")
+    case(db, "SELECT ROW('5', 'q')::pair::text, ROW(1.5, 'q')::pair::text", [("(5,q)", "(2,q)")])
+    case(db, "INSERT INTO ct VALUES (7, ROW(1, 2, 3))", "cannot cast type record to pair")
+    case(db, "SELECT id FROM ct ORDER BY ct.p NULLS LAST, id", [(1,), (2,), (3,), (5,), (6,), (4,)])
+    case(db, "SELECT p::text, count(*) FROM ct GROUP BY p ORDER BY 1 NULLS LAST",
+         [("(,)", 2), ("(1,x)", 1), ("(2,y)", 1), ("(3,z)", 1), (None, 1)])
+    case(db, "SELECT count(DISTINCT p) FROM ct", [(4,)])
+    case(db, "UPDATE ct SET p = ROW(10, 'u') WHERE id = 4", [])
+    case(db, "UPDATE ct SET p = '(11,v)' WHERE id = 5", [])
+    case(db, "SELECT id FROM ct WHERE p = ROW(11, 'v')::pair OR p = ROW(10, 'u')::pair ORDER BY id", [(4,), (5,)])
+    case(db, "SELECT to_jsonb(p) FROM ct WHERE id = 1", [('{"a": 1, "b": "x"}',)])
+    case(db, "SELECT p FROM ct WHERE id = 2", [((2, "y"),)])
+    case(db, "SELECT (1).a", "column notation .a applied to type integer, which is not a composite type")
+    case(db, "SELECT ((1, 2)::pair).z", 'column "z" not found in data type pair')
+    # Nested types, their fields read through each, a reopening.
+    case(db, "CREATE TYPE pt AS (x integer, y integer)", [])
+    case(db, "CREATE TYPE seg AS (a pt, b pt, tags text[], at date)", [])
+    case(db, "CREATE TABLE sg (id integer PRIMARY KEY, s seg, d pt DEFAULT ROW(0, 0))", [])
+    case(db, "INSERT INTO sg (id, s) VALUES (1, ROW(ROW(1, 2), ROW(3, 4), ARRAY['p,q', 'r'], DATE '2024-01-02'))", [])
+    case(db, "INSERT INTO sg VALUES (2, '(\"(5,6)\",\"(7,8)\",{r},2020-02-29)', '(9,9)')", [])
+    case(db, "SELECT ((s).a).x, (s).b.y, (s).tags, d::text FROM sg ORDER BY id",
+         [(1, 4, ["p,q", "r"], "(0,0)"), (5, 8, ["r"], "(9,9)")])
+    case(db, "SELECT s::text FROM sg ORDER BY s DESC",
+         [('("(5,6)","(7,8)",{r},2020-02-29)',), ('("(1,2)","(3,4)","{""p,q"",r}",2024-01-02)',)])
+    case(db, "CREATE TABLE arr (ps pt[])", "arrays of composite types are not supported")
+    case(db, "DROP TYPE pt", "cannot drop type pt because other objects depend on it")
+    case(db, "DROP DOMAIN pair", '"pair" is not a domain')
+    case(db, "DROP TABLE pair", '"pair" is not a table')
+    case(db, "DROP TYPE nosuch", 'type "nosuch" does not exist')
+    db.close()
+    db = dsadb.connect(live=path)
+    case(db, "SELECT id, p::text FROM ct WHERE id < 3 ORDER BY id", [(1, "(1,x)"), (2, "(2,y)")])
+    case(db, "SELECT ((s).a).y, d::text FROM sg ORDER BY id", [(2, "(0,0)"), (6, "(9,9)")])
+    case(db, "INSERT INTO sg (id) VALUES (3)", [])
+    case(db, "SELECT d::text FROM sg WHERE id = 3", [("(0,0)",)])
+    text = db.dump()
+    check('CREATE TYPE "seg" AS (a pt, b pt, tags text[], at date);' in text, True, "the dump's type")
+    db.close()
+    again = os.path.join(work, "composite.db")
+    done = subprocess.run([cli, "--save", again], input=text.encode(), capture_output=True)
+    assert done.returncode == 0, done.stderr.decode(errors="replace")
+    db = dsadb.connect(load=again)
+    case(db, "SELECT s::text, d::text FROM sg ORDER BY id",
+         [('("(1,2)","(3,4)","{""p,q"",r}",2024-01-02)', "(0,0)"), ('("(5,6)","(7,8)",{r},2020-02-29)', "(9,9)"),
+          (None, "(0,0)")])
+    check(db.dump(), text, "the dump of the loaded dump")
+    db.close()
+    db = dsadb.connect(live=path)
+    case(db, "DROP TABLE sg", [])
+    case(db, "DROP TYPE seg", [])
+    case(db, "DROP TYPE pt", [])
+    case(db, "DROP TABLE ct", [])
+    case(db, "DROP TYPE pair", [])
+    case(db, "DROP TYPE empty", [])
+    case(db, "SELECT count(*) FROM pg_type WHERE typtype = 'c'", [(0,)])
+    db.close()
+
+
 def column_changes_after_rows(dsadb, work):
     """A migration's transaction: add a column, fill it, then SET NOT NULL
     and the defaults, after the table's rows changed, as PostgreSQL
@@ -4287,6 +4389,7 @@ def main():
         like_copies(dsadb)
         drop_dependents(dsadb, work)
         column_changes_after_rows(dsadb, work)
+        composite_types(dsadb, cli, work)
         integrity_errors(dsadb, cli, work)
         added_column_constraints(dsadb)
         serial_columns(dsadb, work)

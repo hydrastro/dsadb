@@ -1099,8 +1099,17 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                     status = pg_literal(stmt, program, right_root, db_small_pg(stmt->stack[top].zone));
                 if (status != DB_OK) return status;
             }
-            if (ins->op == OP_IS_NULL || ins->op == OP_IS_NOT_NULL) result = DB_BOOLEAN;
-            else if ((ins->op >= OP_IS_TRUE && ins->op <= OP_IS_NOT_UNKNOWN) ||
+            if (ins->op == OP_IS_NULL || ins->op == OP_IS_NOT_NULL) {
+                if (b == DB_RECORD) {
+                    /* A record's: NULL when every field is, NOT NULL when
+                     * none is (8.8). */
+                    db_value_clear(&ins->value);
+                    ins->value.u.basic.integer = ins->op == OP_IS_NULL;
+                    ins->op = OP_RECORD_NULL;
+                    ins->index = 1;
+                }
+                result = DB_BOOLEAN;
+            } else if ((ins->op >= OP_IS_TRUE && ins->op <= OP_IS_NOT_UNKNOWN) ||
                      ins->op == OP_NOT || ins->op == OP_AND || ins->op == OP_OR) {
                 if (!accepts(a, DB_BOOLEAN) || !accepts(b, DB_BOOLEAN))
                     return db_fail(stmt->db, DB_TYPE, ins->offset, "logical operators require BOOLEAN");
@@ -1409,6 +1418,7 @@ int db_compare_mixed(const db_value_t *a, const db_value_t *b)
     if (a->type == DB_INTERVAL || b->type == DB_INTERVAL) return db_pgi_compare(a, b);
     if (db_is_wide(a->type) || db_is_wide(b->type) || db_is_interval(a->type)) return db_numeric_compare(a,b);
     if (db_is_collection(a->type)) return db_collection_compare(a, b);
+    if (a->type == DB_RECORD && b->type == DB_RECORD) return db_record_compare(a, b);
     if (a->type == DB_JSONB && b->type == DB_JSONB) {
         db_jsonb_t x, y;
         db_jsonb_of(a, &x);

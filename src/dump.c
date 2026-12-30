@@ -387,7 +387,8 @@ static db_status_t collect(dump_t *d)
             db_is_assertion(t) || !strncmp(t->name, "MODULE.", 7))
             continue;
         if (t->sequence) kind = OBJ_SEQUENCE;
-        else if (db_is_domain(t)) kind = strstr(t->view_text, " ENUM (") ? OBJ_TYPE : OBJ_DOMAIN;
+        else if (db_is_domain(t))
+            kind = strstr(t->view_text, " ENUM (") || db_is_composite(t) ? OBJ_TYPE : OBJ_DOMAIN;
         else if (db_is_function(t)) {
             if (db_routine_module(t, module)) continue;
             kind = OBJ_ROUTINE;
@@ -634,6 +635,12 @@ static void definition(dump_t *d, const object_t *o)
     case OBJ_TYPE:
         put(d, "CREATE TYPE ");
         put_key(d, o->key);
+        if (db_is_composite(t)) {
+            /* A composite type: its fields as written. */
+            put(d, " AS (");
+            put(d, t->view_text + 15);
+            break;
+        }
         put(d, " AS");
         put(d, strstr(t->view_text, " ENUM ("));
         break;
@@ -793,6 +800,21 @@ static void put_cell(dump_t *d, const db_vector_t *v, size_t r, const db_column_
         put(d, "] AS ");
         db_sql_column_type(&d->b, c);
         put(d, ")");
+        return;
+    }
+    if (v->type == DB_RECORD) {
+        /* A composite value as its text, which the column reads back. */
+        char *text;
+        size_t n;
+        n = db_record_pg_text(&v->texts[r], NULL, 0);
+        text = (char *)db_alloc(d->db, n + 1);
+        if (!text) {
+            if (d->status == DB_OK) d->status = db_alloc_error(d->db);
+            return;
+        }
+        (void)db_record_pg_text(&v->texts[r], text, n);
+        put_text_literal(d, text, n);
+        db_free(d->db, text);
         return;
     }
     put_scalar(d, v->type, 1, v->integers ? v->integers[r] : 0, v->texts ? &v->texts[r] : NULL);
@@ -1177,7 +1199,7 @@ static void put_object(dump_t *d, db_table_t *t, const char *key, int comment)
         return;
     }
     if (t && t->sequence) put(d, "SEQUENCE ");
-    else if (t && db_is_domain(t)) put(d, db_enum_labels(d->db, key) ? "TYPE " : "DOMAIN ");
+    else if (t && db_is_domain(t)) put(d, db_enum_labels(d->db, key) || db_is_composite(t) ? "TYPE " : "DOMAIN ");
     else if (t && db_is_trigger(t)) {
         put(d, "TRIGGER ");
         put_trigger_key(d, key);

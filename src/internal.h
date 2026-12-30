@@ -224,7 +224,7 @@ db_status_t db_prepare_sql(db_t *db, const char *sql, db_stmt_t **out);
 #define DB_JSON_FRAGMENT 29
 #define DB_LAST_DAY 3652058L
 #define DB_PRECISION 38
-#define DB_LAST_TYPE DB_INTERVAL
+#define DB_LAST_TYPE DB_RECORD
 /* Interval fields and qualifiers: start * 16 + end. */
 #define DB_FIELD_YEAR 1
 #define DB_FIELD_MONTH 2
@@ -266,10 +266,11 @@ typedef struct db_key { unsigned char bytes[8]; } db_key_t;
 #define db_base_type(type) (db_is_collection(type) ? db_element_type(type) : (type))
 #define db_valid_column_type(type) (db_base_type(type) >= DB_INTEGER && db_base_type(type) <= DB_LAST_TYPE)
 /* Values whose payload is u.basic.text: character and binary strings,
- * collections, whose payload is their encoding (collection.c), and JSONB
- * documents, whose payload is their binary form (jsonb.c). */
+ * collections and records, whose payload is their encoding (collection.c,
+ * record.c), and JSONB documents, whose payload is their binary form
+ * (jsonb.c). */
 #define db_is_string(type) \
-    ((type) == DB_TEXT || (type) == DB_BINARY || (type) == DB_JSONB || db_is_collection(type))
+    ((type) == DB_TEXT || (type) == DB_BINARY || (type) == DB_JSONB || (type) == DB_RECORD || db_is_collection(type))
 /* Datetimes WITH TIME ZONE, and the type without the zone. */
 #define db_has_zone(type) ((type) == DB_TIME_TZ || (type) == DB_TIMESTAMP_TZ)
 #define db_zoneless(type) ((type) == DB_TIME_TZ ? DB_TIME : (type) == DB_TIMESTAMP_TZ ? DB_TIMESTAMP : (type))
@@ -929,6 +930,9 @@ typedef struct db_table {
     char *view_text;               /* A view: its query, expanded where it is read. */
     char *enum_labels;             /* An enumerated domain's labels (db_enum_labels), once read. */
     int enum_read;
+    /* A composite type's fields (db_composite_shape), once read: a table
+     * of no rows, outside the catalog, whose columns they are. */
+    struct db_table *shape;
     unsigned long version;         /* Changes when the column layout changes. */
     ds_vec_t uniques;              /* db_unique_t *, stable addresses for the hasher. */
     db_sequence_t *sequence;       /* A standalone sequence: no columns or rows. */
@@ -1179,7 +1183,14 @@ typedef enum db_op {
     OP_DOC_RANK, OP_DOC_COMPARE, OP_DOC_NUMBER, OP_DOC_STRING, OP_DOC_TRUTH, OP_DOC_TYPE, OP_DOC_CHECK,
     OP_DOC_ROUND, OP_DOC_SIZE, OP_DOC_ELEMENT, OP_DOC_IN, OP_DOC_CONCAT, OP_DOC_IF_NULL, OP_DOC_TO_STRING,
     OP_DOC_TO_NUMBER, OP_DOC_MATCHES, OP_DOC_FILTER, OP_DOC_PUSH, OP_DOC_ADD_TO_SET, OP_DOC_PULL, OP_DOC_PULL_ALL,
-    OP_DOC_POP, OP_DOC_ARRAY_UPDATE
+    OP_DOC_POP, OP_DOC_ARRAY_UPDATE,
+    /* Composite values (record.c): ROW (a, b, ...), a record of its
+     * operands (index of them); a record cast to a composite type (one
+     * operand; value.u.relation the type's catalog entry); a field of a
+     * record (one operand; value.u.relation the type's shape, value.zone
+     * the field's position, value.type its type); a record IS NULL (value
+     * 1) or IS NOT NULL (0), which read its fields (8.8). */
+    OP_RECORD, OP_RECORD_CAST, OP_RECORD_FIELD, OP_RECORD_NULL
 } db_op_t;
 
 #define DB_JSON_ERROR 1
@@ -3239,7 +3250,7 @@ struct db_stmt {
     int drop_function;             /* DROP FUNCTION (a view-like catalog entry). */
     int drop_procedure;            /* DROP PROCEDURE, which also sets drop_function. */
     int drop_trigger;              /* DROP TRIGGER */
-    int drop_domain;               /* DROP DOMAIN */
+    int drop_domain;               /* DROP DOMAIN 1, DROP TYPE 2 */
     int drop_assertion;            /* DROP ASSERTION */
     int drop_schema;               /* DROP SCHEMA */
     int drop_module;               /* DROP MODULE */
@@ -4156,6 +4167,9 @@ int db_hybrid_grouping(const db_stmt_t *s);
 /* SQLSTATE of a failure from its status and message (sqlstate.c). */
 void db_classify_error(db_error_t *e);
 db_status_t db_fail_state(db_t *db, const char *sqlstate, db_status_t code, size_t offset, const char *text);
+/* The error with PostgreSQL's DETAIL beside it (db_last_error_field). */
+db_status_t db_fail_detail(db_t *db, const char *sqlstate, db_status_t code, size_t offset, const char *text,
+                           const char *detail);
 db_status_t db_visible_lookup(db_stmt_t *s, db_expr_t *expr);
 db_status_t db_join_add_key(db_stmt_t *s, db_join_t *join, size_t left, size_t right,
                             int nulls_match, size_t merged, db_type_t merged_type, int collation);
@@ -5326,7 +5340,38 @@ typedef db_status_t (*db_auth_default_row_t)(db_t *db, void *user, const char *c
                                              char kind, const char *grantee, const char *privilege, int grantable);
 db_status_t db_auth_each_default(db_t *db, db_auth_default_row_t row, void *user);
 
+/* record.c: composite values. db_record_field reads the field at
+ * *offset (from 0), its text borrowed from the record; 0 after the last
+ * or for a malformed record. */
+int db_record_valid(const char *data, size_t size);
+size_t db_record_count(const db_value_t *v);
+int db_record_field(const db_value_t *v, size_t *offset, db_value_t *out);
+db_status_t db_record_pack(db_t *db, db_stmt_t *arena, const db_value_t *fields, size_t count, db_value_t *out);
+int db_record_compare(const db_value_t *a, const db_value_t *b);
+unsigned long db_record_hash(const db_value_t *v);
+/* Store assignment into a column of a composite type (a record or its
+ * text, field by field as the type's columns take them; a record into a
+ * text column as its text), the result owned; and CAST to one (ins an
+ * OP_RECORD_CAST), in the statement's text memory. */
+db_status_t db_record_assign(db_t *db, const db_column_t *column, const db_value_t *source, db_value_t *target);
+db_status_t db_record_cast(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *source, db_value_t *out);
+/* A record as PostgreSQL's text, in the statement's text memory. */
+db_status_t db_record_text_value(db_stmt_t *s, const db_value_t *record, db_value_t *out);
+/* PostgreSQL's name of a type (scalar.c), "array" for a collection. */
+const char *db_pg_type_text(int type);
+/* The record operators' types and values (OP_RECORD to OP_RECORD_NULL). */
+db_status_t db_record_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out);
+db_status_t db_record_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
+/* copy.c: PostgreSQL's record literal (a,"b c",) as a column of a
+ * composite type reads it, in arena's text memory (owned without one);
+ * and text as a column's type reads it (COPY's), owned. */
+db_status_t db_record_literal(db_t *db, db_stmt_t *arena, const db_column_t *col, const char *text, size_t size,
+                              db_value_t *out);
+db_status_t db_text_input(db_t *db, const db_column_t *col, const char *text, size_t size, db_value_t *out);
 /* collection.c: arrays and multisets. */
+size_t db_element_size(int type, const db_value_t *v);
+unsigned char *db_element_put(unsigned char *p, int type, const db_value_t *v);
+int db_element_get(const unsigned char **at, const unsigned char *end, int type, db_value_t *out);
 int db_collection_valid(int type, const char *data, size_t size);
 size_t db_collection_count(const db_value_t *v);
 db_status_t db_collection_unpack(db_t *db, const db_value_t *c, db_value_t **out, size_t *count);
@@ -5430,6 +5475,12 @@ typedef struct db_domain_rules {
     db_stmt_t *rules;
 } db_domain_rules_t;
 int db_is_domain(const db_table_t *t);
+/* A composite type (CREATE TYPE name AS (fields)): a domain whose value is
+ * a record, its definition DOMAIN RECORD (fields). db_composite_shape:
+ * the fields as a table's columns (a table's own, for its row type);
+ * NULL for neither, the error set if reading the fields failed. */
+int db_is_composite(const db_table_t *t);
+db_table_t *db_composite_shape(db_t *db, const char *key);
 db_status_t db_domain_parse(db_stmt_t *stmt, const char *owner, const char *text, db_domain_def_t *def);
 char *db_domain_text(db_stmt_t *stmt, const db_domain_def_t *def);
 db_status_t db_domain_rules(db_t *db, db_table_t *domain, db_stmt_t **out);

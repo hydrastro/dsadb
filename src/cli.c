@@ -137,7 +137,19 @@ static void print_batch(const db_batch_t *batch)
             vector = &batch->columns[col];
             if (!vector->valid[row]) fputs("NULL", stdout);
             else if (vector->type >= DB_ARRAY) print_collection(vector->type, &vector->texts[row]);
-            else if (vector->type == DB_JSONB) {
+            else if (vector->type == DB_RECORD) {
+                /* A composite value as PostgreSQL writes it, (1,x). */
+                db_text_t text;
+                char *bytes;
+                text.size = db_record_pg_text(&vector->texts[row], NULL, 0);
+                bytes = (char *)malloc(text.size + 1);
+                if (bytes) {
+                    text.size = db_record_pg_text(&vector->texts[row], bytes, text.size);
+                    text.data = bytes;
+                    print_text(&text);
+                    free(bytes);
+                }
+            } else if (vector->type == DB_JSONB) {
                 /* A document as JSON text. */
                 db_text_t text;
                 char *bytes;

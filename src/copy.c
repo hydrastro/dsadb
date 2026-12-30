@@ -713,6 +713,133 @@ static db_status_t array_field(db_stmt_t *scratch, db_stmt_t *arena, const db_co
     return status;
 }
 
+static int record_space(int ch)
+{
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f';
+}
+
+static db_status_t malformed_record(db_t *db, const char *text, size_t size, const char *detail)
+{
+    char message[160];
+    sprintf(message, "malformed record literal: \"%.*s\"", (int)(size > 100 ? 100 : size), text);
+    return db_fail_detail(db, "22P02", DB_TYPE, 0, message, detail);
+}
+
+/* PostgreSQL's record literal (a,"b c",), as its record_in reads one:
+ * each field as the composite type's column reads text, an empty one
+ * NULL ("" an empty string), a backslash taking the next character, a
+ * doubled quote one quote; then the record, in arena's text memory or
+ * owned when arena is NULL. */
+static db_status_t record_field(db_stmt_t *scratch, db_stmt_t *arena, const db_column_t *col, const char *text,
+                                size_t size, db_value_t *out)
+{
+    db_t *db;
+    db_table_t *shape;
+    db_column_t field;
+    db_value_t *items;
+    char *piece;
+    size_t i, at, n, width;
+    db_status_t status;
+    int quoted;
+    db = scratch->db;
+    db_value_clear(out);
+    shape = col->domain ? db_composite_shape(db, col->domain) : NULL;
+    if (!shape) {
+        if (col->domain) return db_fail(db, DB_CORRUPT, 0, "unknown composite type of a column");
+        return db_fail_state(db, "0A000", DB_UNSUPPORTED, 0, "input of anonymous composite types is not implemented");
+    }
+    width = ds_vec_size(&shape->columns);
+    at = 0;
+    while (at < size && record_space((unsigned char)text[at])) at++;
+    if (at == size || text[at] != '(') return malformed_record(db, text, size, "Missing left parenthesis.");
+    at++;
+    items = (db_value_t *)db_calloc(db, width + 1, sizeof(*items));
+    piece = (char *)db_alloc(db, size + 1);
+    if (!items || !piece) {
+        db_free(db, items);
+        db_free(db, piece);
+        return db_alloc_error(db);
+    }
+    status = DB_OK;
+    for (i = 0; i < width && status == DB_OK; i++) {
+        if (i) {
+            if (at < size && text[at] == ',') at++;
+            else {
+                status = malformed_record(db, text, size, "Too few columns.");
+                break;
+            }
+        }
+        if (at < size && (text[at] == ',' || text[at] == ')')) continue;
+        n = 0;
+        quoted = 0;
+        while (quoted || at == size || (text[at] != ',' && text[at] != ')')) {
+            char ch;
+            if (at == size) {
+                status = malformed_record(db, text, size, "Unexpected end of input.");
+                break;
+            }
+            ch = text[at++];
+            if (ch == '\\') {
+                if (at == size) {
+                    status = malformed_record(db, text, size, "Unexpected end of input.");
+                    break;
+                }
+                piece[n++] = text[at++];
+            } else if (ch == '"') {
+                if (!quoted) quoted = 1;
+                else if (at < size && text[at] == '"') piece[n++] = text[at++];
+                else quoted = 0;
+            } else piece[n++] = ch;
+        }
+        if (status != DB_OK) break;
+        field = *(const db_column_t *)ds_vec_at(&shape->columns, i);
+        field.not_null = field.primary = field.has_default = field.clock_default = 0;
+        piece[n] = '\0';
+        status = convert_field(scratch, &field, piece, n, &items[i]);
+    }
+    if (status == DB_OK) {
+        if (at < size && text[at] == ')') at++;
+        else status = malformed_record(db, text, size, "Too many columns.");
+    }
+    while (status == DB_OK && at < size && record_space((unsigned char)text[at])) at++;
+    if (status == DB_OK && at < size) status = malformed_record(db, text, size, "Junk after right parenthesis.");
+    if (status == DB_OK) status = db_record_pack(db, arena, items, width, out);
+    for (i = 0; i < width; i++) db_value_release(db, &items[i]);
+    db_free(db, items);
+    db_free(db, piece);
+    return status;
+}
+
+db_status_t db_record_literal(db_t *db, db_stmt_t *arena, const db_column_t *col, const char *text, size_t size,
+                              db_value_t *out)
+{
+    db_stmt_t *scratch;
+    db_status_t status;
+    db_value_clear(out);
+    status = db_statement_new(db, &scratch);
+    if (status != DB_OK) return status;
+    status = record_field(scratch, arena, col, text, size, out);
+    db_finalize(scratch);
+    return status;
+}
+
+db_status_t db_text_input(db_t *db, const db_column_t *col, const char *text, size_t size, db_value_t *out)
+{
+    db_stmt_t *scratch;
+    char *copy;
+    db_status_t status;
+    db_value_clear(out);
+    copy = db_copy(db, text, size);
+    if (!copy) return db_alloc_error(db);
+    status = db_statement_new(db, &scratch);
+    if (status == DB_OK) {
+        status = convert_field(scratch, col, copy, size, out);
+        db_finalize(scratch);
+    }
+    db_free(db, copy);
+    return status;
+}
+
 db_status_t db_collection_literal(db_stmt_t *arena, const db_column_t *col, const char *text, size_t size,
                                   db_value_t *out)
 {
@@ -792,6 +919,7 @@ static db_status_t convert_field(db_stmt_t *scratch, const db_column_t *col, cha
         return db_copy_cell(scratch->db, col, &v, out);
     }
     if (db_is_collection(col->type)) return array_field(scratch, NULL, col, text, size, out);
+    if (col->type == DB_RECORD) return record_field(scratch, NULL, col, text, size, out);
     if (col->type == DB_BINARY) {
         v.type = DB_BINARY;
         if (size >= 2 && text[0] == '\\' && (text[1] == 'x' || text[1] == 'X')) {
@@ -1133,6 +1261,16 @@ static db_status_t put_value(copy_writer_t *w, const db_vector_t *v, size_t row,
         status = db_collection_text(w->db, v->type, &v->texts[row], &text, &size);
         if (status != DB_OK) return status;
         status = put_field(w, text, size, force_quote, v->type);
+        db_free(w->db, text);
+        return status;
+    }
+    if (v->type == DB_RECORD) {
+        /* A composite value as PostgreSQL's record_out writes it. */
+        size = db_record_pg_text(&v->texts[row], NULL, 0);
+        text = (char *)db_alloc(w->db, size + 1);
+        if (!text) return db_alloc_error(w->db);
+        (void)db_record_pg_text(&v->texts[row], text, size);
+        status = put_field(w, text, size, force_quote, DB_TEXT);
         db_free(w->db, text);
         return status;
     }

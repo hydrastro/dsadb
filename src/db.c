@@ -269,6 +269,7 @@ void db_table_destroy(db_t *db, db_table_t *table)
     db_unique_destroy(db, table);
     db_free(db, table->view_text);
     db_free(db, table->enum_labels);
+    if (table->shape) db_table_destroy(db, table->shape);
     db_sequence_range_drop(db, table);
     db_free(db, table->sequence);
     db_free(db, table->identity);
@@ -2517,6 +2518,17 @@ db_status_t db_make_table(db_t *db, const char *name, const db_column_t *columns
         if (column.has_default && !column.clock_default && !column.domain_default) {
             db_column_t *stored;
             stored = (db_column_t *)ds_vec_back(&table->columns);
+            if (columns[i].default_value.type == DB_RECORD) {
+                /* A composite default, the type's already: its bytes, which
+                 * need no type (a snapshot's tables load before it). */
+                char *bytes;
+                bytes = db_copy(db, columns[i].default_value.u.basic.text.data,
+                                columns[i].default_value.u.basic.text.size);
+                if (!bytes) { db_table_destroy(db, table); return db_alloc_error(db); }
+                stored->default_value = columns[i].default_value;
+                stored->default_value.u.basic.text.data = bytes;
+                continue;
+            }
             status = db_copy_cell(db, stored, &columns[i].default_value, &stored->default_value);
             if (status != DB_OK) { db_table_destroy(db, table); return status; }
         }
@@ -4042,6 +4054,13 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
             ((ins - 1)->op == OP_COLUMN || (ins - 1)->op == OP_CAST || (ins - 1)->op == OP_JSON_VALUE)) ins--;
     }
     in = NULL;
+    if (ins->op == OP_RECORD_CAST) {
+        /* A value of the composite type. */
+        out->domain = ins->value.u.relation->name;
+        return 0;
+    }
+    if (ins->op == OP_RECORD_FIELD)
+        in = (db_column_t *)ds_vec_at(&ins->value.u.relation->columns, (size_t)ins->value.zone);
     if (ins->op == OP_COLUMN) in = input_column(s, ins->index);
     if (ins->op == OP_SUBQUERY && ins->value.u.query->kind == SOURCE_SCALAR)
         in = (db_column_t *)ds_vec_at(&ins->value.u.query->table->columns, ins->value.u.query->field);
@@ -4058,8 +4077,8 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
         out->precision = in->precision;
         out->scale = in->scale;
         /* A column of a domain is of the domain, as in PostgreSQL (the
-         * new table copies the name). */
-        if (ins->op == OP_COLUMN) out->domain = in->domain;
+         * new table copies the name), and a field of a composite type's. */
+        if (ins->op == OP_COLUMN || (ins->op == OP_RECORD_FIELD && in->type == DB_RECORD)) out->domain = in->domain;
         if (out->type == DB_DECIMAL && !out->precision) {
             out->precision = DB_PRECISION;
             return 1;
@@ -6272,6 +6291,13 @@ static db_status_t create_function(db_stmt_t *s)
         if (status != DB_OK) return status;
     } else if (found && s->or_replace && db_is_trigger(*found) && !strncmp(s->view_text, "TRIGGER ", 8)) {
         /* CREATE OR REPLACE TRIGGER: the key is the same table's trigger (sql.c). */
+    } else if (found && domain && !db_is_function(*found) && !db_is_trigger(*found) && !db_is_schema(*found) &&
+               !db_is_module(*found) && !db_is_assertion(*found) && (!s->or_replace || !db_is_domain(*found))) {
+        /* A type of the name: a domain's, an enumerated or composite
+         * type's, a table's or a view's row type, as PostgreSQL's. */
+        char message[120];
+        sprintf(message, "type \"%.63s\" already exists", db_bare_name((*found)->name));
+        return db_fail_state(db, "42710", DB_CONSTRAINT, 0, message);
     } else if (found && (!s->or_replace || (domain ? !db_is_domain(*found) : !db_is_function(*found) ||
                   db_is_procedure(*found) != !strncmp(s->view_text, "PROCEDURE ", 10))))
         return db_fail(db, DB_CONSTRAINT, 0, db_is_procedure(*found) ? "procedure already exists" :
@@ -6520,7 +6546,8 @@ static char *schema_object_drop(db_t *db, const db_table_t *t)
     char *sql;
     verb = db_is_trigger(t) ? "DROP TRIGGER " : db_is_assertion(t) ? "DROP ASSERTION " :
            db_is_module(t) ? "DROP MODULE " : db_is_procedure(t) ? "DROP PROCEDURE " :
-           db_is_function(t) ? "DROP FUNCTION " : db_is_domain(t) ? "DROP DOMAIN " :
+           db_is_function(t) ? "DROP FUNCTION " :
+           db_is_domain(t) ? (db_is_composite(t) || db_enum_labels(db, t->name) ? "DROP TYPE " : "DROP DOMAIN ") :
            t->sequence ? "DROP SEQUENCE " : t->view_text ? "DROP VIEW " :
            db_is_foreign_table(db, t->name) ? "DROP FOREIGN TABLE " : "DROP TABLE ";
     sql = (char *)db_alloc(db, strlen(verb) + 2 * strlen(t->name) + 16);
@@ -7596,6 +7623,12 @@ static db_status_t written_changes(db_stmt_t *stmt)
                 db_bare_name(stmt->table_name));
         return db_fail_state(db, "42704", DB_NOT_FOUND, 0, message);
     }
+    if (stmt->kind == ST_DROP && stmt->drop_domain && !ds_rh_map_contains(&db->catalog, &stmt->table_name)) {
+        /* DROP DOMAIN and DROP TYPE: PostgreSQL's 42704. */
+        char message[128];
+        sprintf(message, "type \"%.63s\" does not exist", db_bare_name(stmt->table_name));
+        return db_fail_state(db, "42704", DB_NOT_FOUND, 0, message);
+    }
     if (stmt->drop_schema) return db_drop_schema(stmt);
     if (stmt->drop_module) return db_drop_module(stmt);
     if (stmt->if_column && ds_rh_map_contains(&db->catalog, &stmt->table_name) &&
@@ -7745,8 +7778,26 @@ static db_status_t written_changes(db_stmt_t *stmt)
                       db_is_procedure(*found) ? "a procedure; use DROP PROCEDURE" : "a function; use DROP FUNCTION";
         else if (found && stmt->kind == ST_DROP && stmt->drop_procedure != db_is_procedure(*found))
             problem = stmt->drop_procedure ? "not a procedure" : "a procedure; use DROP PROCEDURE";
-        else if (found && stmt->kind == ST_DROP && stmt->drop_domain != db_is_domain(*found))
-            problem = stmt->drop_domain ? "not a domain" : "a domain; use DROP DOMAIN";
+        else if (found && stmt->kind == ST_DROP &&
+                 (!stmt->drop_domain != !db_is_domain(*found) ||
+                  (stmt->drop_domain == 1 && (db_is_composite(*found) || db_enum_labels(db, (*found)->name))))) {
+            /* DROP DOMAIN drops a domain, DROP TYPE any type. */
+            if (stmt->drop_domain) {
+                sprintf(message, "\"%.63s\" is not a %s", db_bare_name((*found)->name),
+                        stmt->drop_domain == 1 ? "domain" : "type");
+                if (record != &entry) ds_vec_pop(&db->journal, NULL);
+                return db_fail_state(db, "42809", DB_TYPE, 0, message);
+            }
+            if (db_is_composite(*found)) {
+                /* A composite type is a relation of PostgreSQL's catalog. */
+                sprintf(message, "\"%.63s\" is not a %s", db_bare_name((*found)->name),
+                        stmt->drop_view && !stmt->drop_function && !stmt->drop_trigger && !stmt->drop_assertion ?
+                        "view" : stmt->drop_sequence ? "sequence" : "table");
+                if (record != &entry) ds_vec_pop(&db->journal, NULL);
+                return db_fail_state(db, "42809", DB_TYPE, 0, message);
+            }
+            problem = db_enum_labels(db, (*found)->name) ? "a type; use DROP TYPE" : "a domain; use DROP DOMAIN";
+        }
         else if (found && db_is_domain(*found) && stmt->kind != ST_DROP)
             problem = "a domain is not a table";
         else if (found && stmt->kind == ST_DROP && stmt->drop_assertion != db_is_assertion(*found))
@@ -7770,8 +7821,20 @@ static db_status_t written_changes(db_stmt_t *stmt)
         else if (found && db_is_function(*found) && stmt->kind != ST_DROP)
             problem = db_is_procedure(*found) ? "a procedure is not a table" : "a function is not a table";
         else if (found && stmt->drop_domain && db_domain_used(db, (*found)->name, &user, &column)) {
-            sprintf(message, "domain %.63s is used by column %.63s of table %.63s", (*found)->name, column, user);
-            problem = message;
+            /* PostgreSQL's 2BP01, the column that depends on the type
+             * its detail. */
+            char detail[320];
+            db_table_t **owner;
+            const char *owner_key;
+            owner_key = user;
+            owner = (db_table_t **)ds_rh_map_get(&db->catalog, &owner_key);
+            sprintf(message, "cannot drop type %.63s because other objects depend on it",
+                    db_bare_name((*found)->name));
+            sprintf(detail, "column %.63s of %s %.63s depends on type %.63s", column,
+                    owner && db_is_composite(*owner) ? "composite type" : "table", db_bare_name(user),
+                    db_bare_name((*found)->name));
+            if (record != &entry) ds_vec_pop(&db->journal, NULL);
+            return db_fail_detail(db, "2BP01", DB_CONSTRAINT, 0, message, detail);
         } else if (found && (*found)->sequence && (stmt->kind == ST_DROP || stmt->kind == ST_RENAME_TABLE) &&
                    db_sequence_used(db, (*found)->name, &user, &column)) {
             sprintf(message, "sequence %.63s is used by the default of column %.63s of table %.63s",

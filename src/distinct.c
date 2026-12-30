@@ -193,7 +193,7 @@ static db_status_t hash_add(db_stmt_t *s, db_aggregate_t *agg, db_distinct_run_t
     db_status_t status;
     n = run->values.size;
     need = db_is_string(value->type) ? value->u.basic.text.size : 0;
-    if (db_is_collection(value->type) ||
+    if (db_is_collection(value->type) || value->type == DB_RECORD ||
         (n + 1) * 2 * (sizeof(db_value_t) + sizeof(size_t) + 1) + run->text_bytes + need > s->sort_memory / 2) {
         status = spill_hash(s, agg, run);
         return status == DB_OK ? DB_DONE : status;

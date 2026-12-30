@@ -1261,8 +1261,9 @@ the memory budget outside an explicit transaction, the module lets the
 cache go and tries the statement once more.
 Parameters map None, bool, int (BIGINT beyond 32 bits), float, str,
 bytes, Decimal, date, time and datetime; results come back as int, bool,
-str, Decimal (DECIMAL), int (BIGINT), float (DOUBLE PRECISION), and text
-for dates, times and intervals. Errors raise `dsadb.Error` with `code`
+str, Decimal (DECIMAL), int (BIGINT), float (DOUBLE PRECISION), text
+for dates, times and intervals, a list for an array and a tuple for a
+composite value. Errors raise `dsadb.Error` with `code`
 and `status`. `memory_limit` and `sort_memory` set the budgets; a
 connection is not thread-safe. The module is optional and follows
 CPython's C dialect; the engine stays C89. Through ctypes each query paid

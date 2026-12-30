@@ -25,12 +25,14 @@ int db_can_assign_type(int source, int target)
 /* Store assignment (INSERT, UPDATE, SET, RETURN) also takes a document
  * into a string column, as its text, and a string into a JSONB column, as
  * the document it reads as: PostgreSQL's assignment casts between jsonb
- * and its json and text, json columns being strings here. Comparisons and
- * calls do not. */
+ * and its json and text, json columns being strings here. A string and a
+ * record go into each other's columns likewise (record_in, record_out).
+ * Comparisons and calls do not. */
 int db_can_store_type(int source, int target)
 {
     return db_can_assign_type(source, target) || (source == DB_JSONB && target == DB_TEXT) ||
-           (source == DB_TEXT && target == DB_JSONB);
+           (source == DB_TEXT && target == DB_JSONB) || (source == DB_TEXT && target == DB_RECORD) ||
+           (source == DB_RECORD && target == DB_TEXT);
 }
 
 /* Comparable or unifiable types: assignable one way or the other, and not
@@ -95,6 +97,7 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
     }
     if (db_is_collection(column->type) || db_is_collection(source->type))
         return db_collection_assign(db, column, source, target);
+    if (column->type == DB_RECORD || source->type == DB_RECORD) return db_record_assign(db, column, source, target);
     if (source->type == DB_JSONB && column->type == DB_TEXT) {
         /* A document into a string column: its text. */
         db_value_t text;

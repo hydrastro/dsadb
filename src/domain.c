@@ -108,10 +108,13 @@ int db_domain_used(db_t *db, const char *domain, const char **table, const char 
     db_column_t *col;
     cursor = 0;
     while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        db_table_t *fields;
         t = *(db_table_t **)entry;
-        if (t->view_text || t->sequence) continue;
-        for (i = 0; i < ds_vec_size(&t->columns); i++) {
-            col = (db_column_t *)ds_vec_at(&t->columns, i);
+        /* A table's columns, and a composite type's fields. */
+        fields = db_is_composite(t) ? db_composite_shape(db, t->name) : t;
+        if (!fields || (fields == t && (t->view_text || t->sequence))) continue;
+        for (i = 0; i < ds_vec_size(&fields->columns); i++) {
+            col = (db_column_t *)ds_vec_at(&fields->columns, i);
             if (!col->domain || strcmp(col->domain, domain)) continue;
             *table = t->name;
             *column = col->name;

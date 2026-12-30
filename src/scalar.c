@@ -150,6 +150,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     }
     if (DB_JSONB_OP(op)) return db_jsonb_type(s, ins, args, out);
     if (DB_DOC_OP(op)) return db_doc_type(s, ins, args, out);
+    if (op >= OP_RECORD && op <= OP_RECORD_NULL) return db_record_type(s, ins, args, out);
     if (DB_JSON_OP(op)) {
         for (i = 0; i < ins->index; i++) {
             actual = (int)args[i].u.basic.integer;
@@ -1427,6 +1428,19 @@ static db_status_t spread_call(db_stmt_t *stmt, const db_instruction_t *ins, con
     return status;
 }
 
+/* PostgreSQL's names of the types (regtype's output). */
+static const char *const pg_names[] = {"unknown", "integer", "boolean", "text", "bigint", "numeric", "date",
+                                       "time without time zone", "timestamp without time zone",
+                                       "double precision", "interval", "interval", "bytea",
+                                       "time with time zone", "timestamp with time zone", "jsonb", "interval",
+                                       "record"};
+
+const char *db_pg_type_text(int type)
+{
+    if (db_is_collection(type)) return "array";
+    return type >= 0 && (size_t)type < sizeof(pg_names) / sizeof(pg_names[0]) ? pg_names[type] : "unknown";
+}
+
 db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
                       const db_value_t *args, db_value_t *out)
 {
@@ -1447,6 +1461,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     if (DB_JSON_OP(op)) return db_json_function(stmt, ins, args, out);
     if (DB_DOC_OP(op)) return db_doc_function(stmt, ins, args, out);
     if (DB_JSONB_OP(op)) return db_jsonb_function(stmt, ins, args, out);
+    if (op >= OP_RECORD && op <= OP_RECORD_NULL) return db_record_function(stmt, ins, args, out);
     if (op == OP_COLLATE) {
         /* expr COLLATE name: the value under the collation. */
         *out = args[0];
@@ -1534,24 +1549,25 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     }
     if (op == OP_PG_TYPEOF) {
         /* PostgreSQL's names (regtype's output), [] for an array. */
-        static const char *const names[] = {"unknown", "integer", "boolean", "text", "bigint", "numeric", "date",
-                                            "time without time zone", "timestamp without time zone",
-                                            "double precision", "interval", "interval", "bytea",
-                                            "time with time zone", "timestamp with time zone", "jsonb",
-                                            "interval"};
         static const char *const arrays[] = {"unknown[]", "integer[]", "boolean[]", "text[]", "bigint[]",
                                              "numeric[]", "date[]", "time without time zone[]",
                                              "timestamp without time zone[]", "double precision[]", "interval[]",
                                              "interval[]", "bytea[]", "time with time zone[]",
-                                             "timestamp with time zone[]", "jsonb[]", "interval[]"};
+                                             "timestamp with time zone[]", "jsonb[]", "interval[]", "record[]"};
         int base, type;
+        if (ins->value.u.basic.text.data) {
+            /* A composite type's value: the type's name (plan.c). */
+            out->type = DB_TEXT;
+            out->u.basic.text = ins->value.u.basic.text;
+            return DB_OK;
+        }
         /* The declared type when it is known, as PostgreSQL's. */
         type = (int)ins->value.u.basic.integer;
         if (type == DB_NULL || type == DB_UNKNOWN || type < 0) type = (int)args->type;
         base = db_is_collection(type) ? db_element_type(type) : type;
-        if (base < 0 || (size_t)base >= sizeof(names) / sizeof(names[0])) base = 0;
+        if (base < 0 || (size_t)base >= sizeof(pg_names) / sizeof(pg_names[0])) base = 0;
         out->type = DB_TEXT;
-        out->u.basic.text.data = db_is_collection(type) ? arrays[base] : names[base];
+        out->u.basic.text.data = db_is_collection(type) ? arrays[base] : pg_names[base];
         /* A SMALLINT expression's, as db_check_program found it, and a
          * PostgreSQL type's kept as text. */
         if (ins->value.zone == DB_SMALL_RESULT && base == DB_INTEGER)
@@ -2065,6 +2081,11 @@ bad_boolean:
             if (db->settings[DB_SETTING_BOOLEAN_TEXT]) out->u.basic.text.data = args->u.basic.integer ? "true" : "false";
             else out->u.basic.text.data = args->u.basic.integer ? "TRUE" : "FALSE";
             out->u.basic.text.size = args->u.basic.integer ? 4 : 5;
+        } else if (args->type == DB_RECORD) {
+            /* A record as PostgreSQL writes it, (1,x). */
+            db_status_t status;
+            status = db_record_text_value(stmt, args, out);
+            if (status != DB_OK) return status;
         } else if (db_is_collection(args->type)) {
             len = db_array_pg_text(args->type, &args->u.basic.text, NULL, 0);
             copy = (char *)db_text_alloc(stmt, len + 1);

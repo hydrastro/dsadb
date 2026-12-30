@@ -32,6 +32,7 @@ typedef enum db_type {
     DB_TIME_TZ = 13, DB_TIMESTAMP_TZ = 14,     /* TIME and TIMESTAMP WITH TIME ZONE */
     DB_JSONB = 15,                             /* JSONB: a document in binary form */
     DB_INTERVAL = 16,                          /* PostgreSQL's interval: months, days, microseconds */
+    DB_RECORD = 17,                            /* A composite value: a composite type's, a row's */
     /* Collections: DB_ARRAY + t is an array of t, DB_MULTISET + t a
      * multiset of t (t is DB_NULL for an empty constructor's elements). */
     DB_ARRAY = 64, DB_MULTISET = 96
@@ -461,6 +462,17 @@ int db_collection_next(const db_text_t *view, db_type_t element_type, size_t *of
  * {{1,2},{3,4}}): at most room bytes of it into out (which may be NULL);
  * its whole length. */
 size_t db_array_pg_text(int type, const db_text_t *view, char *out, size_t room);
+/* A record's view (a vector of type DB_RECORD: a composite type's value,
+ * a row's) is an encoding of its fields: db_record_size counts them, and
+ * db_record_next reads the field at *offset (from 0) as
+ * db_collection_next reads an element, with its type in *type (that of a
+ * NULL field 0), and advances *offset; 0 after the last field. */
+size_t db_record_size(const db_text_t *view);
+int db_record_next(const db_text_t *view, size_t *offset, int *type, int *valid, long *integer, db_text_t *text,
+                   char buffer[DB_ELEMENT_BUFFER]);
+/* A record's text as PostgreSQL prints it ((1,"a b",), a NULL field
+ * empty): at most room bytes into out (which may be NULL); its length. */
+size_t db_record_pg_text(const db_text_t *view, char *out, size_t room);
 
 const db_error_t *db_last_error(const db_t *db);
 /* PostgreSQL's fields of the last error, beside its message: 'n' the

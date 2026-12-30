@@ -4017,6 +4017,60 @@ one. MySQL's column type `ENUM('a', 'b')` is a VARCHAR(63) checked to
 hold a label; its values sort as strings. tests/enums.py compares random
 types and rows with a Python model.
 
+## Composite types
+
+```sql
+CREATE TYPE pair AS (a integer, b text);
+CREATE TABLE ct (id integer PRIMARY KEY, p pair);
+INSERT INTO ct VALUES (1, ROW(1, 'x')), (2, (2, 'y')::pair), (3, '(3,"z z")');
+SELECT (p).a, (p).b FROM ct WHERE (p).a > 1;        -- 2 y, 3 z z
+SELECT (p).* FROM ct;                               -- the columns a and b
+SELECT p::text FROM ct ORDER BY ct.p;               -- (1,x) (2,y) (3,"z z")
+SELECT to_jsonb(p) FROM ct WHERE id = 1;            -- {"a": 1, "b": "x"}
+SELECT '(1,2,3)'::pair;                             -- 22P02, Too many columns.
+```
+
+PostgreSQL's composite types. A column of one holds a record of the
+type's fields. `ROW (a, b)`, a parenthesized list of two or more values
+and a record literal in quotes all go into it. Each field is converted
+as the type's column takes it. A string field is read as the column's
+type reads text, as PostgreSQL reads an unknown literal. A record
+literal is read as record_in reads it: an empty field is NULL, `""` is
+an empty string, a backslash takes the next character and a doubled
+quote stands for one quote. Records are written as record_out writes
+them, in the server's results, casts to text, COPY, dumps and the
+command line tool. The Python module returns a tuple.
+
+`(value).field` reads a field, also through nested types
+(`((s).a).x` or `(s).a.x`). In a select list, `(value).*` gives one
+column for each field. `(ROW (1, 2)).f2` reads an anonymous record's
+field.
+
+Records compare and sort field by field, as PostgreSQL compares
+composite values. Two NULL fields are equal, and a NULL field comes
+after any value. So ORDER BY, GROUP BY, DISTINCT, joins, IN, MIN and
+MAX all work on them. `value IS NULL` holds when every field is NULL,
+and `IS NOT NULL` when none is. Comparing two row constructors, as in
+`(a, b) = (c, d)`, keeps SQL's three-valued rules. `to_jsonb` and
+`row_to_json` name the fields after the type's columns. `pg_typeof`
+gives the type's name, or `record` for an anonymous one.
+
+pg_type lists the type (typtype `c`), and pg_class has its relation
+(relkind `c`), whose pg_attribute rows are the fields.
+information_schema.columns gives a column of it as `USER-DEFINED`. The
+server sends the type's oid, so a client can read the fields through
+the catalogs: psycopg's `CompositeInfo.fetch` and `register_composite`
+work. DROP TYPE refuses a type that a column or another type still
+uses (2BP01, with the column in the detail). The errors are
+PostgreSQL 17's. Live databases, snapshots and dumps keep the types,
+the columns and their values.
+
+Not yet: arrays of composite types (0A000), assigning one field
+(`UPDATE t SET p.b = ...`), a table's row as a value (`SELECT t FROM
+t`), functions that return a composite type, `ALTER TYPE ... ADD
+ATTRIBUTE`, domains over composite types and `DROP TYPE ... CASCADE`.
+tests/pg_compat.py compares the behaviour with PostgreSQL 17.
+
 ## Vectors
 
 ```sql

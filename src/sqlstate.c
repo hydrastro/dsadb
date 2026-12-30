@@ -340,6 +340,14 @@ db_status_t db_violation(db_t *db, const char *sqlstate, const char *message, co
     return DB_CONSTRAINT;
 }
 
+db_status_t db_fail_detail(db_t *db, const char *sqlstate, db_status_t code, size_t offset, const char *text,
+                           const char *detail)
+{
+    db_fail_state(db, sqlstate, code, offset, text);
+    put_field(&db->error, 'D', detail, 0);
+    return code;
+}
+
 /* A cell as PostgreSQL's output writes it, cut to room - 1 bytes. */
 static size_t cell_text(db_t *db, const db_value_t *v, char *out, size_t room)
 {
@@ -353,7 +361,13 @@ static size_t cell_text(db_t *db, const db_value_t *v, char *out, size_t room)
     case DB_INTEGER: case DB_BIGINT: case DB_DECIMAL: n = db_format_number(v, buffer); break;
     case DB_DOUBLE: n = db_format_double(v->u.real, buffer); break;
     default:
-        if (db_is_string(v->type)) {
+        if (v->type == DB_RECORD || db_is_collection(v->type) || v->type == DB_JSONB) {
+            /* As PostgreSQL's output writes it, cut to the buffer. */
+            n = v->type == DB_RECORD ? db_record_pg_text(&v->u.basic.text, buffer, sizeof(buffer) - 1) :
+                v->type == DB_JSONB ? db_jsonb_view_text(&v->u.basic.text, buffer, sizeof(buffer) - 1) :
+                db_array_pg_text((int)v->type, &v->u.basic.text, buffer, sizeof(buffer) - 1);
+            if (n > sizeof(buffer) - 1) n = sizeof(buffer) - 1;
+        } else if (db_is_string(v->type)) {
             s = v->u.basic.text.data;
             n = v->u.basic.text.size;
         } else if (db_is_any_interval(v->type)) n = db_format_interval(v, buffer);

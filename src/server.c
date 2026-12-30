@@ -1874,6 +1874,26 @@ static int value_binary(buffer_t *b, int type, long integer, const db_text_t *vi
         put_int32(b, months);
         return 1;
     }
+    case DB_RECORD: {
+        /* PostgreSQL's record_send: the count of fields, then each one's
+         * type oid and its own binary form, -1 for a NULL. */
+        size_t mark, offset;
+        int field, valid, size;
+        long value;
+        db_text_t text;
+        char buffer[DB_ELEMENT_BUFFER];
+        mark = b->used;
+        put_int32(b, 0);
+        put_int32(b, (long)db_record_size(view));
+        offset = 0;
+        while (db_record_next(view, &offset, &field, &valid, &value, &text, buffer)) {
+            put_int32(b, (long)(field == DB_RECORD ? 2249UL : type_oid(field, &size)));
+            if (!valid) put_int32(b, -1);
+            else if (!value_binary(b, field, value, &text)) return 0;
+        }
+        if (!b->failed) set_int32(b->data + mark, (unsigned long)(b->used - mark - 4));
+        return 1;
+    }
     case DB_INTERVAL_DT: {
         long days, seconds, micros;
         int negative;

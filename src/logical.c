@@ -171,6 +171,23 @@ static void put_row(buf_t *b, const db_table_t *t, const db_value_t *row)
             free(json);
             continue;
         }
+        if (row[i].type == DB_RECORD) {
+            /* A composite value as PostgreSQL's text, (a,b). */
+            char *record;
+            size_t n;
+            n = db_record_pg_text(&row[i].u.basic.text, NULL, 0);
+            record = (char *)malloc(n + 1);
+            if (!record) {
+                b->failed = 1;
+                continue;
+            }
+            (void)db_record_pg_text(&row[i].u.basic.text, record, n);
+            put8(b, 1);
+            put32(b, (unsigned long)n);
+            put(b, record, n);
+            free(record);
+            continue;
+        }
         if (db_is_collection(row[i].type)) {
             /* An array as PostgreSQL's array text, {...}. */
             char *array;

@@ -86,6 +86,9 @@ typedef struct db_jsonb_builder {
     char *data;
     size_t size, room;
     int failed, first, object;
+    /* A composite value's type, whose fields name its members (to_jsonb
+     * of a value of a composite type); NULL: f1, f2, ... */
+    const struct db_table *shape;
 } db_jsonb_builder_t;
 void db_jsonb_builder_start(db_t *db, db_jsonb_builder_t *b, int object);
 void db_jsonb_builder_add(db_jsonb_builder_t *b, const db_value_t *v);
