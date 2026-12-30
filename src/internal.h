@@ -2043,6 +2043,11 @@ typedef struct db_join {
     int unique_scanning;
     size_t written;                /* Its place in the FROM list as written, once reordered. */
     db_row_holder_t held;          /* Its table's evicted row, decoded until the next (evict.c). */
+    /* A view read through its base table (plan.c, merge_join_view): the
+     * view, each of its columns' base column, and the view's key. */
+    const struct db_table *merged_view;
+    size_t *merged_map;
+    const char *merged_key;
 } db_join_t;
 
 typedef struct db_join_computed {
@@ -3058,6 +3063,7 @@ typedef struct db_stmt_rare {
     const struct db_table *merged_view;
     size_t *merged_map;
     const char *merged_key;
+    int merged_any;                /* That, or a joined view's (db_join_t). */
 } db_stmt_rare_t;
 
 #define DB_PERIOD_INDEX(s) ((s)->rare ? (s)->rare->period_index : (db_index_t *)NULL)

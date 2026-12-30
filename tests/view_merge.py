@@ -1,14 +1,15 @@
-"""A SELECT whose only FROM item is a view of plain columns of one table
-(or of such a view) reads the base table in the view's place, as
+"""A view of plain columns of one table (or of such a view) in a SELECT's
+FROM is read through its base table, as
 PostgreSQL pulls a simple view up into its query: the base table's keys,
 indexes and order serve it, LIMIT stops its scan, and no rows are made
 first. Random views (subsets of
 columns, renamed and repeated ones, qualified stars, conditions, up to
 three levels) and queries over them (stars, whole rows, aggregates,
-GROUP BY and HAVING, DISTINCT, windows, ORDER BY with LIMIT and OFFSET)
-are compared with the same queries over derived tables of the views'
-text, which are made first; privileges stay the view's, and views of
-other shapes are made as before.
+GROUP BY and HAVING, DISTINCT, windows, ORDER BY with LIMIT and OFFSET,
+joins of every kind with the view on either side, IN and EXISTS) are
+compared with the same queries over derived tables of the views' text,
+which are made first; privileges stay the view's, and views of other
+shapes are made as before.
 
 Usage: view_merge.py MODULE"""
 import importlib.util
@@ -126,6 +127,38 @@ def query(rng, cols):
     return ("SELECT %s FROM %s%s GROUP BY %s HAVING count(*) > 1 ORDER BY 1 NULLS LAST" % (g, item, where, g)), True
 
 
+def joined_query(rng, cols):
+    """A query of {item} joined to the table u (k, t), or u to it."""
+    names = [c for c, _ in cols]
+    ints = [c for c, k in cols if k == "int"]
+    kind = rng.choice(["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "CROSS JOIN", ",", "IN", "EXISTS"])
+    first = rng.random() < 0.5
+    key = rng.choice(ints) if ints else None
+    on = ("v.%s = u.k" % key) if key else "u.k > 3"
+    if rng.random() < 0.3:
+        on += " AND u.t <> 'b'"
+    picked = ", ".join(["v." + c for c in rng.sample(names, rng.randint(1, len(names)))] + ["u.k", "u.t"])
+    where = (" WHERE " + condition(rng, cols, "v")) if rng.random() < 0.5 else ""
+    if kind in ("IN", "EXISTS"):
+        if not key:
+            return "SELECT count(*) FROM {item} v", False
+        sub = ("v.%s IN (SELECT k FROM u WHERE t <> 'c')" % key if kind == "IN" else
+               "EXISTS (SELECT 1 FROM u WHERE u.k = v.%s)" % key)
+        if rng.random() < 0.5:
+            sub = "NOT " + sub
+        return "SELECT %s FROM {item} v WHERE %s" % (", ".join("v." + c for c in names), sub), False
+    if kind == ",":
+        return "SELECT %s FROM %s WHERE %s%s" % (picked, "{item} v, u" if first else "u, {item} v", on,
+                                                  where.replace(" WHERE ", " AND ")), False
+    if kind == "CROSS JOIN":
+        item = "{item} v CROSS JOIN u" if first else "u CROSS JOIN {item} v"
+        return "SELECT %s FROM %s%s" % (picked, item, where), False
+    item = ("{item} v %s u ON %s" if first else "u %s {item} v ON %s") % (kind, on)
+    if rng.random() < 0.3:
+        return "SELECT count(*), count(u.k) FROM %s%s" % (item, where), False
+    return "SELECT %s FROM %s%s" % (picked, item, where), False
+
+
 def rows_key(rows):
     return [tuple("\x00" if v is None else str(v) for v in row) for row in rows]
 
@@ -145,6 +178,9 @@ def random_views(seed, rounds):
         values.append("(%d, %s, %s, %s, %s)" % (i, "NULL" if a is None else a, "NULL" if b is None else "'%s'" % b,
                                                 "NULL" if c is None else c, "NULL" if d is None else "DATE '%s'" % d))
     db.execute("INSERT INTO t VALUES " + ", ".join(values))
+    db.execute("CREATE TABLE u (k INTEGER, t TEXT)")
+    db.execute("INSERT INTO u VALUES " + ", ".join("(%s, '%s')" % (rng.choice(["NULL", str(rng.randint(-5, 25))]),
+                                                                    rng.choice("abc")) for i in range(40)))
     merged = 0
     for n in range(rounds):
         over = [(c, KINDS[c]) for c in ["id", "a", "b", "c", "d"]]
@@ -160,11 +196,11 @@ def random_views(seed, rounds):
             source = previous = name
             over = cols
         name = names[-1]
-        for k in range(5):
-            sql, ordered = query(rng, over)
+        for k in range(7):
+            sql, ordered = query(rng, over) if k < 5 else joined_query(rng, over)
             aliased = sql.split("{item}", 1)[1][:5]
             view_sql = sql.replace("{item}", name).replace("{name}", name)
-            if aliased[:2] == " v" or aliased.startswith(" AS w"):
+            if k >= 5 or aliased[:2] == " v" or aliased.startswith(" AS w"):
                 derived_sql = sql.replace("{item}", "(%s)" % inner).replace("{name}", name)
             else:
                 derived_sql = sql.replace("{item}", "(%s) AS %s" % (inner, name)).replace("{name}", name)
@@ -204,8 +240,16 @@ def plans():
     # Views of other shapes are made first, as before.
     db.execute("CREATE VIEW counts AS SELECT g, count(*) AS n FROM big GROUP BY g")
     db.execute("CREATE VIEW labelled AS SELECT id, upper(label) AS label FROM big WHERE id < 5")
-    for sql in ("SELECT * FROM counts", "SELECT * FROM labelled", "SELECT o.id FROM open o JOIN big b ON b.id = o.id"):
+    for sql in ("SELECT * FROM counts", "SELECT * FROM labelled",
+                "SELECT o.id FROM big b RIGHT JOIN open o ON o.id = b.id"):
         check("MATERIALIZE" in db.execute("EXPLAIN " + sql)[0][0], True, "not merged: " + sql)
+    # A joined view's key is its table's too.
+    plan = db.execute("EXPLAIN SELECT o.name FROM big b JOIN open o ON o.id = b.g WHERE b.id = 13")[0][0]
+    check("MATERIALIZE" not in plan and "JOIN USING INTEGER PRIMARY KEY" in plan, True, "a joined view: " + plan)
+    check(db.execute("SELECT o.name FROM big b JOIN open o ON o.id = b.g WHERE b.id = 13"), [("row 6",)],
+          "a joined view's row")
+    check(db.execute("SELECT count(*) FROM big b LEFT JOIN open o ON o.id = b.g WHERE b.id < 8 AND o.id IS NULL"),
+          [(2,)], "the rows a joined view's condition leaves unmatched")
     check(db.execute("SELECT * FROM labelled ORDER BY id"), [(1, "ROW 1"), (2, "ROW 2"), (3, "ROW 3"), (4, "ROW 4")],
           "a computed column")
     check(run(db, "SELECT label FROM open"), ("error", "42703"), "a base column the view leaves out")
@@ -240,7 +284,7 @@ def main():
     merged = 0
     for seed in range(1, 4):
         merged += random_views(seed, 60)
-    check(merged > 800, True, "the random views are merged: %d" % merged)
+    check(merged > 1000, True, "the random views are merged: %d" % merged)
     plans()
     privileges()
     print("view merge: %d checks passed (%d queries over merged views)" % (CHECKS[0], merged))

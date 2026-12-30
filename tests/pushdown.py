@@ -348,8 +348,9 @@ def randomized(seed):
         compare(db, rng, 'loaded', 6)
         joins(db, rng, 'loaded joins')
         keyed(db, rng, 'loaded keyed')
+        # A joined view of one table is read through it: the join probes its key.
         plan = db.execute("EXPLAIN SELECT o.id FROM item o JOIN cheap d ON d.id = o.grp WHERE o.grp = 3")[0][0]
-        check('KEY PUSHED' in plan, True, 'joined view plan')
+        check('JOIN USING INTEGER PRIMARY KEY' in plan and 'MATERIALIZE' not in plan, True, 'joined view plan')
         db.execute("BEGIN")
         db.execute("UPDATE item SET grp = 7, id = id + 1000 WHERE id % 9 = 0")
         db.execute("DELETE FROM note WHERE grp = 3")

@@ -1077,20 +1077,24 @@ which then reads only those rows by the table's key or an ordered index
 ([keys pushed into views](performance.md#keys-pushed-into-views-subqueries-and-history));
 anything else reads the view whole.
 
-A SELECT whose only FROM item is a view of plain columns of one table
-(any of them, renamed or repeated, with an optional alias and WHERE), or
-of such a view, reads the base table in the view's place, as PostgreSQL
-pulls a simple view up into its query: the view's names read its
-columns, its condition joins the WHERE, and the table's keys, indexes and
-order serve the query, so `SELECT * FROM v ORDER BY id LIMIT 3` reads
-three rows and `SELECT count(*) FROM v` counts as fast as over the table.
-Over two million rows here, `SELECT count(*) FROM v` went from 302 ms
-to 5.5 ms, and that ORDER BY with LIMIT from 324 ms to microseconds.
-`EXPLAIN` shows the table's access without `MATERIALIZE`. The user still
-needs SELECT on the view's columns it reads, and the view's owner on the
+A view of plain columns of one table (any of them, renamed or repeated,
+with an optional alias and WHERE), or of such a view, is read through
+its base table in a SELECT's FROM, as PostgreSQL pulls a simple view up
+into its query: the view's names read its columns, its condition joins
+the WHERE (or the ON of the join that reads the view, so that a LEFT
+JOIN still keeps the rows it leaves unmatched), and the table's keys,
+indexes and order serve the query, so `SELECT * FROM v ORDER BY id
+LIMIT 3` reads three rows, `SELECT count(*) FROM v` counts as fast as
+over the table, and `JOIN v ON v.id = o.uid` probes its key. Over two
+million rows here, `SELECT count(*) FROM v` went from 302 ms to 5.5 ms,
+that ORDER BY with LIMIT from 324 ms to microseconds, and a count over
+a join of 400,000 orders with such a view from 60 ms to 34 ms. `EXPLAIN`
+shows the table's access without `MATERIALIZE`. The user still needs
+SELECT on the view's columns it reads, and the view's owner on the
 table's. A view with a computed column, a join, grouping, DISTINCT or a
-subquery, a view joined to other FROM items, row-level security, and an
-incremental materialized view's query read the view whole, as before.
+subquery, one with a condition on the preserved side of a RIGHT or FULL
+JOIN, NATURAL and USING joins, row-level security, and an incremental
+materialized view's query read the view whole, as before.
 
 ### Updatable views and WITH CHECK OPTION
 
