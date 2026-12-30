@@ -12223,7 +12223,7 @@ static db_status_t start_temporal_series(db_stmt_t *s, db_series_t *g)
     if (empty) return DB_OK;
     if (v[2].type == DB_INTEGER && g->type == DB_DATE && (db_infinite(&v[0]) || db_infinite(&v[1]))) {
         /* Days by an infinite end: an interval of days. */
-        if (!v[2].u.basic.integer) return db_fail(s->db, DB_RANGE, 0, "series step cannot be zero");
+        if (!v[2].u.basic.integer) return db_fail_state(s->db, "22023", DB_RANGE, 0, "step size cannot equal zero");
         rc = db_pgi_set(s->db, 0, v[2].u.basic.integer, 0, 0, &next);
         if (rc != DB_OK) return rc;
         v[2] = next;
@@ -12234,7 +12234,7 @@ static db_status_t start_temporal_series(db_stmt_t *s, db_series_t *g)
         g->current = v[0].u.temporal.day;
         g->stop = v[1].u.temporal.day;
         g->step = v[2].u.basic.integer;
-        if (!g->step) return db_fail(s->db, DB_RANGE, 0, "series step cannot be zero");
+        if (!g->step) return db_fail_state(s->db, "22023", DB_RANGE, 0, "step size cannot equal zero");
         g->done = g->step > 0 ? g->current > g->stop : g->current < g->stop;
         g->temporal = 1;
         g->direction = 0;
@@ -12258,10 +12258,10 @@ static db_status_t start_temporal_series(db_stmt_t *s, db_series_t *g)
          * or an infinite start: the step's sign. */
         db_clear_error(s->db);
         g->direction = interval_sign(&g->interval);
-        if (!g->direction) return db_fail(s->db, DB_RANGE, 0, "series step cannot be zero");
+        if (!g->direction) return db_fail_state(s->db, "22023", DB_RANGE, 0, "step size cannot equal zero");
     } else {
         g->direction = db_compare_values(&next, &g->value);
-        if (!g->direction) return db_fail(s->db, DB_RANGE, 0, "series step cannot be zero");
+        if (!g->direction) return db_fail_state(s->db, "22023", DB_RANGE, 0, "step size cannot equal zero");
     }
     g->done = g->direction > 0 ? db_compare_values(&g->value, &g->limit) > 0 :
                                  db_compare_values(&g->value, &g->limit) < 0;
@@ -12296,7 +12296,7 @@ static db_status_t start_series(db_stmt_t *s)
         else args[i]=v.type==DB_DATE ? v.u.temporal.day : v.u.basic.integer;
     }
     g->current=args[0]; g->stop=args[1]; g->step=args[2];
-    if (!empty && !g->step) return db_fail(s->db,DB_RANGE,0,"series step cannot be zero");
+    if (!empty && !g->step) return db_fail_state(s->db, "22023", DB_RANGE, 0, "step size cannot equal zero");
     g->done=empty || (g->step>0 ? g->current>g->stop : g->current<g->stop);
     return DB_OK;
 }

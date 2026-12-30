@@ -710,7 +710,12 @@ json spellings) give a record of key and value, read whole (`(k,1)`), by
 field (`(jsonb_each(j)).key`) or as `(jsonb_each(j)).*`. The calls are read
 after the select list, so its later items take no parameters when a call
 does (0A000), nor do the FROM items then; an aggregate of a call fails as
-in PostgreSQL.
+in PostgreSQL. A lone `generate_series` with no FROM items is the series
+itself, read only as far as LIMIT asks, as PostgreSQL's ProjectSet reads
+it (`SELECT generate_series(1, 1000000000) LIMIT 3` makes three rows); a
+call may be followed by IS, IN, LIKE and the other words that go on with
+an expression (`unnest(a) IS NULL`). A zero step is PostgreSQL's 22023,
+`step size cannot equal zero`.
 
 In a grouped or windowed query (GROUP BY, HAVING, an aggregate or a
 window function in the select list) the calls expand after grouping and

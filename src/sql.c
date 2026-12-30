@@ -23250,13 +23250,29 @@ static int srf_name(const parser_t *p)
 
 /* Whether look, after a set-returning call, ends its select item: an
  * alias, the next item or the end of the list follows. */
+/* A word that goes on with an expression after a call, where an alias
+ * without AS cannot stand (PostgreSQL's labels that need AS). */
+static int continues_item(const parser_t *look)
+{
+    static const char *const words[] = {
+        "is", "isnull", "notnull", "like", "ilike", "similar", "between", "in", "not", "and", "or", "collate",
+        "at", "overlaps", "escape", "regexp", "rlike", "glob", "match", "div", "mod", "xor", "operator", "member",
+        "submultiset", "sounds"
+    };
+    size_t i;
+    if (look->token != TK_NAME || look->quoted) return 0;
+    for (i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+        if (keyword(look, words[i])) return 1;
+    return 0;
+}
+
 static int srf_alone(const parser_t *look)
 {
     return look->token == TK_COMMA || look->token == TK_END || look->token == TK_SEMI || look->token == TK_RPAREN ||
            keyword(look, "as") || keyword(look, "from") || keyword(look, "where") || keyword(look, "order") ||
            keyword(look, "limit") || keyword(look, "union") || keyword(look, "intersect") ||
            keyword(look, "except") || keyword(look, "fetch") || keyword(look, "offset") ||
-           (look->token == TK_NAME && bare_alias(look));
+           (look->token == TK_NAME && bare_alias(look) && !continues_item(look));
 }
 
 /* [information_schema.]_pg_expandarray at p: 1 with call at its "(". */
@@ -23726,7 +23742,12 @@ static void srf_from(parser_t *p, const srf_list_t *srf, int from)
         text_add(&b, p->sql + start, end - start);
         text_put(&b, ", LATERAL ");
     }
-    if (srf->count == 1) {
+    if (srf->count == 1 && srf->calls[0].kind == 2 && !from) {
+        /* GENERATE_SERIES alone: the series itself, read as LIMIT asks,
+         * as PostgreSQL's ProjectSet reads it. */
+        text_add(&b, p->sql + srf->calls[0].start, srf->calls[0].end - srf->calls[0].start);
+        text_put(&b, " AS \"dsadb srf\"(v1)");
+    } else if (srf->count == 1) {
         srf_item_text(p, &srf->calls[0], &b);
         text_put(&b, srf->kind == 9 ? " AS \"dsadb srf\"(\"dsadb x\", \"dsadb n\")" :
                  srf->calls[0].kind >= 12 ? " AS \"dsadb srf\"(v1, w1)" : " AS \"dsadb srf\"(v1)");

@@ -2945,6 +2945,23 @@ def select_list_calls(dsadb):
     case(db, "SELECT sum(unnest(a)) FROM ts", "aggregate function calls cannot contain set-returning function calls")
     case(db, "SELECT ?, generate_series(1, ?) FROM ts WHERE id = ? ORDER BY 2", [("a", 1), ("a", 2)], ["a", 2, 1])
     case(db, "SELECT generate_series(1, ?), generate_series(?, 3)", [(1, 2), (2, 3)], [2, 2])
+    # A lone generate_series is read as LIMIT asks, as PostgreSQL's
+    # ProjectSet reads it: a billion rows, or an endless series, for three.
+    case(db, "SELECT generate_series(1, 1000000000) LIMIT 3", [(1,), (2,), (3,)])
+    case(db, "SELECT generate_series(1, 1000000000) * 2 AS d LIMIT 2 OFFSET 5", [(12,), (14,)])
+    for sql in ("SET timestamptz_model = postgresql", "SET interval_model = postgresql"):
+        run(db, sql)
+    case(db, "SELECT CAST(generate_series(TIMESTAMP '2020-01-01', 'infinity'::timestamp, INTERVAL '1 year') AS TEXT) "
+             "LIMIT 2", [("2020-01-01 00:00:00",), ("2021-01-01 00:00:00",)])
+    case(db, "SELECT CAST(generate_series('-infinity'::timestamp, TIMESTAMP '2020-01-01', INTERVAL '1 day') AS TEXT) "
+             "LIMIT 2", [("-infinity",), ("-infinity",)])
+    case(db, "SELECT generate_series(1, 2) IS NULL, generate_series(1, 2) IN (2, 3), generate_series(1, 2) IS "
+             "DISTINCT FROM 1, generate_series(1, 2) IS NOT NULL",
+         [(False, False, False, True), (False, True, True, True)])
+    case(db, "SELECT unnest(ARRAY[1, NULL]) IS NULL AS b", [(False,), (True,)])
+    case(db, "SELECT generate_series(1, 10, 0)", "step size cannot equal zero")
+    case(db, "SELECT * FROM generate_series(TIMESTAMP '2020-01-01', TIMESTAMP '2020-02-01', INTERVAL '0 days')",
+         "step size cannot equal zero")
     db.close()
 
 
