@@ -631,8 +631,13 @@ A subquery in FROM that only takes plain columns of one table, with an
 optional WHERE, as a simple [view](#views) does, is not made whole: the
 query reads its table in its place, with the table's keys, indexes and
 order. Over two million rows `SELECT sum(x) FROM (SELECT x FROM big) s`
-went from 142 ms to 6.6 ms. Write `OFFSET 0` in the subquery to keep it
-whole, as in PostgreSQL.
+went from 142 ms to 6.6 ms. The subquery may read a simple view or
+another such subquery in its place, renamed by a column list or not,
+at any depth, and its WHERE may test a computed column of the one it
+reads: `FROM (SELECT x FROM (SELECT id AS x, a + 1 AS y FROM t) s WHERE
+y > 15) z` reads `t` where `a + 1 > 15`. A view whose query reads such
+a subquery is read through its table too. Write `OFFSET 0` in the
+subquery to keep it whole, as in PostgreSQL.
 
 ## Subqueries in expressions
 

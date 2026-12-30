@@ -119,6 +119,7 @@ typedef struct parser {
     int in_function;               /* Parsing an SQL-invoked function's body. */
     int probing;                   /* Looking for a built-in name: skip user functions. */
     int base_columns;              /* Columns read here belong to a view's base table. */
+    int view_merging;              /* view_shape reads a FROM subquery in FROM too (db_view_merge). */
     db_match_t *pattern;           /* Parsing MEASURES or DEFINE of this MATCH_RECOGNIZE. */
     int match_input;               /* The FROM item is the input of a MATCH_RECOGNIZE. */
     int pivot_input;               /* The FROM items are the input of a PIVOT or UNPIVOT. */
@@ -10145,8 +10146,11 @@ static int constraint_enforcement(parser_t *p)
  * level's condition, each level's condition by view (innermost first) and
  * the ones WITH CHECK OPTION requires; kind is this level's option (0
  * none, 1 LOCAL, 2 CASCADED). */
+static size_t derived_names(parser_t *p, char **names);
+
 typedef struct view_shape {
     db_view_column_t *columns;
+    size_t width;
     char *base;
     db_expr_t *where;
     db_view_check_t *conds, *checks;
@@ -15727,11 +15731,10 @@ static char *table_alias(parser_t *p);
 /* Columns at one level of an updatable view read its FROM relation: check
  * their qualifiers and drop them, and when the relation is itself a view
  * replace each by the expression that view shows. 0: not updatable. */
-static int rebase(db_expr_t *e, const char *alias, const view_shape_t *inner,
-                  const ds_vec_t *inner_columns, int subqueries, size_t depth)
+static int rebase(db_expr_t *e, const char *alias, const view_shape_t *inner, int subqueries, size_t depth)
 {
     db_expr_t *arg, *next;
-    size_t i;
+    size_t i, j;
     if (!e) return 1;
     if (depth > 4096) return 0;
     /* A subquery in the WHERE of a view over a table (E153) reads that
@@ -15746,17 +15749,20 @@ static int rebase(db_expr_t *e, const char *alias, const view_shape_t *inner,
         e->qualifier = NULL;
         if (!inner) return 1;
         if (e->op == OP_ROW_ID) return 0;
-        for (i = 0; i < ds_vec_size(inner_columns); i++)
-            if (!strcmp(((db_column_t *)ds_vec_at((ds_vec_t *)inner_columns, i))->name, e->name)) break;
-        if (i == ds_vec_size(inner_columns)) return 0;
+        for (i = 0; i < inner->width; i++)
+            if (inner->columns[i].name && !strcmp(inner->columns[i].name, e->name)) break;
+        if (i == inner->width) return 0;
+        /* A name two columns share (a FROM subquery's) is ambiguous. */
+        for (j = i + 1; j < inner->width; j++)
+            if (inner->columns[j].name && !strcmp(inner->columns[j].name, e->name)) return 0;
         next = e->next;
         *e = *inner->columns[i].expr;
         e->next = next;
         return 1;
     }
     for (arg = e->left; arg; arg = arg->next)
-        if (!rebase(arg, alias, inner, inner_columns, subqueries, depth + 1)) return 0;
-    return rebase(e->right, alias, inner, inner_columns, subqueries, depth + 1);
+        if (!rebase(arg, alias, inner, subqueries, depth + 1)) return 0;
+    return rebase(e->right, alias, inner, subqueries, depth + 1);
 }
 
 static db_expr_t *both_hold(parser_t *p, db_expr_t *a, db_expr_t *b)
@@ -15778,27 +15784,26 @@ static db_expr_t *both_hold(parser_t *p, db_expr_t *a, db_expr_t *b)
  * columns are the view's own; out receives each column's base-table
  * expression, every level's condition, and what WITH CHECK OPTION asks of
  * new rows: CASCADED all conditions below, LOCAL this one and the checks
- * below. Nested views are recorded as dependencies of the statement. */
+ * below. Nested views are recorded as dependencies of the statement.
+ * For db_view_merge (p->view_merging) the FROM item may also be a FROM
+ * subquery of the same shape, (SELECT ...) alias [(names)], read with
+ * columns NULL: its items name its columns. */
 static int view_shape(parser_t *p, const char *name, const char *text, const ds_vec_t *columns,
                       view_shape_t *out, size_t depth)
 {
     parser_t q, look;
     db_table_t **found, *from;
     const char *key, *alias;
-    char *star_qualifier;
+    char *star_qualifier, *sub, *renamed[DB_MAX_COLUMNS];
     db_info_kind_t info;
     db_scope_t scope;
     view_shape_t inner;
     db_expr_t *where, *e;
-    size_t i, width;
-    int ok, star, kind;
+    size_t i, width, level, count;
+    int ok, star, kind, nested, below;
     memset(out, 0, sizeof(*out));
     memset(&inner, 0, sizeof(inner));
     if (depth > DB_MAX_VIEW_NESTING) return 0;
-    width = ds_vec_size(columns);
-    out->columns = (db_view_column_t *)db_arena_alloc(p->stmt, (width + 1) * sizeof(*out->columns));
-    if (!out->columns) { p->status = db_alloc_error(p->stmt->db); return 0; }
-    for (i = 0; i < width; i++) out->columns[i].name = ((db_column_t *)ds_vec_at((ds_vec_t *)columns, i))->name;
     memset(&q, 0, sizeof(q));
     q.stmt = p->stmt;
     q.sql = text;
@@ -15813,7 +15818,10 @@ static int view_shape(parser_t *p, const char *name, const char *text, const ds_
     from = NULL;
     alias = NULL;
     where = NULL;
+    sub = NULL;
     kind = 0;
+    nested = 0;
+    count = 0;
     ok = take_keyword(&q, "select") && !keyword(&q, "distinct");
     if (ok) take_keyword(&q, "all");
     star = ok && q.token == TK_STAR;
@@ -15833,6 +15841,24 @@ static int view_shape(parser_t *p, const char *name, const char *text, const ds_
             }
         }
     }
+    /* The view's columns, or a nested subquery's items up to its FROM. */
+    width = 0;
+    if (columns) width = ds_vec_size(columns);
+    else if (ok && !star) {
+        for (look = q, level = 0, width = 1; look.status == DB_OK && look.token != TK_END; advance(&look)) {
+            if (look.token == TK_LPAREN) level++;
+            else if (look.token == TK_RPAREN && level) level--;
+            else if (!level && look.token == TK_COMMA) width++;
+            else if (!level && keyword(&look, "from")) break;
+        }
+        ok = look.status == DB_OK && width <= DB_MAX_COLUMNS;
+    }
+    if (ok && !star) {
+        out->columns = (db_view_column_t *)db_arena_alloc(p->stmt, (width + 1) * sizeof(*out->columns));
+        if (!out->columns) ok = 0, q.status = db_alloc_error(p->stmt->db);
+        for (i = 0; ok && columns && i < width; i++)
+            out->columns[i].name = ((db_column_t *)ds_vec_at((ds_vec_t *)columns, i))->name;
+    }
     for (i = 0; ok && !star && i < width && q.status == DB_OK; i++) {
         if (i) {
             if (q.token != TK_COMMA) { ok = 0; break; }
@@ -15840,10 +15866,42 @@ static int view_shape(parser_t *p, const char *name, const char *text, const ds_
         }
         out->columns[i].expr = expression(&q, 0);
         if (q.status != DB_OK) break;
-        if (take_keyword(&q, "as") || bare_alias(&q)) identifier(&q);
+        if (take_keyword(&q, "as") || bare_alias(&q)) {
+            if (columns) identifier(&q);
+            else out->columns[i].name = identifier(&q);
+        } else if (!columns && out->columns[i].expr && out->columns[i].expr->op == OP_COLUMN)
+            out->columns[i].name = out->columns[i].expr->name;
     }
     if (ok && q.status == DB_OK) ok = take_keyword(&q, "from");
-    if (ok && q.status == DB_OK) {
+    if (ok && q.status == DB_OK && q.token == TK_LPAREN) {
+        /* A FROM subquery's own FROM subquery, read again as one level
+         * more (db_view_merge). */
+        size_t start;
+        ok = p->view_merging;
+        if (ok) {
+            advance(&q);
+            start = q.start;
+            ok = keyword(&q, "select");
+            for (look = q, level = 0; ok && look.status == DB_OK && look.token != TK_END; advance(&look)) {
+                if (look.token == TK_LPAREN) level++;
+                else if (look.token == TK_RPAREN && !level--) break;
+            }
+            ok = ok && look.status == DB_OK && look.token == TK_RPAREN;
+            if (ok) {
+                sub = db_arena_copy(p->stmt, q.sql + start, look.start - start);
+                if (!sub) ok = 0, q.status = db_alloc_error(p->stmt->db);
+            }
+        }
+        if (ok) {
+            q = look;
+            advance(&q);
+            alias = table_alias(&q);
+            ok = alias != NULL;
+            if (ok) count = derived_names(&q, renamed);
+            nested = 1;
+        }
+        if (ok && star_qualifier && strcmp(star_qualifier, alias)) ok = 0;
+    } else if (ok && q.status == DB_OK) {
         info = INFO_NONE;
         key = relation_name(&q, &info);
         found = q.status == DB_OK && !info && key ? (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key) : NULL;
@@ -15857,7 +15915,7 @@ static int view_shape(parser_t *p, const char *name, const char *text, const ds_
         if (ok && !from->view_text) out->base = (char *)key;
     }
     if (ok && q.status == DB_OK && take_keyword(&q, "where")) where = expression(&q, 0);
-    if (ok && q.status == DB_OK && take_keyword(&q, "with")) {
+    if (ok && q.status == DB_OK && !nested && take_keyword(&q, "with")) {
         kind = take_keyword(&q, "local") ? 1 : (take_keyword(&q, "cascaded"), 2);
         expect_keyword(&q, "check");
         expect_keyword(&q, "option");
@@ -15872,7 +15930,12 @@ static int view_shape(parser_t *p, const char *name, const char *text, const ds_
         return 0;
     }
     if (!ok) return 0;
-    if (from->view_text) {
+    below = nested || from->view_text;
+    if (nested) {
+        if (!view_shape(p, NULL, sub, NULL, &inner, depth + 1) || count > inner.width) return 0;
+        for (i = 0; i < count; i++) inner.columns[i].name = renamed[i];
+        out->base = inner.base;
+    } else if (from->view_text) {
         depend(p, from);
         if (p->status != DB_OK || !view_shape(p, from->name, from->view_text, &from->columns, &inner, depth + 1))
             return 0;
@@ -15881,20 +15944,29 @@ static int view_shape(parser_t *p, const char *name, const char *text, const ds_
     if (star) {
         /* The columns statements see, in order. */
         size_t k, visible;
-        for (k = visible = 0; k < ds_vec_size(&from->columns); k++)
-            visible += !db_hidden_column((db_column_t *)ds_vec_at(&from->columns, k));
-        if (visible != width) return 0;
+        if (nested) visible = inner.width;
+        else
+            for (k = visible = 0; k < ds_vec_size(&from->columns); k++)
+                visible += !db_hidden_column((db_column_t *)ds_vec_at(&from->columns, k));
+        if (columns ? visible != width : !visible) return 0;
+        width = visible;
+        out->columns = (db_view_column_t *)db_arena_alloc(p->stmt, (width + 1) * sizeof(*out->columns));
+        if (!out->columns) { p->status = db_alloc_error(p->stmt->db); return 0; }
         for (i = k = 0; i < width; i++, k++) {
-            while (db_hidden_column((db_column_t *)ds_vec_at(&from->columns, k))) k++;
+            if (!nested)
+                while (db_hidden_column((db_column_t *)ds_vec_at(&from->columns, k))) k++;
             e = node(&q, OP_COLUMN, 0);
             if (!e) { p->status = q.status; return 0; }
-            e->name = ((db_column_t *)ds_vec_at(&from->columns, k))->name;
+            e->name = nested ? (char *)inner.columns[k].name : ((db_column_t *)ds_vec_at(&from->columns, k))->name;
+            if (!e->name) return 0;
+            out->columns[i].name = columns ? ((db_column_t *)ds_vec_at((ds_vec_t *)columns, i))->name : e->name;
             out->columns[i].expr = e;
         }
     }
+    out->width = width;
     for (i = 0; i < width; i++)
-        if (!rebase(out->columns[i].expr, alias, from->view_text ? &inner : NULL, &from->columns, 0, 0)) return 0;
-    if (!rebase(where, alias, from->view_text ? &inner : NULL, &from->columns, 1, 0)) return 0;
+        if (!rebase(out->columns[i].expr, alias, below ? &inner : NULL, 0, 0)) return 0;
+    if (!rebase(where, alias, below ? &inner : NULL, 1, 0)) return 0;
     out->where = both_hold(&q, where, inner.where);
     out->kind = kind;
     if (q.status != DB_OK) { p->status = q.status; return 0; }
@@ -15989,6 +16061,7 @@ int db_view_merge(db_stmt_t *s, const char *name, const char *text, const ds_vec
     size_t i;
     memset(&p, 0, sizeof(p));
     p.stmt = s;
+    p.view_merging = 1;
     if (!view_shape(&p, name, text, columns, &shape, 0) || p.status != DB_OK) {
         if (p.status != DB_OK) db_clear_error(s->db);
         return 0;

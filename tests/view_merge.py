@@ -209,8 +209,9 @@ def items(sql, k, inner, name):
 
 def random_derived(seed, rounds):
     """FROM subqueries of a plain shape, read through their table, against
-    the same subqueries made first (OFFSET 0): one level over the table, a
-    view's or an aliased one's columns, renamed by a column list."""
+    the same subqueries made first (OFFSET 0 at every level): up to three
+    levels over the table or a view, a level's columns renamed (all or
+    the first few) by the column list of the level that reads it."""
     rng = random.Random(seed)
     db = tables(rng)
     merged = 0
@@ -221,22 +222,33 @@ def random_derived(seed, rounds):
             text, over = view_text(rng, over)
             db.execute("CREATE VIEW w%d AS %s" % (n, text.format(src="t")))
             source = "w%d" % n
-        text, cols = view_text(rng, over)
-        inner = text.format(src=source)
-        if rng.random() < 0.3:
-            renamed = [("r%d_%s" % (i, c), kind) for i, (c, kind) in enumerate(cols)]
-            name = "dq(%s)" % ", ".join(c for c, _ in renamed)
-            cols = renamed
-        else:
-            name = "dq"
+        inner = whole = None
+        names = ""
+        for level in range(rng.randint(1, 3)):
+            text, cols = view_text(rng, over)
+            if inner is None:
+                inner = whole = text.format(src=source)
+            elif " AS q" in text:
+                text = text.replace(" AS q", " AS q" + names)
+                inner, whole = text.format(src="(%s)" % inner), text.format(src="(%s)" % whole)
+            else:
+                item = " AS p%d%s" % (level, names)
+                inner, whole = text.format(src="(%s)%s" % (inner, item)), text.format(src="(%s)%s" % (whole, item))
+            whole += " OFFSET 0"
+            over, names = cols, ""
+            if rng.random() < 0.3:
+                # The reader's column list renames this level's first columns.
+                k = rng.randint(1, len(cols))
+                over = [("r%d_%d" % (level, i), kind) for i, (c, kind) in enumerate(cols[:k])] + cols[k:]
+                names = "(%s)" % ", ".join(c for c, _ in over[:k])
         for k in range(7):
-            sql, ordered = query(rng, cols) if k < 5 else joined_query(rng, cols)
-            if name != "dq":
+            sql, ordered = query(rng, over) if k < 5 else joined_query(rng, over)
+            if names:
                 # A column list renames the item: name it there.
-                sql = sql.replace("{item} AS w", "{item} AS w" + name[2:]).replace("{item} v", "{item} v" + name[2:])
+                sql = sql.replace("{item} AS w", "{item} AS w" + names).replace("{item} v", "{item} v" + names)
                 if "{item} v" not in sql and "{item} AS w" not in sql:
-                    sql = sql.replace("{item}", "{item} AS " + name)
-            merged += compare(db, sql, ordered, items(sql, k, inner, "dq"), items(sql, k, inner + " OFFSET 0", "dq"))
+                    sql = sql.replace("{item}", "{item} AS dq" + names)
+            merged += compare(db, sql, ordered, items(sql, k, inner, "dq"), items(sql, k, whole, "dq"))
         if source != "t":
             db.execute("DROP VIEW %s" % source)
     db.close()
@@ -310,6 +322,21 @@ def plans():
           "OFFSET 0 keeps a derived table whole")
     check(run(db, "SELECT x.g FROM (SELECT id FROM big) x"), ("error", "42703"),
           "a column the derived table leaves out")
+    # Nested FROM subqueries, renamed or not, and views over them.
+    sql = "SELECT k, j FROM (SELECT * FROM (SELECT id, g FROM big) p(i, j)) q(k) WHERE k = 12"
+    check(db.execute("EXPLAIN " + sql)[0][0], "SEARCH USING INTEGER PRIMARY KEY", "nested FROM subqueries")
+    check(db.execute(sql), [(12, 5)], "a nested FROM subquery's row")
+    sql = "SELECT x FROM (SELECT id AS x, g + 1 AS y FROM big WHERE id < 20) s WHERE y = 3"
+    check("MATERIALIZE" not in db.execute("EXPLAIN SELECT * FROM (%s) z" % sql)[0][0], True,
+          "a computed column only the reader's condition tests")
+    check(db.execute("SELECT * FROM (%s) z ORDER BY 1" % sql), [(2,), (9,), (16,)], "rows by a computed column")
+    check(run(db, "SELECT z.id FROM (SELECT * FROM (SELECT id, g AS id FROM big) s) z"), ("error", "42702"),
+          "a name two columns share")
+    db.execute("CREATE VIEW nested AS SELECT x, y FROM (SELECT id AS x, g AS y FROM big WHERE id > 1) s WHERE y < 3")
+    check(db.execute("EXPLAIN SELECT * FROM nested WHERE x = 8")[0][0], "SEARCH USING INTEGER PRIMARY KEY",
+          "a view over a FROM subquery")
+    check(db.execute("SELECT * FROM nested WHERE x IN (7, 8, 9)"), [(7, 0), (8, 1), (9, 2)], "its rows")
+    check(run(db, "UPDATE nested SET y = 0"), ("error", "42000"), "and it is not updatable")
     # A WITH query named as a table or view reads its own rows.
     check(db.execute("WITH big AS (SELECT 7 AS id) SELECT * FROM (SELECT id FROM big) s"), [(7,)],
           "a WITH query in a FROM subquery")

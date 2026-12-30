@@ -8215,14 +8215,13 @@ void db_series_settle(db_stmt_t *s)
 }
 
 
-/* Whether d is a view (or, first, a FROM subquery) whose query reads a
- * table, or a view of the same kind (merged into that query or not), and
- * nothing else: no subquery, no row security's derived table. */
+/* Whether d is a view or a FROM subquery whose query reads a table, or
+ * a view or FROM subquery of the same kind (merged into that query or
+ * not), and nothing else: no subquery, no row security's derived table. */
 static int plain_view_chain(const db_derived_t *d, size_t depth)
 {
     const db_derived_t *x;
-    if (depth > 32 || !(d->view_key || (!depth && d->from_text)) || !d->query || d->query->kind != ST_SELECT)
-        return 0;
+    if (depth > 32 || !(d->view_key || d->from_text) || !d->query || d->query->kind != ST_SELECT) return 0;
     for (x = d->query->sources; x; x = x->next)
         if ((!x->merged && x != d->query->left_derived) || !plain_view_chain(x, depth + 1)) return 0;
     return 1;
