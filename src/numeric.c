@@ -586,10 +586,47 @@ static int align_scales(magnitude_t *a, int sa, magnitude_t *b, int sb)
     shift(b, sa-sb); return sa;
 }
 
+/* An exact value's magnitude as a word, when it is at most a tenth of the
+ * largest word, with its sign and scale as unpack reads them: 0 for a
+ * larger one, or with words of fewer than 64 bits. */
+static int small_magnitude(const db_value_t *v, unsigned long *m, int *negative, int *scale)
+{
+    unsigned long n;
+    int i;
+    if (sizeof(unsigned long) < 8) return 0;
+    if (v->type == DB_INTEGER) {
+        *negative = v->u.basic.integer < 0;
+        n = (unsigned long)v->u.basic.integer;
+        *m = *negative ? 0UL - n : n;
+        *scale = 0;
+        return *m <= ULONG_MAX / 10UL;
+    }
+    i = top_pair(v);
+    /* Up to nine pairs: below 10^18. */
+    if (i >= 9) return 0;
+    for (n = 0; i >= 0; i--) n = n * 100UL + v->u.num.pair[i];
+    *m = n;
+    *negative = v->u.num.negative;
+    *scale = v->u.num.scale;
+    return 1;
+}
+
 int db_numeric_compare(const db_value_t *x, const db_value_t *y)
 {
     magnitude_t a,b;
     int na,nb,sa,sb,cmp;
+    unsigned long p, q;
+    if ((x->type == DB_INTEGER || x->type == DB_BIGINT || x->type == DB_DECIMAL) &&
+        (y->type == DB_INTEGER || y->type == DB_BIGINT || y->type == DB_DECIMAL) &&
+        small_magnitude(x, &p, &na, &sa) && small_magnitude(y, &q, &nb, &sb)) {
+        if (na != nb) return na ? -1 : 1;
+        /* The smaller scale's magnitude times ten until the scales meet,
+         * or until it is the larger: both stay below the largest word. */
+        while (sa < sb && p <= q) { p *= 10UL; sa++; }
+        while (sb < sa && q <= p) { q *= 10UL; sb++; }
+        cmp = (p > q) - (p < q);
+        return na ? -cmp : cmp;
+    }
     unpack(x,&a,&na,&sa); unpack(y,&b,&nb,&sb);
     if (na != nb) return na ? -1 : 1;
     align_scales(&a,sa,&b,sb);

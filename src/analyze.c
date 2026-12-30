@@ -54,6 +54,8 @@
 #define COST_PAIR 0.5
 #define COST_ROW 0.05
 #define COST_FETCH 1.0                 /* A row a probe reads past the first, as a scan's row. */
+#define COST_SEEK 0.5                  /* A comparison of a search through an ordered index. */
+#define MAX_KEYS 16
 
 /* ---- statistics -------------------------------------------------------- */
 
@@ -1109,17 +1111,103 @@ static double card(const reorder_t *r, unsigned long mask)
     return rows;
 }
 
-/* Joining item j to the tables of prefix (rows of them): a probe of its
- * key, a hash table built on its column, or a scan for each row. A probe
- * reads the rows of its key, its own conditions read after: so many per
- * row before as the column has rows to a value. */
-static double step_cost(const reorder_t *r, unsigned long prefix, double rows, size_t j)
+/* Whether each of columns[0..count) is one of keys[0..n). */
+static int covered(const size_t *columns, size_t count, const size_t *keys, size_t n)
+{
+    size_t i, k;
+    for (i = 0; i < count; i++) {
+        for (k = 0; k < n && keys[k] != columns[i]; k++) continue;
+        if (k == n) return 0;
+    }
+    return 1;
+}
+
+/* The rows of it a value of columns[0..count) holds: at most the fewest
+ * of any one of them. */
+static double rows_of_value(const item_t *it, const size_t *columns, size_t count)
 {
     size_t i;
-    int keyed, indexed;
-    double fanout, each;
-    keyed = indexed = 0;
-    fanout = -1;
+    double least, each;
+    least = it->rows;
+    for (i = 0; i < count; i++) {
+        each = it->rows / distinct_of(it, columns[i]);
+        if (each < least) least = each;
+    }
+    return least < 1 ? 1 : least;
+}
+
+/* A probe of it by the columns keys[0..n), which the conditions equate
+ * with the tables before it, as plan.c chooses one: a unique key they
+ * cover reads one row; a btree or hash index they cover, the rows of a
+ * value through its chains; else a composite key's companion or an index
+ * of more columns led by one of them, whose ordered pairs a search finds
+ * first. *fanout: the rows it reads; *seek: the comparisons it searches
+ * through. 0 when no index serves. */
+static int probe_of(const item_t *it, const size_t *keys, size_t n, double *fanout, double *seek)
+{
+    const db_table_t *t;
+    size_t i, m;
+    double each;
+    int found;
+    t = it->table;
+    *seek = 0;
+    for (i = 0; i < n; i++)
+        if (t->primary == keys[i]) {
+            *fanout = 1;
+            return 1;
+        }
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->uniques); i++) {
+        const db_unique_t *u;
+        u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        if (!u->overlaps && covered(u->columns, u->count, keys, n)) {
+            *fanout = 1;
+            return 1;
+        }
+    }
+    found = 0;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->indexes); i++) {
+        const db_index_t *x;
+        x = *(db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i);
+        if (!x->count || (x->options.method != DB_METHOD_BTREE && x->options.method != DB_METHOD_HASH) ||
+            !covered(x->columns, x->count, keys, n))
+            continue;
+        each = rows_of_value(it, x->columns, x->count);
+        if (!found || each < *fanout) *fanout = each;
+        found = 1;
+    }
+    if (found) return 1;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->indexes); i++) {
+        const db_index_t *x;
+        x = *(db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i);
+        if (x->options.method != DB_METHOD_BTREE) continue;
+        for (m = 0; m < x->count && covered(x->columns + m, 1, keys, n); m++) continue;
+        if (!m) continue;
+        each = rows_of_value(it, x->columns, m);
+        if (!found || each < *fanout) *fanout = each;
+        found = 1;
+    }
+    for (i = 0; !t->disk && i < ds_vec_size((ds_vec_t *)&t->uniques); i++) {
+        const db_unique_t *u;
+        u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        if (u->overlaps || u->count < 2) continue;
+        for (m = 0; m < u->count && covered(u->columns + m, 1, keys, n); m++) continue;
+        if (!m) continue;
+        each = rows_of_value(it, u->columns, m);
+        if (!found || each < *fanout) *fanout = each;
+        found = 1;
+    }
+    if (found && it->rows > 2) *seek = log(it->rows) / log(2.0);
+    return found;
+}
+
+/* Joining item j to the tables of prefix (rows of them): a probe of its
+ * key, a hash table built on its column, or a scan for each row. A probe
+ * finds the rows of its key (probe_of), its own conditions read after. */
+static double step_cost(const reorder_t *r, unsigned long prefix, double rows, size_t j)
+{
+    size_t i, n, keys[MAX_KEYS];
+    double fanout, seek;
+    n = 0;
     for (i = 0; i < r->count; i++) {
         const conjunct_t *c;
         size_t column;
@@ -1129,15 +1217,11 @@ static double step_cost(const reorder_t *r, unsigned long prefix, double rows, s
         if (c->left_item == j) column = c->left_column;
         else if (c->right_column != DB_NONE) column = c->right_column;
         else continue;
-        keyed = 1;
-        if (indexed_column(r->items[j].table, column)) {
-            indexed = 1;
-            each = r->items[j].rows / distinct_of(&r->items[j], column);
-            if (fanout < 0 || each < fanout) fanout = each;
-        }
+        if (n < MAX_KEYS) keys[n++] = column;
     }
-    if (indexed) return rows * (COST_PROBE + (fanout > 1 ? fanout - 1 : 0) * COST_FETCH);
-    if (keyed) return r->items[j].rows * COST_BUILD + rows * COST_PROBE;
+    if (n && probe_of(&r->items[j], keys, n, &fanout, &seek))
+        return rows * (COST_PROBE + seek * COST_SEEK + (fanout > 1 ? fanout - 1 : 0) * COST_FETCH);
+    if (n) return r->items[j].rows * COST_BUILD + rows * COST_PROBE;
     return rows * r->items[j].rows * COST_PAIR + r->items[j].rows;
 }
 

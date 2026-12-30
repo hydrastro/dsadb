@@ -422,7 +422,15 @@ memory), the selectivity of its own conditions (most common values and the
 histogram, else PostgreSQL's defaults) and, for each equality between two
 tables, 1 / the larger number of distinct values. A probe counts the rows
 of its key it reads (the table's rows over the column's distinct values),
-since the table's own conditions read them after: joining 2,000 parts
+none past one through a unique key its columns cover, and the search
+before them through an ordered index (a composite key's companion, or an
+index of more columns than the probe has): log2 of the rows, a comparison
+each worth half a scanned row. Q12 joined 15,000 orders to their lines
+through the lines' composite key, a search for each order; it now reads
+the lines first, keeps the few hundred its dates and modes pass, and
+finds each one's order by its primary key (17 ms to 9 ms, PostgreSQL 10
+ms).
+The table's own conditions read the probed rows after: joining 2,000 parts
 first to 60,000 order lines by an index on the part, where a range of
 ship dates keeps one line in 80, reads every line and lost to reading
 the lines first (25 ms to 11 ms). A dynamic program over
@@ -1071,6 +1079,24 @@ EXISTS above runs only for the rows of that day (3.7 ms to 0.04 ms).
 tests/scans.py compares random predicates, joins, aggregates and
 subqueries over tables with NULLs, deleted and updated rows and INTEGER
 extremes with SQLite.
+
+The comparisons WHERE decides itself, without the expression
+interpreter, cover every kind of value that orders plainly: integers,
+BIGINT, DECIMAL and DOUBLE PRECISION beside one another, DATE and
+TIMESTAMP beside each other, TIMESTAMP WITH TIME ZONE beside its own
+type, booleans and strings, against literals, parameters or other
+columns, under AND, OR, NOT and BETWEEN [SYMMETRIC]. A date or a decimal
+used to send the whole predicate to the interpreter for every row: Q6 of
+`bench/decision.py` (a year of ship dates, a range of discounts and a
+quantity over 60,000 order lines) read 3,770 instructions a row, and now
+reads 440, 22 ms to 4 ms (PostgreSQL 6.5 ms). DECIMAL values of up to 18
+digits compare as machine words, their scales aligned, rather than as
+decimal digits. A datetime beside one WITH TIME ZONE still goes to the
+interpreter, which reads it in the session's time zone first.
+`tests/fast_comparisons.py` counts the rows random predicates pass in
+WHERE and the rows a CASE of the select list (the interpreter) finds
+true, and compares exact numbers of up to 30 digits and mixed scales
+with Python's decimal.
 
 ## Period indexes: valid at a time, overlapping a range
 

@@ -868,9 +868,13 @@ static void make_probe(const struct db_index_order *o, const db_value_t *bounds,
 /* The position of the first non-NULL value: NULLs sort first. */
 size_t db_index_order_values(const db_index_t *ix)
 {
-    order_room_t probe;
+    order_room_t probe, room;
+    const order_pair_t *first;
     db_value_t null;
     if (!ix->order) return 0;
+    /* Most columns hold no NULL: then none sorts before the first pair. */
+    first = view_peek(ix->order, 0, &room);
+    if (!first || pair_key(first, 0)->type != DB_NULL) return 0;
     db_value_clear(&null);
     make_probe(ix->order, &null, 1, 1, &probe.pair);
     return view_rank(ix->order, &probe.pair);

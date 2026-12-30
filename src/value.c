@@ -1452,6 +1452,17 @@ int db_compare_values(const db_value_t *a, const db_value_t *b)
     return (left > right) - (left < right);
 }
 
+/* Datetimes by their instant: day, second, microsecond. */
+static int temporal_order(const db_value_t *a, const db_value_t *b)
+{
+    if (a->u.temporal.day != b->u.temporal.day)
+        return a->u.temporal.day < b->u.temporal.day ? -1 : 1;
+    if (a->u.temporal.second != b->u.temporal.second)
+        return a->u.temporal.second < b->u.temporal.second ? -1 : 1;
+    return (a->u.temporal.microsecond > b->u.temporal.microsecond) -
+           (a->u.temporal.microsecond < b->u.temporal.microsecond);
+}
+
 int db_compare_mixed(const db_value_t *a, const db_value_t *b)
 {
     size_t length, left, right;
@@ -1509,14 +1520,7 @@ int db_compare_mixed(const db_value_t *a, const db_value_t *b)
         db_jsonb_of(b, &y);
         return db_jsonb_compare(&x, &y);
     }
-    if (db_is_temporal(a->type)) {
-        if (a->u.temporal.day != b->u.temporal.day)
-            return a->u.temporal.day < b->u.temporal.day ? -1 : 1;
-        if (a->u.temporal.second != b->u.temporal.second)
-            return a->u.temporal.second < b->u.temporal.second ? -1 : 1;
-        return (a->u.temporal.microsecond > b->u.temporal.microsecond) -
-               (a->u.temporal.microsecond < b->u.temporal.microsecond);
-    }
+    if (db_is_temporal(a->type)) return temporal_order(a, b);
     if (!db_is_string(a->type))
         return (a->u.basic.integer > b->u.basic.integer) - (a->u.basic.integer < b->u.basic.integer);
     left = db_text_key_size(a);
@@ -2065,7 +2069,8 @@ static const db_value_t *fast_value(db_stmt_t *s, const db_parameter_t *params,
 }
 
 /* A comparison: 1 TRUE, 0 FALSE, 2 UNKNOWN, -1 when the operands are not
- * two INTEGERs or two strings of one type and the interpreter must decide. */
+ * numbers, strings, datetimes or booleans of one kind and the interpreter
+ * must decide. */
 #define FAST_VALUE(s, params, ins, row) \
     ((ins)->op == OP_COLUMN ? (row) + (ins)->index : (ins)->op == OP_LITERAL ? &(ins)->value : \
      (ins)->op == OP_PARAM ? &(params)[(ins)->index].value : fast_value(s, params, ins, row))
@@ -2286,6 +2291,37 @@ static int fast_term(db_stmt_t *s, const db_parameter_t *params, const db_instru
             }
             return t->op == OP_EQ ? (int)x : !x;
         }
+    } else if ((a->type == DB_DATE || a->type == DB_TIMESTAMP || a->type == DB_DECIMAL) &&
+               ((t->op >= OP_EQ && t->op <= OP_GE) || t->op == OP_BETWEEN)) {
+        /* A date or timestamp beside either, an exact number beside an
+         * exact number or an INTEGER: as db_compare_values compares them. */
+#define SAME_ORDER(a, b) ((a)->type == DB_DECIMAL ? (b)->type == DB_DECIMAL || (b)->type == DB_INTEGER : \
+                          (b)->type == DB_DATE || (b)->type == DB_TIMESTAMP)
+        int cmp;
+        ib = code + t->operand[1];
+        b = FAST_VALUE(s, params, ib, row);
+        if (SAME_ORDER(a, b)) {
+            cmp = a->type == DB_DECIMAL ? db_numeric_compare(a, b) : temporal_order(a, b);
+            switch (t->op) {
+            case OP_EQ: return cmp == 0;
+            case OP_NE: return cmp != 0;
+            case OP_LT: return cmp < 0;
+            case OP_LE: return cmp <= 0;
+            case OP_GT: return cmp > 0;
+            case OP_GE: return cmp >= 0;
+            default: {
+                const db_value_t *c;
+                /* Below the lower bound: FALSE, whatever the upper. */
+                if (cmp < 0) return 0;
+                ib = code + t->operand[2];
+                c = FAST_VALUE(s, params, ib, row);
+                if (c->type == DB_NULL) return 2;
+                if (SAME_ORDER(a, c))
+                    return (a->type == DB_DECIMAL ? db_numeric_compare(a, c) : temporal_order(a, c)) <= 0;
+            }
+            }
+        }
+#undef SAME_ORDER
     }
     return db_fast_term_rest(s, params, code, t, row, a);
 }
@@ -2305,11 +2341,106 @@ static int fast_like(const db_value_t *a, const db_value_t *b)
                       b->u.basic.text.data, b->u.basic.text.size);
 }
 
+/* The kinds of values fast_order compares by db_compare_values, as the
+ * interpreter compares them: numbers (1), datetimes (2) and booleans (3),
+ * 0 for the others. */
+static int order_kind(int type)
+{
+    if (type == DB_INTEGER || type == DB_BIGINT || type == DB_DECIMAL || type == DB_DOUBLE) return 1;
+    if (db_is_temporal(type)) return 2;
+    return type == DB_BOOLEAN ? 3 : 0;
+}
+
+/* a op b, or a BETWEEN b AND c, of values none NULL (c is b for the
+ * others, and for BETWEEN with one column for both bounds): 1 TRUE, 0
+ * FALSE, -1 for the interpreter to decide. */
+static int fast_order(int op, const db_value_t *a, const db_value_t *b, const db_value_t *c)
+{
+    long x, lo, hi;
+#define AS_LONG(v, out) ((v)->type == DB_INTEGER ? (*(out) = (v)->u.basic.integer, 1) : exact_long(v, out))
+    if ((a->type == DB_BIGINT || b->type == DB_BIGINT || c->type == DB_BIGINT) &&
+        AS_LONG(a, &x) && AS_LONG(b, &lo) && (c == b ? (hi = lo, 1) : AS_LONG(c, &hi))) {
+#undef AS_LONG
+        /* BIGINTs that fit a long (ROW_NUMBER, COUNT) compare as
+         * db_compare_values compares them. */
+        switch (op) {
+        case OP_EQ: return x == lo;
+        case OP_NE: return x != lo;
+        case OP_LT: return x < lo;
+        case OP_LE: return x <= lo;
+        case OP_GT: return x > lo;
+        case OP_GE: return x >= lo;
+        case OP_BETWEEN_SYMMETRIC:
+            if (lo > hi) { long swap; swap = lo; lo = hi; hi = swap; }
+            return x >= lo && x <= hi;
+        case OP_BETWEEN: return x >= lo && x <= hi;
+        default: return -1;
+        }
+    }
+    if (a->type != DB_INTEGER || b->type != DB_INTEGER || c->type != DB_INTEGER) {
+        int kind;
+        /* Strings, numbers, datetimes and booleans compare as the
+         * interpreter compares them; a datetime beside one WITH TIME ZONE
+         * is read in the session's zone first, by the interpreter. */
+        kind = a->type == DB_TEXT && b->type == DB_TEXT && c->type == DB_TEXT ? 4 : order_kind(a->type);
+        if (kind == 4) {
+            if ((op == OP_EQ || op == OP_NE) && !a->u.basic.integer && !b->u.basic.integer &&
+                !(a->zone | b->zone)) {
+                /* Unpadded strings are equal when their bytes are. */
+                x = a->u.basic.text.size == b->u.basic.text.size &&
+                    (!a->u.basic.text.size ||
+                     !memcmp(a->u.basic.text.data, b->u.basic.text.data, a->u.basic.text.size));
+                return op == OP_EQ ? (int)x : !x;
+            }
+        } else if (!kind || order_kind(b->type) != kind || order_kind(c->type) != kind ||
+                   (kind == 2 && (a->type != b->type || a->type != c->type) &&
+                    (db_zone_mixed(a->type, b->type) || db_zone_mixed(a->type, c->type) ||
+                     db_zone_mixed(b->type, c->type))))
+            return -1;
+        if (kind == 2) {
+            x = temporal_order(a, b);
+            hi = c == b ? x : temporal_order(a, c);
+            lo = op == OP_BETWEEN_SYMMETRIC ? temporal_order(b, c) : 0;
+        } else {
+            x = db_compare_values(a, b);
+            hi = c == b ? x : db_compare_values(a, c);
+            lo = op == OP_BETWEEN_SYMMETRIC ? db_compare_values(b, c) : 0;
+        }
+        if (lo > 0) {
+            long swap;
+            swap = x; x = hi; hi = swap;
+        }
+        switch (op) {
+        case OP_EQ: return x == 0;
+        case OP_NE: return x != 0;
+        case OP_LT: return x < 0;
+        case OP_LE: return x <= 0;
+        case OP_GT: return x > 0;
+        case OP_GE: return x >= 0;
+        default: return x >= 0 && hi <= 0;
+        }
+    }
+    x = a->u.basic.integer;
+    lo = b->u.basic.integer;
+    hi = c->u.basic.integer;
+    switch (op) {
+    case OP_EQ: return x == lo;
+    case OP_NE: return x != lo;
+    case OP_LT: return x < lo;
+    case OP_LE: return x <= lo;
+    case OP_GT: return x > lo;
+    case OP_GE: return x >= lo;
+    case OP_BETWEEN_SYMMETRIC:
+        if (lo > hi) { long swap; swap = lo; lo = hi; hi = swap; }
+        return x >= lo && x <= hi;
+    default: return x >= lo && x <= hi;
+    }
+}
+
 int db_fast_term_rest(db_stmt_t *s, const db_parameter_t *params, const db_instruction_t *code,
                       const db_fast_term_t *t, const db_value_t *row, const db_value_t *a)
 {
     const db_value_t *b, *c;
-    long x, lo, hi;
     if (t->op == OP_IS_NULL) return a->type == DB_NULL;
     if (t->op == OP_LIKE) {
         if (t->like_shape) {
@@ -2337,69 +2468,15 @@ int db_fast_term_rest(db_stmt_t *s, const db_parameter_t *params, const db_instr
     b = fast_value(s, params, code + t->operand[1], row);
     c = t->op == OP_BETWEEN || t->op == OP_BETWEEN_SYMMETRIC ?
         fast_value(s, params, code + t->operand[2], row) : b;
-    if (a->type == DB_NULL || b->type == DB_NULL || c->type == DB_NULL) return 2;
-#define AS_LONG(v, out) ((v)->type == DB_INTEGER ? (*(out) = (v)->u.basic.integer, 1) : exact_long(v, out))
-    if ((a->type == DB_BIGINT || b->type == DB_BIGINT || c->type == DB_BIGINT) &&
-        AS_LONG(a, &x) && AS_LONG(b, &lo) && (c == b ? (hi = lo, 1) : AS_LONG(c, &hi))) {
-#undef AS_LONG
-        /* BIGINTs that fit a long (ROW_NUMBER, COUNT) compare as
-         * db_compare_values compares them. */
-        switch (t->op) {
-        case OP_EQ: return x == lo;
-        case OP_NE: return x != lo;
-        case OP_LT: return x < lo;
-        case OP_LE: return x <= lo;
-        case OP_GT: return x > lo;
-        case OP_GE: return x >= lo;
-        case OP_BETWEEN_SYMMETRIC:
-            if (lo > hi) { long swap; swap = lo; lo = hi; hi = swap; }
-            return x >= lo && x <= hi;
-        case OP_BETWEEN: return x >= lo && x <= hi;
-        default: return -1;
-        }
+    if (a->type == DB_NULL || b->type == DB_NULL || c->type == DB_NULL) {
+        int x;
+        /* x BETWEEN y AND z is x >= y AND x <= z: FALSE when the bound
+         * that is not NULL fails already. SYMMETRIC's is NULL. */
+        if (t->op != OP_BETWEEN || a->type == DB_NULL || (b->type == DB_NULL && c->type == DB_NULL)) return 2;
+        x = b->type == DB_NULL ? fast_order(OP_LE, a, c, c) : fast_order(OP_GE, a, b, b);
+        return x < 0 ? -1 : x ? 2 : 0;
     }
-    if (a->type != DB_INTEGER || b->type != DB_INTEGER || c->type != DB_INTEGER) {
-        /* Strings compare as the interpreter compares them. */
-        if (a->type != DB_TEXT || b->type != DB_TEXT || c->type != DB_TEXT) return -1;
-        if ((t->op == OP_EQ || t->op == OP_NE) && !a->u.basic.integer && !b->u.basic.integer &&
-            !(a->zone | b->zone)) {
-            /* Unpadded strings are equal when their bytes are. */
-            x = a->u.basic.text.size == b->u.basic.text.size &&
-                (!a->u.basic.text.size || !memcmp(a->u.basic.text.data, b->u.basic.text.data, a->u.basic.text.size));
-            return t->op == OP_EQ ? (int)x : !x;
-        }
-        x = db_compare_values(a, b);
-        lo = 0;
-        hi = c == b ? 0 : db_compare_values(a, c);
-        if (t->op == OP_BETWEEN_SYMMETRIC && db_compare_values(b, c) > 0) {
-            long swap;
-            swap = x; x = hi; hi = swap;
-        }
-        switch (t->op) {
-        case OP_EQ: return x == 0;
-        case OP_NE: return x != 0;
-        case OP_LT: return x < 0;
-        case OP_LE: return x <= 0;
-        case OP_GT: return x > 0;
-        case OP_GE: return x >= 0;
-        default: return x >= 0 && hi <= 0;
-        }
-    }
-    x = a->u.basic.integer;
-    lo = b->u.basic.integer;
-    hi = c->u.basic.integer;
-    switch (t->op) {
-    case OP_EQ: return x == lo;
-    case OP_NE: return x != lo;
-    case OP_LT: return x < lo;
-    case OP_LE: return x <= lo;
-    case OP_GT: return x > lo;
-    case OP_GE: return x >= lo;
-    case OP_BETWEEN_SYMMETRIC:
-        if (lo > hi) { long swap; swap = lo; lo = hi; hi = swap; }
-        return x >= lo && x <= hi;
-    default: return x >= lo && x <= hi;
-    }
+    return fast_order(t->op, a, b, c);
 }
 
 /* Three-valued logic over the terms, AND and OR stopping at a deciding
