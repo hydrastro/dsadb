@@ -2817,6 +2817,25 @@ static size_t filter_stage(db_stmt_t *s, const db_expr_t *expr)
         while (i && expr->index < ((db_join_t *)ds_vec_at(&s->joins, i-1))->start) i--;
         return i;
     }
+    /* IN of an uncorrelated query: its rows are made once, and finding a
+     * value among them fails on nothing. */
+    if (op == OP_SUBQUERY) {
+        const db_derived_t *d;
+        d = expr->value.u.query;
+        if (!d || d->kind != SOURCE_ANY || d->comparison != OP_EQ || d->correlated || d->row_width ||
+            !expr->left || expr->left->next)
+            return DB_NONE;
+        return filter_stage(s, expr->left);
+    }
+    /* LIKE with a literal pattern without ESCAPE, and no backslash in it
+     * to escape: nothing it could fail on. */
+    if ((op == OP_LIKE || op == OP_ILIKE) && expr->left && expr->left->next && !expr->left->next->next) {
+        arg = expr->left->next;
+        if (arg->op != OP_LITERAL || arg->value.type != DB_TEXT ||
+            (arg->value.u.basic.text.size && memchr(arg->value.u.basic.text.data, '\\', arg->value.u.basic.text.size)))
+            return DB_NONE;
+        return filter_stage(s, expr->left);
+    }
     if (!(op >= OP_NOT && op <= OP_IS_NOT_UNKNOWN) &&
         !(op >= OP_EQ && op <= OP_OR) &&
         !(op >= OP_ROW_COMPARE && op <= OP_BETWEEN_SYMMETRIC) && !DB_JSONB_READ(op)) return DB_NONE;

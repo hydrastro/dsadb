@@ -144,6 +144,10 @@ def leaf(rng, span, args, alias="t", subqueries=True):
         return "(%s OR %s)" % (leaf(rng, span, args, alias, subqueries), leaf(rng, span, args, alias, subqueries))
     if kind < 0.86:
         return "NOT (%s)" % leaf(rng, span, args, alias, subqueries)
+    if kind < 0.9:
+        # A literal pattern filters each table before the joins.
+        pattern = rng.choice(["x%", "%y", "%", "a", "_", "z_", "%x%", ""])
+        return "%s.s %sLIKE '%s'" % (alias, rng.choice(["", "NOT "]), pattern)
     if not subqueries:
         return "%s.b < %d" % (alias, rng.randint(0, 60))
     shape = rng.randint(0, 4)
@@ -198,6 +202,10 @@ def check_round(seed):
             ("SELECT t.id, u.id FROM t LEFT JOIN u ON u.id = t.b WHERE %s", plain, False),
             ("SELECT COUNT(*) FROM t WHERE %s AND EXISTS (SELECT 1 FROM u WHERE u.id = t.b AND u.v > t.a)",
              make, True),
+            # Subqueries beside joins: an uncorrelated IN filters its table
+            # before them, the others after.
+            ("SELECT COUNT(*) FROM t JOIN u ON u.id = t.b WHERE %s", make, True),
+            ("SELECT t.id, u.k FROM t, u WHERE u.k = t.a AND %s", make, False),
         ]
         for template, maker, ordered in statements:
             for run in range(3):

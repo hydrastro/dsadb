@@ -991,6 +991,16 @@ Simple WHERE predicates can run as soon as the referenced inputs are
 available. EXPLAIN shows `FILTER LEFT INPUT` or `FILTER JOIN OUTPUT`.
 Terms referring to a LEFT join output run after ON matching and null
 extension. Queries containing RIGHT or FULL joins retain their final filter.
+A term that could fail (arithmetic, a function call, a correlated
+subquery) keeps its place after the joins, so it raises its error only
+for the rows that reach it; LIKE with a literal pattern (no ESCAPE, no
+backslash) and IN of an uncorrelated query, whose rows are made once,
+cannot fail and filter their table first. Q9 of `bench/decision.py`
+joined every part to its lines and their suppliers, orders and nations
+before `p_name LIKE '%green%'` kept one part in twenty: 52 ms, and 16 ms
+filtering the parts first (PostgreSQL 30 ms). Q18 joined every order to
+its customer and lines before its `o_id IN (SELECT ... HAVING ...)` kept
+70 of them: 33 ms, and 5 ms (PostgreSQL 22 ms).
 
 In `EXPLAIN ANALYZE`, `join_candidates` and `join_matches` sum the per-stage
 counters, `filtered_prefixes` counts rows rejected by staged WHERE filters,
