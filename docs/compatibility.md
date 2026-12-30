@@ -97,21 +97,26 @@ SELECT TO_DATE('14/03/2025', 'DD/MM/YYYY'),                         -- 2025-03-1
 
 Oracle's and PostgreSQL's format models. For datetimes: YYYY, YYY, YY,
 Y, IYYY, MM, MONTH, MON, DD, DDD, D, ID, DAY, DY (each name in the case
-it is written: MONTH, Month or month), IW, WW, Q, J, CC, HH24, HH12, HH,
-MI, SS, SSSS, MS, US, FF1 to FF6, AM/PM and A.M./P.M., TZH, TZM and OF;
-FM turns padding off and on, TH or th adds an ordinal suffix, and
-"quoted" text is copied. An interval takes PostgreSQL's fields of one:
-YYYY to Y (years), MM (months), DD (days), DDD (30-day months and days),
-WW, W, CC, Q, HH24 and the rest of the time fields, AM/PM, each with the
-value's sign (`-01:-30` for -90 minutes); names, D, ID, IW, IYYY, J and
-the zone fields are 22007, as in PostgreSQL. A day-time interval keeps
-hours below 24 here (`INTERVAL '26' HOUR` is 1 day 02:00), where
-PostgreSQL may keep 26. For numbers: 9 and 0, `.` or D, `,` or G, S
-(at either end), MI, PL, SG, PR and FM; a number too wide for its model
-prints as #s. TO_DATE and TO_TIMESTAMP read the same fields back: text
-that does not match the model is 22007, an impossible date 22008
-(`TO_DATE('31/02/2025', 'DD/MM/YYYY')`). tests/formats.py compares 4,500
-values with Python's datetime and decimal.
+it is written: MONTH, Month or month), IW, WW, W, Q, J, CC, HH24, HH12,
+HH, MI, SS, SSSS, MS, US, FF1 to FF6, AM/PM and A.M./P.M., TZ and tz
+(the zone's abbreviation, `CEST` or `cest`), TZH, TZM and OF; FM turns
+padding off and on, TH or th adds an ordinal suffix, and "quoted" text
+is copied. As in PostgreSQL, a date formats as the timestamptz of its
+midnight in the session's zone (`HH24` is 00, `TZ` the zone's), a
+timestamp's zone fields are empty and +00, and TZ of a fixed
+displacement is its digits (`+05:30`). An interval takes PostgreSQL's
+fields of one: YYYY to Y (years), MM (months), DD (days), DDD (30-day
+months and days), WW, W, CC, Q, HH24 and the rest of the time fields,
+AM/PM, each with the value's sign (`-01:-30` for -90 minutes); names, D,
+ID, IW, IYYY, J and the zone fields are 22007, as in PostgreSQL, and a
+time's zone fields too (PostgreSQL formats a time as an interval). A
+day-time interval keeps hours below 24 here (`INTERVAL '26' HOUR` is 1
+day 02:00), where PostgreSQL may keep 26. For numbers: 9 and 0, `.` or
+D, `,` or G, S (at either end), MI, PL, SG, PR and FM; a number too wide
+for its model prints as #s. TO_DATE and TO_TIMESTAMP read the same
+fields back: text that does not match the model is 22007, an impossible
+date 22008 (`TO_DATE('31/02/2025', 'DD/MM/YYYY')`). tests/formats.py
+compares 4,500 values with Python's datetime and decimal.
 
 ## More statements from other engines
 

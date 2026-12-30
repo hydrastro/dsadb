@@ -252,7 +252,7 @@ def rules():
     same(db, "SELECT STRPOS('abcdef', 'cd'), INSTR('abc', 'z'), STRPOS(NULL, 'a')", [(3, 0, None)])
     same(db, "SELECT DATE_PART('year', DATE '2024-03-05'), DATE_PART('Month', TIMESTAMP '2024-03-05 10:00:00'), "
              "DATE_PART('dow', DATE '2024-03-05')", [(2024, 3, 2)])
-    fails(db, "SELECT DATE_PART('fortnight', DATE '2024-03-05')", "42601")
+    fails(db, "SELECT DATE_PART('fortnight', DATE '2024-03-05')", "22023")   # PostgreSQL's unknown unit
     fails(db, "SELECT MD5(5)", "42804")
     fails(db, "CREATE TABLE r (a DOUBLE PRECISION CHECK (a < RANDOM()))", "42804")
     fails(db, "SELECT RANDOM(1)", "42601")

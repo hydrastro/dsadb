@@ -256,6 +256,7 @@ static int name_start(int ch)
 static int digit(int ch) { return ch >= '0' && ch <= '9'; }
 
 static void parse_fail(parser_t *p, db_status_t code, const char *message);
+static int extract_unit(const char *text);
 
 
 static int radix_digit(int ch, int radix)
@@ -4333,73 +4334,53 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         expect(p, TK_RPAREN);
         return 1;
     }
-    if (!strcmp(expr->name, "date_part")) {
-        /* DATE_PART('field', source): EXTRACT(field FROM source) as DOUBLE
-         * PRECISION, as PostgreSQL's date_part gives it. */
-        db_expr_t *extract;
-        static const struct { const char *name; db_op_t op; } parts[] = {
-            {"year",OP_YEAR}, {"month",OP_MONTH}, {"day",OP_DAY}, {"quarter",OP_QUARTER},
-            {"doy",OP_DOY}, {"isodow",OP_ISODOW}, {"week",OP_WEEK}, {"isoyear",OP_ISOYEAR},
-            {"dow",OP_DOW}, {"decade",OP_DECADE}, {"century",OP_CENTURY}, {"millennium",OP_MILLENNIUM},
-            {"hour",OP_HOUR}, {"minute",OP_MINUTE}, {"second",OP_SECOND},
-            {"millisecond",OP_MILLISECOND}, {"milliseconds",OP_MILLISECOND}, {"epoch",OP_EPOCH},
-            {"microsecond",OP_MICROSECOND}, {"microseconds",OP_MICROSECOND},
-            {"timezone_hour",OP_TZ_HOUR}, {"timezone_minute",OP_TZ_MINUTE}, {"timezone",OP_TZ_SECONDS}
-        };
-        char *field;
-        advance(p);
-        if (p->token != TK_STRING || p->binary) { parse_fail(p, DB_SYNTAX, "DATE_PART takes a field name string"); return 1; }
-        field = token_text(p, NULL);
-        if (!field) return 1;
-        for (i = 0; field[i]; i++) field[i] = (char)lower_ascii((unsigned char)field[i]);
-        for (i = 0; i < sizeof(parts) / sizeof(parts[0]) && strcmp(parts[i].name, field); i++) {}
-        if (i == sizeof(parts) / sizeof(parts[0])) { parse_fail(p, DB_SYNTAX, "unknown EXTRACT field"); return 1; }
-        advance(p);
-        expect(p, TK_COMMA);
-        extract = node(p, parts[i].op, expr->offset);
-        if (!extract) return 1;
-        extract->index = 1;
-        extract->left = expression(p, 0);
-        expect(p, TK_RPAREN);
-        expr->op = OP_CAST;
-        expr->index = 1;
-        expr->left = extract;
-        db_value_clear(&expr->value);
-        expr->value.type = DB_DOUBLE;
-        return 1;
-    }
-    if (!strcmp(expr->name, "extract")) {
+    if (!strcmp(expr->name, "date_part") || !strcmp(expr->name, "extract")) {
+        /* EXTRACT(field FROM source) and DATE_PART('field', source): the
+         * field, named as PostgreSQL names them, as a DECIMAL (an exact
+         * number, as SQL has it, and as PostgreSQL's EXTRACT gives every
+         * field) or, date_part's, a DOUBLE PRECISION. date_part reads a
+         * date as its midnight's timestamp, as PostgreSQL's does. */
         db_expr_t *field;
-        static const struct { const char *name; db_op_t op; } fields[] = {
-            {"year",OP_YEAR}, {"month",OP_MONTH}, {"day",OP_DAY}, {"quarter",OP_QUARTER},
-            {"doy",OP_DOY}, {"isodow",OP_ISODOW}, {"week",OP_WEEK}, {"isoyear",OP_ISOYEAR},
-            {"dow",OP_DOW}, {"decade",OP_DECADE}, {"century",OP_CENTURY}, {"millennium",OP_MILLENNIUM},
-            {"hour",OP_HOUR}, {"minute",OP_MINUTE}, {"second",OP_SECOND},
-            {"millisecond",OP_MILLISECOND}, {"milliseconds",OP_MILLISECOND}, {"epoch",OP_EPOCH},
-            {"microsecond",OP_MICROSECOND}, {"microseconds",OP_MICROSECOND},
-            {"timezone_hour",OP_TZ_HOUR}, {"timezone_minute",OP_TZ_MINUTE}, {"timezone",OP_TZ_SECONDS}
-        };
+        char *name;
+        int op, part;
+        part = !strcmp(expr->name, "date_part");
         advance(p);
-        for (i=0; i<sizeof(fields)/sizeof(fields[0]); i++) {
-            if (take_keyword(p,fields[i].name)) break;
+        if (part && (p->token != TK_STRING || p->binary)) {
+            parse_fail(p, DB_SYNTAX, "DATE_PART takes a field name string");
+            return 1;
         }
-        if (i == sizeof(fields)/sizeof(fields[0])) {
-            parse_fail(p,DB_SYNTAX,"unknown EXTRACT field"); return 1;
+        if (p->token == TK_STRING && !p->binary) {
+            name = token_text(p, NULL);
+            if (name) advance(p);
+        } else if (p->token == TK_NAME) name = identifier(p);
+        else {
+            parse_fail(p, DB_SYNTAX, "unknown EXTRACT field");
+            return 1;
         }
-        /* A DECIMAL, as PostgreSQL's EXTRACT gives every field (an exact
-         * number, as SQL has it): CAST(field AS DECIMAL), as date_part
-         * casts its field to DOUBLE PRECISION. */
-        field = node(p, fields[i].op, expr->offset);
+        if (!name) return 1;
+        op = extract_unit(name);
+        if (op < 0) {
+            char message[120];
+            sprintf(message, "unit \"%.60s\" not recognized", name);
+            if (p->status == DB_OK) p->status = db_fail_state(p->stmt->db, "22023", DB_SYNTAX, p->start, message);
+            return 1;
+        }
+        if (part) expect(p, TK_COMMA);
+        else expect_keyword(p, "from");
+        field = node(p, (db_op_t)op, expr->offset);
         if (!field) return 1;
         field->index = 1;
-        expect_keyword(p,"from");
-        field->left = expression(p,0);
-        expect(p,TK_RPAREN);
+        field->left = expression(p, 0);
+        if (part) {
+            db_value_clear(&field->value);
+            field->value.u.basic.integer = 1;
+        }
+        expect(p, TK_RPAREN);
         expr->op = OP_CAST;
         expr->index = 1;
         expr->left = field;
         db_value_clear(&expr->value);
-        expr->value.type = DB_DECIMAL;
+        expr->value.type = part ? DB_DOUBLE : DB_DECIMAL;
         return 1;
     }
     if (!strcmp(expr->name, "period")) {
@@ -26254,6 +26235,61 @@ static void block_statement(parser_t *p)
     }
 }
 
+/* EXTRACT's and date_part's field as PostgreSQL names them (its first
+ * ten letters, in any case): its operator, or -1 for none. */
+static int extract_unit(const char *text)
+{
+    static const struct { const char *name; db_op_t op; } fields[] = {
+        {"y", OP_YEAR}, {"yr", OP_YEAR}, {"yrs", OP_YEAR}, {"year", OP_YEAR}, {"years", OP_YEAR},
+        {"qtr", OP_QUARTER}, {"quarter", OP_QUARTER}, {"mon", OP_MONTH}, {"mons", OP_MONTH},
+        {"month", OP_MONTH}, {"months", OP_MONTH}, {"w", OP_WEEK}, {"week", OP_WEEK}, {"weeks", OP_WEEK},
+        {"d", OP_DAY}, {"day", OP_DAY}, {"days", OP_DAY}, {"h", OP_HOUR}, {"hr", OP_HOUR}, {"hrs", OP_HOUR},
+        {"hour", OP_HOUR}, {"hours", OP_HOUR}, {"m", OP_MINUTE}, {"mm", OP_MINUTE}, {"min", OP_MINUTE},
+        {"mins", OP_MINUTE}, {"minute", OP_MINUTE}, {"minutes", OP_MINUTE}, {"s", OP_SECOND},
+        {"sec", OP_SECOND}, {"secs", OP_SECOND}, {"second", OP_SECOND}, {"seconds", OP_SECOND},
+        {"ms", OP_MILLISECOND}, {"msec", OP_MILLISECOND}, {"msecs", OP_MILLISECOND},
+        {"msecond", OP_MILLISECOND}, {"mseconds", OP_MILLISECOND}, {"millisecon", OP_MILLISECOND},
+        {"us", OP_MICROSECOND}, {"usec", OP_MICROSECOND}, {"usecs", OP_MICROSECOND},
+        {"usecond", OP_MICROSECOND}, {"useconds", OP_MICROSECOND}, {"microsecon", OP_MICROSECOND},
+        {"dec", OP_DECADE}, {"decs", OP_DECADE}, {"decade", OP_DECADE}, {"decades", OP_DECADE},
+        {"c", OP_CENTURY}, {"cent", OP_CENTURY}, {"century", OP_CENTURY}, {"centuries", OP_CENTURY},
+        {"mil", OP_MILLENNIUM}, {"mils", OP_MILLENNIUM}, {"millennia", OP_MILLENNIUM},
+        {"millennium", OP_MILLENNIUM}, {"timezone", OP_TZ_SECONDS}, {"timezone_h", OP_TZ_HOUR},
+        {"timezone_m", OP_TZ_MINUTE}, {"epoch", OP_EPOCH}, {"dow", OP_DOW}, {"doy", OP_DOY},
+        {"isodow", OP_ISODOW}, {"isoyear", OP_ISOYEAR}, {"j", OP_JULIAN}, {"jd", OP_JULIAN},
+        {"julian", OP_JULIAN}
+    };
+    char word[11];
+    size_t i;
+    for (i = 0; i < 10 && text[i]; i++) word[i] = (char)lower_ascii((unsigned char)text[i]);
+    word[i] = '\0';
+    for (i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+        if (!strcmp(fields[i].name, word)) return (int)fields[i].op;
+    return -1;
+}
+
+/* SET TIME ZONE 'text': a displacement (+HH:MM and its kin, UTC) or a
+ * zone's name, which SET finds (zones.c). Read as PostgreSQL reads it
+ * (at_time_zone = postgresql): a plain number of hours east of Greenwich
+ * ('+3', '-7', '5.5'), else a zone's name or POSIX TZ string ('+03:30'
+ * being three and a half hours west), UTC and GMT the files' if any. */
+static void zone_setting(parser_t *p, char *text, size_t size)
+{
+    db_stmt_t *s;
+    int hours;
+    s = p->stmt;
+    if (!s->db->settings[DB_SETTING_AT_TIME_ZONE]) {
+        if (!db_zone_text(text, size, &s->zone_minutes)) s->zone_name = text;
+        return;
+    }
+    hours = db_pg_zone_hours(text, size, &s->zone_minutes);
+    if (hours < 0) {
+        char message[200];
+        sprintf(message, "invalid value for parameter \"TimeZone\": \"%.100s\"", text);
+        if (p->status == DB_OK) p->status = db_fail_state(s->db, "22023", DB_RANGE, p->start, message);
+    } else if (!hours) s->zone_name = text;
+}
+
 static void transaction_statement(parser_t *p)
 {
     db_stmt_t *s;
@@ -26346,7 +26382,7 @@ static void transaction_statement(parser_t *p)
                     /* A displacement, UTC, or a zone's name (Europe/Rome),
                      * which SET finds (zones.c). */
                     text = p->token == TK_STRING ? string_literal(p, &size) : identifier(p);
-                    if (text && !db_zone_text(text, strlen(text), &s->zone_minutes)) s->zone_name = text;
+                    if (text) zone_setting(p, text, strlen(text));
                     return;
                 }
                 parse_fail(p, DB_SYNTAX, "SET timezone takes a displacement, UTC or a zone's name");
@@ -26409,7 +26445,7 @@ static void transaction_statement(parser_t *p)
                 char *text;
                 size_t size;
                 text = string_literal(p, &size);
-                if (text && !db_zone_text(text, size, &s->zone_minutes)) s->zone_name = text;
+                if (text) zone_setting(p, text, size);
                 return;
             }
             if (p->status == DB_OK && !interval_literal(p, &zone)) {

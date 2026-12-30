@@ -1031,7 +1031,8 @@ typedef enum db_op {
     OP_WEEK, OP_ISOYEAR,
     OP_HOUR, OP_MINUTE, OP_SECOND, OP_MILLISECOND, OP_MICROSECOND, OP_EPOCH,
     OP_TZ_HOUR, OP_TZ_MINUTE,      /* EXTRACT TIMEZONE_HOUR and TIMEZONE_MINUTE, */
-    OP_TZ_SECONDS,                 /* and PostgreSQL's TIMEZONE, in seconds. */
+    OP_TZ_SECONDS,                 /* and PostgreSQL's TIMEZONE, in seconds, */
+    OP_JULIAN,                     /* and its JULIAN, the day's number and fraction. */
     OP_MAKE_DATE, OP_MAKE_TIME, OP_MAKE_TIMESTAMP, OP_DATE_TRUNC, OP_TIMESTAMPADD, OP_TIMESTAMPDIFF, OP_LAST_DAY, OP_DAYS_IN_MONTH, OP_LEAP_YEAR,
     OP_MAKE_TIMESTAMPTZ,           /* PostgreSQL's (year, month, day, hour, min, sec [, zone]). */
     /* Oracle's ADD_MONTHS and MONTHS_BETWEEN; SQL Server's DATEDIFF, which
@@ -6067,7 +6068,13 @@ void db_archive_keys_changed(db_t *db);
 /* Named time zones (zones.c). */
 typedef struct db_zone db_zone_t;
 const db_zone_t *db_zone_find(db_t *db, const char *name, size_t size);
+const db_zone_t *db_zone_find_lenient(db_t *db, const char *name, size_t size);
 const char *db_zone_name(const db_zone_t *z);
+const char *db_zone_abbreviation(const db_zone_t *z, double utc);
+int db_pg_zone(db_t *db, const char *text, size_t size, int *minutes, const db_zone_t **named);
+int db_pg_zone_hours(const char *text, size_t size, int *minutes);
+const char *db_zone_abbreviation_of(db_t *db, const db_value_t *v, char *buffer);
+const char *db_zone_abbreviation_local(db_t *db, const db_value_t *local, int zone, char *buffer);
 long db_zone_utc_offset(const db_zone_t *z, double utc);
 long db_zone_local_offset(const db_zone_t *z, double local);
 void db_zones_close(db_t *db);

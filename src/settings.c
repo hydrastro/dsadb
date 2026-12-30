@@ -1042,6 +1042,8 @@ static const char *const reports[][2] = {
 
 /* A report's text, or NULL; buffer (32 bytes) holds one computed.
  * standard_conforming_strings and TimeZone follow the session. */
+static const char *fixed_zone_text(const db_t *db, char *buffer);
+
 const char *db_setting_report(const db_t *db, const char *name, size_t size, char *buffer)
 {
     size_t i;
@@ -1093,12 +1095,7 @@ const char *db_setting_report(const db_t *db, const char *name, size_t size, cha
         if (text) return text;
     }
     if (same_name(name, "timezone", size) && db->session_named) return db_zone_name(db->session_named);
-    if (same_name(name, "timezone", size) && db->session_zone) {
-        int minutes;
-        minutes = db->session_zone < 0 ? -db->session_zone : db->session_zone;
-        sprintf(buffer, "%c%02d:%02d", db->session_zone < 0 ? '-' : '+', minutes / 60, minutes % 60);
-        return buffer;
-    }
+    if (same_name(name, "timezone", size) && db->session_zone) return fixed_zone_text(db, buffer);
     for (i = 0; i < sizeof(reports) / sizeof(reports[0]); i++)
         if (same_name(name, reports[i][0], size)) return reports[i][1];
     return NULL;
@@ -1158,7 +1155,17 @@ db_status_t db_setting_function(db_stmt_t *s, const db_instruction_t *ins, const
         memcpy(name, args[1].u.basic.text.data, n);
         name[n] = '\0';
         zone = 0;
-        status = db_zone_text(name, n, &zone) ? db_set_time_zone(db, NULL, zone) : db_set_time_zone(db, name, 0);
+        if (db->settings[DB_SETTING_AT_TIME_ZONE]) {
+            /* As SET TIME ZONE reads it, PostgreSQL's way. */
+            int hours;
+            hours = db_pg_zone_hours(name, n, &zone);
+            if (hours < 0) {
+                char message[200];
+                sprintf(message, "invalid value for parameter \"TimeZone\": \"%.100s\"", name);
+                return db_fail_state(db, "22023", DB_RANGE, 0, message);
+            }
+            status = hours ? db_set_time_zone(db, NULL, zone) : db_set_time_zone(db, name, 0);
+        } else status = db_zone_text(name, n, &zone) ? db_set_time_zone(db, NULL, zone) : db_set_time_zone(db, name, 0);
         if (status != DB_OK) return status;
         report = db_setting_report(db, "timezone", 8, text);
         return setting_result(s, report ? report : "UTC", out);
@@ -1201,7 +1208,16 @@ db_status_t db_set_time_zone(db_t *db, const char *name, int minutes)
         db->session_zone = minutes;
         return DB_OK;
     }
-    z = db_zone_find(db, name, strlen(name));
+    /* PostgreSQL's reading (at_time_zone) takes POSIX TZ strings with
+     * short or empty abbreviations ('-05:30'); UTC and GMT are UTC where
+     * no file names them. */
+    z = db->settings[DB_SETTING_AT_TIME_ZONE] ? db_zone_find_lenient(db, name, strlen(name)) :
+        db_zone_find(db, name, strlen(name));
+    if (!z && strlen(name) == 3 && (same_name(name, "utc", 3) || same_name(name, "gmt", 3))) {
+        db->session_named = NULL;
+        db->session_zone = 0;
+        return DB_OK;
+    }
     if (!z) {
         char message[200];
         sprintf(message, "invalid value for parameter \"TimeZone\": \"%.100s\"", name);
@@ -1212,14 +1228,30 @@ db_status_t db_set_time_zone(db_t *db, const char *name, int minutes)
     return DB_OK;
 }
 
-const char *db_current_time_zone(db_t *db)
+/* The session's displacement as SHOW TIME ZONE gives it: +05:30, or as
+ * PostgreSQL names its fixed zones (at_time_zone), POSIX's <+05:30>-05:30. */
+static const char *fixed_zone_text(const db_t *db, char *buffer)
 {
     int minutes;
+    char sign;
+    minutes = db->session_zone < 0 ? -db->session_zone : db->session_zone;
+    sign = db->session_zone < 0 ? '-' : '+';
+    if (!db->settings[DB_SETTING_AT_TIME_ZONE]) {
+        sprintf(buffer, "%c%02d:%02d", sign, minutes / 60 % 100, minutes % 60);
+        return buffer;
+    }
+    if (minutes % 60)
+        sprintf(buffer, "<%c%02d:%02d>%c%02d:%02d", sign, minutes / 60 % 100, minutes % 60, sign == '-' ? '+' : '-',
+                minutes / 60 % 100, minutes % 60);
+    else sprintf(buffer, "<%c%02d>%c%02d", sign, minutes / 60 % 100, sign == '-' ? '+' : '-', minutes / 60 % 100);
+    return buffer;
+}
+
+const char *db_current_time_zone(db_t *db)
+{
     if (db->session_named) return db_zone_name(db->session_named);
     if (!db->session_zone) return "UTC";
-    minutes = db->session_zone < 0 ? -db->session_zone : db->session_zone;
-    sprintf(db->zone_text, "%c%02d:%02d", db->session_zone < 0 ? '-' : '+', minutes / 60 % 100, minutes % 60);
-    return db->zone_text;
+    return fixed_zone_text(db, db->zone_text);
 }
 
 int db_log_statement(db_t *db)

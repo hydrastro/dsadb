@@ -341,6 +341,103 @@ int db_zone_text(const char *text, size_t size, int *zone)
     return parse_zone(text, size, zone);
 }
 
+static int same_word(const char *text, size_t size, const char *word)
+{
+    size_t i;
+    if (strlen(word) != size) return 0;
+    for (i = 0; i < size; i++) {
+        char c;
+        c = text[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        if (c != word[i]) return 0;
+    }
+    return 1;
+}
+
+/* A zone's text read as PostgreSQL reads AT TIME ZONE's: UTC, GMT or Z
+ * (in any case), a zone's name, or a POSIX TZ string, whose hours are
+ * west of Greenwich and whose abbreviation may be empty: '+03' is three
+ * hours behind UTC, '-05:30' five and a half ahead. 1 when it is one: a
+ * displacement (*named NULL) or a named zone. */
+int db_pg_zone(db_t *db, const char *text, size_t size, int *minutes, const db_zone_t **named)
+{
+    int zone;
+    *named = NULL;
+    *minutes = 0;
+    if (same_word(text, size, "UTC") || same_word(text, size, "GMT") || same_word(text, size, "Z")) return 1;
+    if ((size == 3 || (size == 6 && text[3] == ':')) && parse_zone(text, size, &zone)) {
+        *minutes = -zone;
+        return 1;
+    }
+    *named = db_zone_find_lenient(db, text, size);
+    return *named != NULL;
+}
+
+/* SET TIME ZONE's text as PostgreSQL reads a plain number: hours east of
+ * Greenwich ('+3', '-7', '5.5'). 1 for one within -14:00 to +14:00 (its
+ * minutes set), -1 for one past them, 0 for text that is no number. */
+int db_pg_zone_hours(const char *text, size_t size, int *minutes)
+{
+    char buffer[64], *end;
+    size_t i;
+    int digits;
+    double hours;
+    i = 0;
+    if (size >= sizeof(buffer) || !size) return 0;
+    if (text[i] == '+' || text[i] == '-') i++;
+    for (digits = 0; i < size && text[i] >= '0' && text[i] <= '9'; i++) digits++;
+    if (i < size && text[i] == '.')
+        for (i++; i < size && text[i] >= '0' && text[i] <= '9'; i++) digits++;
+    if (!digits) return 0;
+    if (i < size && (text[i] == 'e' || text[i] == 'E')) {
+        size_t at;
+        at = ++i;
+        if (i < size && (text[i] == '+' || text[i] == '-')) i++;
+        for (; i < size && text[i] >= '0' && text[i] <= '9'; i++) {}
+        if (i == at || !(text[i - 1] >= '0' && text[i - 1] <= '9')) return 0;
+    }
+    if (i != size) return 0;
+    memcpy(buffer, text, size);
+    buffer[size] = '\0';
+    hours = strtod(buffer, &end);
+    if (!(hours >= -14.0 && hours <= 14.0)) return -1;
+    *minutes = (int)((long)(hours * 3600.0) / 60);
+    return 1;
+}
+
+/* TO_CHAR's TZ of v, WITH TIME ZONE: the session zone's abbreviation at
+ * v's instant when that zone shows v's displacement then; otherwise the
+ * displacement, as PostgreSQL names a fixed zone ("+03", "-05:30"). */
+static const char *abbreviation_at(db_t *db, double utc, int zone, char *buffer)
+{
+    int minutes;
+    if (db->session_named) {
+        if (zone_minutes(db_zone_utc_offset(db->session_named, utc)) == zone)
+            return db_zone_abbreviation(db->session_named, utc);
+    } else if (!db->session_zone && !zone) return "UTC";
+    minutes = zone < 0 ? -zone : zone;
+    sprintf(buffer, "%c%02d", zone < 0 ? '-' : '+', minutes / 60);
+    if (minutes % 60) sprintf(buffer + 3, ":%02d", minutes % 60);
+    return buffer;
+}
+
+const char *db_zone_abbreviation_of(db_t *db, const db_value_t *v, char *buffer)
+{
+    db_temporal_t t;
+    t = v->u.temporal;
+    if (v->type == DB_TIME_TZ) t.day = today(db);
+    return abbreviation_at(db, utc_seconds_of(&t), v->zone, buffer);
+}
+
+/* The same for a local datetime read with a displacement of zone. */
+const char *db_zone_abbreviation_local(db_t *db, const db_value_t *local, int zone, char *buffer)
+{
+    db_temporal_t t;
+    t = local->u.temporal;
+    if (local->type == DB_TIME) t.day = today(db);
+    return abbreviation_at(db, utc_seconds_of(&t) - 60.0 * zone, zone, buffer);
+}
+
 /* Where a zone's name follows the time ('... 12:00 Europe/Rome', 'UTC'):
  * a word after the last space that begins with a letter; size if none. */
 static size_t zone_name_start(const char *str, size_t size, int dated)
@@ -755,6 +852,47 @@ static db_status_t epoch_seconds(db_t *db, const db_value_t *in, size_t offset, 
     return db_numeric_op(db, OP_ADD, &days, &micro, offset, out);
 }
 
+/* PostgreSQL's JULIAN: a date's Julian day number, and a timestamp's with
+ * the fraction of its day, of its local time. */
+static db_status_t julian_day(db_t *db, const db_value_t *in, size_t offset, db_value_t *out)
+{
+    db_value_t local, day, seconds, micros, million, per_day, part, fraction;
+    db_status_t status;
+    if (db_has_zone(in->type)) {
+        db_value_t shown;
+        shown = db_zone_reading(db, in);
+        local = db_zone_local(&shown);
+    } else local = *in;
+    db_value_clear(&day);
+    day.type = DB_INTEGER;
+    day.u.basic.integer = local.u.temporal.day + 1721426L;
+    db_widen(&day, DB_DECIMAL);
+    if (local.type == DB_DATE) {
+        *out = day;
+        return DB_OK;
+    }
+    /* The day's microseconds over a day's, divided as DECIMALs are. */
+    db_value_clear(&seconds);
+    db_value_clear(&micros);
+    db_value_clear(&million);
+    db_value_clear(&per_day);
+    seconds.type = micros.type = million.type = per_day.type = DB_INTEGER;
+    seconds.u.basic.integer = local.u.temporal.second;
+    micros.u.basic.integer = local.u.temporal.microsecond;
+    million.u.basic.integer = 1000000;
+    per_day.u.basic.integer = 86400;
+    db_widen(&seconds, DB_DECIMAL);
+    db_widen(&micros, DB_DECIMAL);
+    db_widen(&million, DB_DECIMAL);
+    db_widen(&per_day, DB_DECIMAL);
+    status = db_numeric_op(db, OP_MUL, &seconds, &million, offset, &part);
+    if (status == DB_OK) status = db_numeric_op(db, OP_ADD, &part, &micros, offset, &seconds);
+    if (status == DB_OK) status = db_numeric_op(db, OP_MUL, &per_day, &million, offset, &part);
+    if (status == DB_OK) status = db_numeric_op(db, OP_DIV, &seconds, &part, offset, &fraction);
+    if (status != DB_OK) return status;
+    return db_numeric_op(db, OP_ADD, &day, &fraction, offset, out);
+}
+
 static void extract_field(db_op_t op, const db_temporal_t *v, db_value_t *out)
 {
     long y, m, d, n, thursday;
@@ -815,11 +953,72 @@ db_time_unit_t db_time_unit(const char *text, size_t length)
     return UNIT_INVALID;
 }
 
+/* date_trunc's unit as PostgreSQL spells them (its first ten letters,
+ * any case): the time units, or -1000, -100 and -10 for a millennium, a
+ * century and a decade, -1 for one it does not truncate to (timezone);
+ * UNIT_INVALID for none. */
+static int trunc_unit(const char *text, size_t length)
+{
+    static const struct { const char *name; int unit; } names[] = {
+        {"y", UNIT_YEAR}, {"yr", UNIT_YEAR}, {"yrs", UNIT_YEAR}, {"year", UNIT_YEAR}, {"years", UNIT_YEAR},
+        {"qtr", UNIT_QUARTER}, {"quarter", UNIT_QUARTER}, {"mon", UNIT_MONTH}, {"mons", UNIT_MONTH},
+        {"month", UNIT_MONTH}, {"months", UNIT_MONTH}, {"w", UNIT_WEEK}, {"week", UNIT_WEEK},
+        {"weeks", UNIT_WEEK}, {"d", UNIT_DAY}, {"day", UNIT_DAY}, {"days", UNIT_DAY}, {"h", UNIT_HOUR},
+        {"hr", UNIT_HOUR}, {"hrs", UNIT_HOUR}, {"hour", UNIT_HOUR}, {"hours", UNIT_HOUR}, {"m", UNIT_MINUTE},
+        {"min", UNIT_MINUTE}, {"mins", UNIT_MINUTE}, {"minute", UNIT_MINUTE}, {"minutes", UNIT_MINUTE},
+        {"s", UNIT_SECOND}, {"sec", UNIT_SECOND}, {"secs", UNIT_SECOND}, {"second", UNIT_SECOND},
+        {"seconds", UNIT_SECOND}, {"ms", UNIT_MILLISECOND}, {"msec", UNIT_MILLISECOND},
+        {"msecs", UNIT_MILLISECOND}, {"msecond", UNIT_MILLISECOND}, {"mseconds", UNIT_MILLISECOND},
+        {"millisecon", UNIT_MILLISECOND}, {"us", UNIT_MICROSECOND}, {"usec", UNIT_MICROSECOND},
+        {"usecs", UNIT_MICROSECOND}, {"usecond", UNIT_MICROSECOND}, {"useconds", UNIT_MICROSECOND},
+        {"microsecon", UNIT_MICROSECOND}, {"dec", -10}, {"decs", -10}, {"decade", -10}, {"decades", -10},
+        {"c", -100}, {"cent", -100}, {"century", -100}, {"centuries", -100}, {"mil", -1000}, {"mils", -1000},
+        {"millennia", -1000}, {"millennium", -1000}, {"timezone", -1}, {"timezone_h", -1}, {"timezone_m", -1}
+    };
+    char word[11];
+    size_t i, n;
+    n = length < 10 ? length : 10;
+    for (i = 0; i < n; i++) {
+        char c;
+        c = text[i];
+        word[i] = c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
+    }
+    word[n] = '\0';
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (!strcmp(names[i].name, word)) return names[i].unit;
+    return UNIT_INVALID;
+}
+
+/* PostgreSQL's errors for date_trunc's unit: none it knows (22023), or
+ * one it does not truncate the type to (0A000). */
+static db_status_t unit_refused(db_t *db, size_t offset, const db_text_t *unit, int type, int known)
+{
+    char message[160], word[64];
+    size_t i, n;
+    n = unit->size < sizeof(word) - 1 ? unit->size : sizeof(word) - 1;
+    for (i = 0; i < n; i++) {
+        char c;
+        c = unit->data[i];
+        word[i] = c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
+    }
+    word[n] = '\0';
+    sprintf(message, "unit \"%s\" %s for type %s", word, known ? "not supported" : "not recognized",
+            type == DB_TIMESTAMP_TZ ? "timestamp with time zone" :
+            type == DB_TIMESTAMP ? "timestamp without time zone" :
+            type == DB_TIME_TZ ? "time with time zone" : type == DB_TIME ? "time without time zone" : "date");
+    return db_fail_state(db, known ? "0A000" : "22023", DB_TYPE, offset, message);
+}
+
 static db_status_t truncate_value(db_t *db, size_t offset, const db_value_t *args, db_value_t *out)
 {
-    db_time_unit_t unit;
+    int unit, timed;
     db_temporal_t v;
     long y,m,d;
+    unit = trunc_unit(args[0].u.basic.text.data,args[0].u.basic.text.size);
+    timed = db_zoneless(args[1].type) == DB_TIME;
+    if (unit == UNIT_INVALID) return unit_refused(db, offset, &args[0].u.basic.text, args[1].type, 0);
+    if (unit == -1 || (timed && (unit <= UNIT_DAY || unit < 0)) || (unit > UNIT_DAY && args[1].type == DB_DATE))
+        return unit_refused(db, offset, &args[0].u.basic.text, args[1].type, 1);
     if (db_has_zone(args[1].type)) {
         /* The local datetime, in the value's own zone (the session's, read
          * as PostgreSQL reads timestamptz), truncated and read back there. */
@@ -836,12 +1035,18 @@ static db_status_t truncate_value(db_t *db, size_t offset, const db_value_t *arg
             zone = db_session_minutes_for(db, &truncated);
         return db_zone_from_local(db, &truncated, zone, offset, out);
     }
-    unit = db_time_unit(args[0].u.basic.text.data,args[0].u.basic.text.size);
     v = args[1].u.temporal;
-    if (unit == UNIT_INVALID || (unit <= UNIT_DAY && args[1].type == DB_TIME) ||
-        (unit > UNIT_DAY && args[1].type == DB_DATE))
-        return db_fail(db, DB_TYPE, offset, "invalid DATE_TRUNC unit for temporal type");
-    if (unit <= UNIT_MONTH) {
+    if (unit < 0) {
+        /* A decade from its year 0, a century or millennium from its
+         * year 1 (2001, 1001), as PostgreSQL counts them. */
+        long span;
+        span = -unit;
+        decode_date(v.day, &y, &m, &d);
+        if (span == 10) y = y >= 0 ? y / 10 * 10 : -((9 - y) / 10) * 10;
+        else y = y > 0 ? (y + span - 1) / span * span - span + 1 : -((span - y) / span) * span + 1;
+        encode_date(y, 1, 1, &v.day);
+        unit = UNIT_YEAR;
+    } else if (unit <= UNIT_MONTH) {
         decode_date(v.day,&y,&m,&d);
         if (unit == UNIT_YEAR) m = 1;
         if (unit == UNIT_QUARTER) m = 1 + 3*((m-1)/3);
@@ -1074,7 +1279,9 @@ static db_status_t at_zone(db_t *db, const db_instruction_t *ins, const db_value
     }
     named = NULL;
     zone = 0;
-    if (ins->index == 2 && args[1].type == DB_INTERVAL_DT) {
+    if (ins->index == 2 && args[1].type == DB_INTERVAL && (args[1].u.pgi.months || args[1].u.pgi.days))
+        return db_fail_state(db, "22023", DB_RANGE, ins->offset, "interval time zone must not include months or days");
+    if (ins->index == 2 && (args[1].type == DB_INTERVAL_DT || args[1].type == DB_INTERVAL)) {
         if (!db_interval_minutes(&args[1], &minutes) || minutes < -DB_ZONE_LIMIT || minutes > DB_ZONE_LIMIT)
             return db_fail(db, DB_RANGE, ins->offset, "time zone displacement must be between -14:00 and +14:00");
         zone = (int)minutes;
@@ -1083,7 +1290,8 @@ static db_status_t at_zone(db_t *db, const db_instruction_t *ins, const db_value
         size_t size;
         text = args[1].u.basic.text.data;
         size = args[1].u.basic.text.size;
-        if (!db_zone_text(text, size, &zone) && !(named = db_zone_find(db, text, size))) {
+        if (ins->value.u.basic.integer ? !db_pg_zone(db, text, size, &zone, &named) :
+            !db_zone_text(text, size, &zone) && !(named = db_zone_find(db, text, size))) {
             char message[160];
             sprintf(message, "time zone \"%.*s\" not recognized", (int)(size < 100 ? size : 100), text);
             return db_fail_state(db, "22023", DB_RANGE, ins->offset, message);
@@ -1476,6 +1684,7 @@ db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
         return epoch_seconds(db,&utc,ins->offset,out);
     }
     else if (ins->op == OP_EPOCH) return epoch_seconds(db,args,ins->offset,out);
+    else if (ins->op == OP_JULIAN) return julian_day(db, args, ins->offset, out);
     else if (db_has_zone(args->type)) {
         db_value_t shown, local;
         shown = db_zone_reading(db, args);

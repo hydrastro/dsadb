@@ -349,12 +349,19 @@ expressions use UTC. On NixOS, run the event-duration report with
   DATE compares with TIMESTAMP at midnight, including in hash joins and
   named joins. A DATE can also be stored in a TIMESTAMP column.
 - `EXTRACT(field FROM value)` supports YEAR, QUARTER, MONTH, DAY, DOY, WEEK,
-  ISOYEAR, ISODOW, HOUR, MINUTE, SECOND and MICROSECOND. WEEK and ISOYEAR
-  follow ISO week dates. ISODOW counts Monday as 1. Every field is a
-  DECIMAL, as PostgreSQL's EXTRACT gives it (`EXTRACT(MONTH FROM d) / 2`
-  keeps its half); SECOND has six fractional places, the others none.
-  MICROSECOND includes the whole seconds within the minute. `YEAR(d)`,
-  `MONTH(d)` and the like stay INTEGERs.
+  ISOYEAR, ISODOW, DOW, DECADE, CENTURY, MILLENNIUM, HOUR, MINUTE, SECOND,
+  MILLISECONDS, MICROSECOND, EPOCH, JULIAN and the TIMEZONE fields, named
+  as PostgreSQL names them (`years`, `hrs`, `mins`, `secs`, `ms`, `us`,
+  `j`, in any case, as a name or a string). WEEK and ISOYEAR follow ISO
+  week dates. ISODOW counts Monday as 1. Every field is a DECIMAL, as
+  PostgreSQL's EXTRACT gives it (`EXTRACT(MONTH FROM d) / 2` keeps its
+  half); SECOND has six fractional places, JULIAN the day's fraction as
+  PostgreSQL divides it, the others none. MICROSECOND includes the whole
+  seconds within the minute. A field the value's type has not (HOUR of a
+  date, DAY of a time, DOW of an interval) is PostgreSQL's 0A000; one of
+  no name, 22023. `date_part` reads a date as its midnight's timestamp,
+  as PostgreSQL's does (its HOUR is 0). `YEAR(d)`, `MONTH(d)` and the
+  like stay INTEGERs.
 - `MAKE_DATE(year,month,day)`, `MAKE_TIME(hour,minute,second[,microsecond])`
   and `MAKE_TIMESTAMP(date,time)` construct typed values. MAKE_TIME takes
   INTEGER components, or PostgreSQL's seconds with a fraction; so do
@@ -364,7 +371,11 @@ expressions use UTC. On NixOS, run the event-duration report with
   date or time from a timestamp.
 - `DATE_TRUNC('unit', value)` preserves the input type and clears smaller
   fields, but for a DATE: PostgreSQL truncates the TIMESTAMP WITH TIME ZONE
-  of its midnight in the session's zone, and so does this.
+  of its midnight in the session's zone, and so does this. Its units are
+  PostgreSQL's, in its spellings (`years`, `mon`, `hrs`, `ms`): to the
+  microsecond up to the decade (from a year ending in 0), century and
+  millennium (from a year ending in 1: 1901, 2001). A unit it has not for
+  the type is 0A000, one of no name 22023, as in PostgreSQL.
   `TIMESTAMPADD(unit, count, value)` shifts a DATE or TIMESTAMP
   by an INTEGER count. A sub-day unit promotes a DATE to TIMESTAMP.
   Year, quarter and month shifts clamp the day to the destination month's
@@ -4494,3 +4505,16 @@ statement keeps the meaning it was prepared with; changing the setting
 prepares statements again. Time literals may omit seconds
 (`'12:00'`), and SET takes negative numbers
 (`log_min_duration_statement = -1`).
+
+`postgresql` also reads zone texts as PostgreSQL does. In `AT TIME
+ZONE`, `timezone(z, value)` and `date_trunc(unit, value, z)` (always
+PostgreSQL's), z is UTC, GMT or Z in any case, a zone's name, or a POSIX
+TZ string, whose hours are west of Greenwich and whose abbreviation may
+be empty: `'+03'` is three hours behind UTC, `'-05:30'` five and a half
+ahead, `'UTC+3'` three behind. `SET TIME ZONE` takes a plain number as
+hours east (`'+3'`, `'-7'`, `'5.5'`), shown as PostgreSQL shows the
+fixed zone it makes (`<+03>-03`), and any other text as a zone's name or
+POSIX TZ string (`'+03:30'` three and a half hours west). `standard`
+reads `'+03:30'` and its kin as ISO's, east, everywhere. Displacements
+are kept to the minute, so a local mean time of seconds (Rome's +00:49:56
+before 1893) shows as +00:49 where PostgreSQL keeps the seconds.

@@ -3221,6 +3221,131 @@ def numeric_results(dsadb):
     db.close()
 
 
+def zone_fields(dsadb):
+    """Time zones, dates and their fields as PostgreSQL reads them:
+    TO_CHAR's TZ (the zone's abbreviation), OF, TZH and TZM, of a date
+    (the timestamptz of its midnight) and of a timestamp (none); AT TIME
+    ZONE's and timezone()'s zone texts, whose digits are POSIX's, west of
+    Greenwich; SET TIME ZONE's plain numbers of hours (east) and its other
+    texts; date_trunc's and EXTRACT's units in PostgreSQL's spellings,
+    the decade, century and millennium, JULIAN, and their errors."""
+    db = dsadb.connect()
+    for sql in ("SET timestamptz_model = postgresql", "SET at_time_zone = postgresql",
+                "SET interval_model = postgresql"):
+        run(db, sql)
+    case(db, "SET TIME ZONE 'UTC'", [])
+
+    def text(sql, want):
+        case(db, "SELECT CAST(" + sql + " AS TEXT)", [(want,)])
+
+    stamp = "TIMESTAMPTZ '2020-01-01 12:00:00+00'"
+    for zone, want in (("'+03'", "2020-01-01 09:00:00"), ("'+03:30'", "2020-01-01 08:30:00"),
+                       ("'-05:30'", "2020-01-01 17:30:00"), ("'UTC+03'", "2020-01-01 09:00:00"),
+                       ("'+3'", "2020-01-01 09:00:00"), ("'z'", "2020-01-01 12:00:00"),
+                       ("'gmt'", "2020-01-01 12:00:00"), ("'<+0330>-3:30'", "2020-01-01 15:30:00"),
+                       ("INTERVAL '+03:00'", "2020-01-01 15:00:00"), ("INTERVAL '-03:30'", "2020-01-01 08:30:00")):
+        text(stamp + " AT TIME ZONE " + zone, want)
+    case(db, "SELECT " + stamp + " AT TIME ZONE '+0330'", 'time zone "+0330" not recognized')
+    case(db, "SELECT " + stamp + " AT TIME ZONE INTERVAL '1 day'", "must not include months or days")
+    text("timezone('+03', " + stamp + ")", "2020-01-01 09:00:00")
+    text("TIMESTAMP '2020-01-01 12:00:00' AT TIME ZONE '+03'", "2020-01-01 15:00:00+00")
+    text("date_trunc('day', TIMESTAMPTZ '2020-01-01 01:00:00+00', '+03')", "2019-12-31 03:00:00+00")
+    for zone, setting, shown, abbreviation in (
+            ("'+03:30'", "+03:30", "2020-07-01 08:30:00-03:30", "[]"),
+            ("'-05:30'", "-05:30", "2020-07-01 17:30:00+05:30", "[]"),
+            ("'5.5'", "<+05:30>-05:30", "2020-07-01 17:30:00+05:30", "[+05:30]"),
+            ("'-7'", "<-07>+07", "2020-07-01 05:00:00-07", "[-07]"),
+            ("INTERVAL '-08:00' HOUR TO MINUTE", "<-08>+08", "2020-07-01 04:00:00-08", "[-08]"),
+            ("'UTC'", "UTC", "2020-07-01 12:00:00+00", "[UTC]")):
+        case(db, "SET TIME ZONE " + zone, [])
+        case(db, "SELECT current_setting('TimeZone'), CAST(TIMESTAMPTZ '2020-07-01 12:00:00+00' AS TEXT), "
+                 "to_char(TIMESTAMPTZ '2020-07-01 12:00:00+00', '[TZ]')", [(setting, shown, abbreviation)])
+    case(db, "SET TIME ZONE '+0330'", 'invalid value for parameter "TimeZone": "+0330"')
+    for sql, want in (
+            ("to_char(TIMESTAMP '2020-07-01 12:00:00', 'HH24:MI [TZ] [tz] [OF] [TZH] [TZM]')",
+             "12:00 [] [] [+00] [+00] [00]"),
+            ("to_char(TIMESTAMP '2020-07-01 12:00:00', 'FMOF')", "+0"),
+            ("to_char(DATE '2020-01-01', 'YYYY-MM-DD HH24:MI:SS TZ tz OF')", "2020-01-01 00:00:00 UTC utc +00"),
+            ("to_char(DATE '2020-01-01', 'FMDD Month YYYY HH12 AM')", "1 January   2020 12 AM"),
+            ("to_char(TIMESTAMP '2020-01-01 00:00:01', 'SSSS SSSSS FMSSSS')", "1 1 1"),
+            ("to_char(TIMESTAMP '2020-01-09 00:00:01', 'W')", "2"),
+            ("date_trunc('decade', TIMESTAMP '1999-01-01')", "1990-01-01 00:00:00"),
+            ("date_trunc('decades', TIMESTAMP '1973-07-09 16:18:47')", "1970-01-01 00:00:00"),
+            ("date_trunc('century', TIMESTAMP '2000-12-31')", "1901-01-01 00:00:00"),
+            ("date_trunc('century', TIMESTAMP '2001-01-01')", "2001-01-01 00:00:00"),
+            ("date_trunc('millennium', TIMESTAMP '2000-06-01')", "1001-01-01 00:00:00"),
+            ("date_trunc('mil', TIMESTAMP '2001-06-01')", "2001-01-01 00:00:00"),
+            ("date_trunc('c', DATE '0050-06-01')", "0001-01-01 00:00:00+00"),
+            ("date_trunc('ms', TIMESTAMP '2020-01-01 12:00:00.123456')", "2020-01-01 12:00:00.123"),
+            ("date_trunc('MILLISECONDS', TIMESTAMP '2020-01-01 12:00:00.123456')", "2020-01-01 12:00:00.123"),
+            ("date_trunc('microseconds', TIMESTAMP '2020-01-01 12:00:00.123456')", "2020-01-01 12:00:00.123456"),
+            ("date_trunc('hrs', TIMESTAMP '2020-01-01 12:34:56')", "2020-01-01 12:00:00"),
+            ("extract(julian FROM TIMESTAMP '2020-01-01 12:00:00')", "2458850.50000000000000000000"),
+            ("extract(julian FROM TIMESTAMP '2020-01-01 00:00:00')", "2458850.0000000000000000000000000000"),
+            ("extract(julian FROM TIMESTAMP '0001-01-01 23:59:59.999999')", "1721426.99999999998842592593"),
+            ("extract(julian FROM DATE '2020-01-01')", "2458850"), ("extract(j FROM DATE '2020-01-01')", "2458850"),
+            ("extract(jd FROM DATE '2020-01-01')", "2458850"),
+            ("extract(m FROM TIMESTAMP '2020-03-04 05:06:07')", "6"),
+            ("extract(mm FROM TIMESTAMP '2020-03-04 05:06:07')", "6"),
+            ("extract(years FROM TIMESTAMP '2020-03-04 05:06:07')", "2020"),
+            ("extract(hours FROM TIMESTAMP '2020-03-04 05:06:07')", "5"),
+            ("extract(secs FROM TIMESTAMP '2020-03-04 05:06:07.5')", "7.500000"),
+            ("extract('year' FROM TIMESTAMP '2020-03-04 05:06:07')", "2020"),
+            ("extract(\"YEAR\" FROM TIMESTAMP '2020-03-04 05:06:07')", "2020"),
+            ("extract(timezone_m FROM TIMESTAMPTZ '2020-03-04 05:06:07+00')", "0"),
+            ("date_part('hour', DATE '2020-03-04')", "0"), ("date_part('julian', DATE '2020-01-01')", "2458850"),
+            ("date_part('j', TIMESTAMP '2020-01-01 18:00:00')", "2458850.75")):
+        text(sql, want)
+    for sql, want in (
+            ("to_char(TIME '12:00:00', 'HH24 TZ')", "invalid format specification for an interval value"),
+            ("date_trunc('timezone', TIMESTAMP '2020-01-01')",
+             'unit "timezone" not supported for type timestamp without time zone'),
+            ("date_trunc('foo', TIMESTAMP '2020-01-01')", 'unit "foo" not recognized'),
+            ("date_trunc('dow', TIMESTAMP '2020-01-01')", 'unit "dow" not recognized'),
+            ("extract(timezone FROM TIMESTAMP '2020-03-04 05:06:07')",
+             'unit "timezone" not supported for type timestamp without time zone'),
+            ("extract(foo FROM TIMESTAMP '2020-03-04 05:06:07')", 'unit "foo" not recognized'),
+            ("extract(hour FROM DATE '2020-03-04')", 'unit "hour" not supported for type date'),
+            ("extract(microseconds FROM DATE '2020-03-04')", 'unit "microseconds" not supported for type date'),
+            ("extract(julian FROM TIME '12:00:00')", 'unit "julian" not supported for type time without time zone'),
+            ("extract(day FROM TIME '12:00:00')", 'unit "day" not supported for type time without time zone'),
+            ("extract(week FROM INTERVAL '10 days')", 'unit "week" not supported for type interval'),
+            ("extract(dow FROM INTERVAL '1 day')", 'unit "dow" not supported for type interval'),
+            ("date_part('timezone', DATE '2020-03-04')",
+             'unit "timezone" not supported for type timestamp without time zone')):
+        case(db, "SELECT " + sql, want)
+    case(db, "SET TIME ZONE INTERVAL '+01:00' HOUR TO MINUTE", [])
+    text("extract(julian FROM TIMESTAMPTZ '2020-01-01 12:00:00+00')", "2458850.54166666666666666667")
+    # Named zones' abbreviations, where the tz database is installed.
+    if run(db, "SET TIME ZONE 'Europe/Rome'") != []:
+        db.close()
+        return
+    for sql, want in (
+            ("to_char(DATE '2020-01-01', 'YYYY-MM-DD HH24:MI:SS TZ tz OF TZH TZM')",
+             "2020-01-01 00:00:00 CET cet +01 +01 00"),
+            ("to_char(DATE '2020-07-01', 'HH24 TZ OF TZH:TZM')", "00 CEST +02 +02:00"),
+            ("to_char(TIMESTAMPTZ '2020-07-01 12:00:00+00', 'HH24:MI TZ tz OF')", "14:00 CEST cest +02"),
+            ("to_char(TIMESTAMPTZ '2020-07-01 12:00:00+00', 'tzh tzm of Of Tz')", "+02 00 +02 Of Tz"),
+            ("to_char(TIMESTAMPTZ '2020-07-01 12:00:00+00', 'FMTZ FMtz FMOF')", "CEST cest +2"),
+            ("to_char(TIMESTAMPTZ '2020-07-01 12:00:00+00', 'TZTH TZHTH OFth')", "CEST +02 +02"),
+            ("to_char(TIMESTAMPTZ '1850-07-01 12:00:00+00', 'TZ OF')", "LMT +00:49")):
+        text(sql, want)
+    for zone, sql, want in (
+            ("America/New_York", "to_char(TIMESTAMPTZ '2020-07-01 12:00:00+00', 'TZ') || "
+                                 "to_char(TIMESTAMPTZ '2020-01-01 12:00:00+00', 'TZ')", "EDTEST"),
+            ("EST5EDT", "to_char(TIMESTAMPTZ '2020-07-01 12:00:00+00', 'HH24:MI TZ tz OF')", "08:00 EDT edt -04"),
+            ("America/St_Johns", "to_char(TIMESTAMPTZ '2020-01-01 12:00:00+00', 'TZ OF TZH TZM FMOF')",
+             "NST -03:30 -03 30 -3:30"),
+            ("Asia/Kathmandu", "to_char(TIMESTAMPTZ '2020-01-01 12:00:00+00', 'TZ OF')", "+0545 +05:45"),
+            ("America/Sao_Paulo", "to_char(TIMESTAMPTZ '2020-07-01 12:00:00+00', 'TZ OF')", "-03 -03"),
+            ("Europe/London", "to_char(TIMESTAMPTZ '2100-07-01 12:00:00+00', 'TZ')", "BST"),
+            ("GMT", "current_setting('TimeZone') || to_char(TIMESTAMPTZ '2020-07-01 12:00:00+00', ' TZ')",
+             "GMT GMT")):
+        case(db, "SET TIME ZONE '%s'" % zone, [])
+        text(sql, want)
+    db.close()
+
+
 def json_records(dsadb):
     """jsonb_to_record and jsonb_to_recordset with a column definition
     list: members cast to the columns' types, JSON columns as they are,
@@ -5190,6 +5315,7 @@ def main():
         numeric_power(dsadb)
         numeric_math(dsadb)
         numeric_results(dsadb)
+        zone_fields(dsadb)
         json_records(dsadb)
         json_populate(dsadb)
         group_keys(dsadb)

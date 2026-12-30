@@ -756,8 +756,7 @@ static db_status_t trunc_zoned(db_stmt_t *s, const db_instruction_t *ins, const 
     db = s->db;
     named = NULL;
     zone = 0;
-    if (!db_zone_text(args[2].u.basic.text.data, args[2].u.basic.text.size, &zone) &&
-        !(named = db_zone_find(db, args[2].u.basic.text.data, args[2].u.basic.text.size))) {
+    if (!db_pg_zone(db, args[2].u.basic.text.data, args[2].u.basic.text.size, &zone, &named)) {
         sprintf(message, "time zone \"%.*s\" not recognized",
                 (int)(args[2].u.basic.text.size < 100 ? args[2].u.basic.text.size : 100), args[2].u.basic.text.data);
         return db_fail_state(db, "22023", DB_RANGE, ins->offset, message);

@@ -35,6 +35,7 @@
 #endif
 
 #define ZONE_NAME 256
+#define ZONE_ABBREVIATION 16
 #define ZONE_FILE_LIMIT (1L << 20)
 #define ZONE_TRANSITIONS 100000UL
 
@@ -48,6 +49,7 @@ typedef struct zone_rule {
     long std_off, dst_off;          /* Seconds east of UTC. */
     int dst;
     rule_date_t start, end;         /* Daylight time begins (local standard time) and ends (local daylight time). */
+    char std_name[ZONE_ABBREVIATION], dst_name[ZONE_ABBREVIATION];   /* "CET", "CEST"; perhaps "". */
 } zone_rule_t;
 
 struct db_zone {
@@ -59,6 +61,10 @@ struct db_zone {
     long first;                     /* Before the first: time type 0. */
     int has_rule;
     zone_rule_t rule;
+    char *names;                    /* The file's abbreviations ("LMT", "CET"), each ended by '\0'. */
+    unsigned char *named;           /* Each transition's abbreviation: where in names it starts. */
+    unsigned char first_named;
+    int lenient;                    /* A POSIX TZ string only PostgreSQL's reading takes ('-05:30'). */
 };
 
 /* ---- the calendar (proleptic Gregorian, days since 1970-01-01) -------- */
@@ -117,17 +123,28 @@ static int letter(char c)
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
 
-/* A zone's abbreviation: three or more letters, or anything in <...>. */
-static const char *rule_name(const char *p)
+/* A zone's abbreviation: three or more letters, or anything in <...>,
+ * copied to name (its first ZONE_ABBREVIATION - 1 bytes). PostgreSQL
+ * takes fewer letters too, or none ('-05:30'): lenient. */
+static const char *rule_name(const char *p, char *name, int lenient)
 {
-    const char *start;
+    const char *start, *end;
+    size_t n;
     if (*p == '<') {
-        for (p++; *p && *p != '>'; p++)
+        for (start = ++p; *p && *p != '>'; p++)
             if (!letter(*p) && !digit(*p) && *p != '+' && *p != '-') return NULL;
-        return *p == '>' ? p + 1 : NULL;
+        if (*p != '>') return NULL;
+        end = p++;
+    } else {
+        for (start = p; letter(*p); p++) {}
+        end = p;
+        if (end - start < 3 && !lenient) return NULL;
     }
-    for (start = p; letter(*p); p++) {}
-    return p - start >= 3 ? p : NULL;
+    n = (size_t)(end - start);
+    if (n >= ZONE_ABBREVIATION) n = ZONE_ABBREVIATION - 1;
+    memcpy(name, start, n);
+    name[n] = '\0';
+    return p;
 }
 
 /* [+|-]hh[:mm[:ss]] in seconds, hours up to max. */
@@ -191,8 +208,8 @@ static const char *rule_date(const char *p, rule_date_t *d)
 }
 
 /* std offset [dst [offset] [,start[/time],end[/time]]]: offsets are hours
- * west of UTC, as POSIX writes them. */
-static int rule_parse(const char *text, size_t size, zone_rule_t *r)
+ * west of UTC, as POSIX writes them; std may be empty when lenient. */
+static int rule_parse(const char *text, size_t size, zone_rule_t *r, int lenient)
 {
     char buffer[128];
     const char *p;
@@ -201,12 +218,12 @@ static int rule_parse(const char *text, size_t size, zone_rule_t *r)
     memcpy(buffer, text, size);
     buffer[size] = '\0';
     memset(r, 0, sizeof(*r));
-    p = rule_name(buffer);
+    p = rule_name(buffer, r->std_name, lenient);
     if (p) p = rule_clock(p, &west, 24);
     if (!p) return 0;
     r->std_off = -west;
     if (!*p) return 1;
-    p = rule_name(p);
+    p = rule_name(p, r->dst_name, 0);
     if (!p) return 0;
     r->dst = 1;
     r->dst_off = r->std_off + 3600;
@@ -244,17 +261,23 @@ static double rule_when(const rule_date_t *d, long y)
     return (double)day * 86400.0 + (double)d->time;
 }
 
-static long rule_offset(const zone_rule_t *r, double t)
+/* Whether a rule keeps daylight time at the instant t. */
+static int rule_daylight(const zone_rule_t *r, double t)
 {
     double start, end;
     long y;
-    if (!r->dst) return r->std_off;
+    if (!r->dst) return 0;
     y = year_of_days(day_of(t + (double)r->std_off));
     start = rule_when(&r->start, y) - (double)r->std_off;
     end = rule_when(&r->end, y) - (double)r->dst_off;
-    if (start < end) return t >= start && t < end ? r->dst_off : r->std_off;
+    if (start < end) return t >= start && t < end;
     /* The southern hemisphere's: daylight time over the new year. */
-    return t >= end && t < start ? r->std_off : r->dst_off;
+    return !(t >= end && t < start);
+}
+
+static long rule_offset(const zone_rule_t *r, double t)
+{
+    return rule_daylight(r, t) ? r->dst_off : r->std_off;
 }
 
 /* ---- TZif ------------------------------------------------------------- */
@@ -274,6 +297,25 @@ static long be32_signed(const unsigned char *p)
 static double be64(const unsigned char *p)
 {
     return (double)be32_signed(p) * 4294967296.0 + (double)be32(p + 4);
+}
+
+/* Where a time type's abbreviation starts among the file's charcnt bytes
+ * of them: its index, or charcnt (the empty one) past them. */
+static unsigned char type_name(const unsigned char *type, unsigned long charcnt)
+{
+    return type[5] < charcnt ? type[5] : (unsigned char)(charcnt < 255 ? charcnt : 255);
+}
+
+static void zone_release(db_t *db, struct db_zone *z)
+{
+    db_free(db, z->at);
+    db_free(db, z->after);
+    db_free(db, z->named);
+    db_free(db, z->names);
+    z->at = NULL;
+    z->after = NULL;
+    z->named = NULL;
+    z->names = NULL;
 }
 
 /* The zone of a TZif file's bytes; 0 when they are not one. */
@@ -315,15 +357,18 @@ static int tzif_parse(db_t *db, const unsigned char *data, size_t size, struct d
     z->count = timecnt;
     z->at = timecnt ? (double *)db_alloc(db, timecnt * sizeof(double)) : NULL;
     z->after = timecnt ? (long *)db_alloc(db, timecnt * sizeof(long)) : NULL;
+    z->named = timecnt ? (unsigned char *)db_alloc(db, timecnt) : NULL;
+    z->names = (char *)db_alloc(db, charcnt + 1);
     types = (long *)db_alloc(db, typecnt * sizeof(long));
-    if ((timecnt && (!z->at || !z->after)) || !types) {
-        db_free(db, z->at);
-        db_free(db, z->after);
+    if ((timecnt && (!z->at || !z->after || !z->named)) || !z->names || !types) {
+        zone_release(db, z);
         db_free(db, types);
-        z->at = NULL;
-        z->after = NULL;
         return -1;
     }
+    /* The abbreviations, each found by its type's index, past the last
+     * read as the empty one at the end. */
+    memcpy(z->names, p + timecnt * width + timecnt + typecnt * 6, charcnt);
+    z->names[charcnt] = '\0';
     for (i = 0; i < typecnt; i++) types[i] = be32_signed(p + timecnt * width + timecnt + 6 * i);
     for (i = 0; i < timecnt; i++) {
         unsigned char type;
@@ -334,15 +379,18 @@ static int tzif_parse(db_t *db, const unsigned char *data, size_t size, struct d
             return 0;
         }
         z->after[i] = types[type];
+        z->named[i] = type_name(p + timecnt * width + timecnt + 6 * type, charcnt);
     }
     z->first = types[0];
+    z->first_named = type_name(p + timecnt * width + timecnt, charcnt);
     db_free(db, types);
     p += block;
     /* The footer: a POSIX TZ string for the instants past the last. */
     if (width == 8 && p < end && *p == '\n') {
         const unsigned char *close;
         close = (const unsigned char *)memchr(p + 1, '\n', (size_t)(end - p - 1));
-        if (close && close > p + 1) z->has_rule = rule_parse((const char *)p + 1, (size_t)(close - p - 1), &z->rule);
+        if (close && close > p + 1)
+            z->has_rule = rule_parse((const char *)p + 1, (size_t)(close - p - 1), &z->rule, 0);
     }
     return 1;
 }
@@ -450,7 +498,9 @@ static int load_file(db_t *db, FILE *f, struct db_zone *z)
     return ok;
 }
 
-const db_zone_t *db_zone_find(db_t *db, const char *name, size_t size)
+/* A zone by its name: a file's, or a POSIX TZ string (lenient: one
+ * whose abbreviation is empty or short, as PostgreSQL takes them). */
+static const db_zone_t *zone_find(db_t *db, const char *name, size_t size, int lenient)
 {
     struct db_zone *z;
     const char *dirs[7];
@@ -458,12 +508,12 @@ const db_zone_t *db_zone_find(db_t *db, const char *name, size_t size)
     size_t k, n;
     zone_rule_t rule;
     int loaded;
-    if (!good_name(name, size) && !rule_parse(name, size, &rule)) return NULL;
+    if (!good_name(name, size) && !rule_parse(name, size, &rule, lenient)) return NULL;
     if (size >= ZONE_NAME) return NULL;
     memcpy(wanted, name, size);
     wanted[size] = '\0';
     for (z = db->zones; z; z = z->next)
-        if (same_letters(z->name, wanted)) return z;
+        if (same_letters(z->name, wanted) && (lenient || !z->lenient)) return z;
     z = (struct db_zone *)db_alloc(db, sizeof(*z));
     if (!z) return NULL;
     memset(z, 0, sizeof(*z));
@@ -483,6 +533,7 @@ const db_zone_t *db_zone_find(db_t *db, const char *name, size_t size)
             if (!f) continue;
             loaded = load_file(db, f, z);
             fclose(f);
+            if (loaded <= 0) zone_release(db, z);
             if (loaded < 0) {
                 db_free(db, z);
                 return NULL;
@@ -490,9 +541,10 @@ const db_zone_t *db_zone_find(db_t *db, const char *name, size_t size)
             if (loaded) strcpy(z->name, found);
         }
     }
-    if (!loaded && rule_parse(name, size, &z->rule)) {
+    if (!loaded && rule_parse(name, size, &z->rule, lenient)) {
         z->has_rule = 1;
         z->first = z->rule.std_off;
+        z->lenient = !rule_parse(name, size, &rule, 0);
         strcpy(z->name, wanted);
         loaded = 1;
     }
@@ -505,6 +557,19 @@ const db_zone_t *db_zone_find(db_t *db, const char *name, size_t size)
     return z;
 }
 
+const db_zone_t *db_zone_find(db_t *db, const char *name, size_t size)
+{
+    return zone_find(db, name, size, 0);
+}
+
+/* A zone's name read as PostgreSQL reads one: a POSIX TZ string's
+ * abbreviation may be short or empty, so '-05:30' is five and a half
+ * hours east of Greenwich. */
+const db_zone_t *db_zone_find_lenient(db_t *db, const char *name, size_t size)
+{
+    return zone_find(db, name, size, 1);
+}
+
 const char *db_zone_name(const db_zone_t *z)
 {
     return z->name;
@@ -515,8 +580,7 @@ void db_zones_close(db_t *db)
     struct db_zone *z;
     while ((z = db->zones) != NULL) {
         db->zones = z->next;
-        db_free(db, z->at);
-        db_free(db, z->after);
+        zone_release(db, z);
         db_free(db, z);
     }
 }
@@ -539,6 +603,30 @@ static long offset_at(const struct db_zone *z, double t)
         else hi = mid;
     }
     return z->after[lo];
+}
+
+/* The abbreviation in use at the instant t ("CET", "CEST", "LMT"); ""
+ * for none. */
+const char *db_zone_abbreviation(const db_zone_t *z, double t)
+{
+    size_t lo, hi;
+    if (!z->count || t < z->at[0]) {
+        if (!z->count && z->has_rule) return rule_daylight(&z->rule, t) ? z->rule.dst_name : z->rule.std_name;
+        return z->names ? z->names + z->first_named : "";
+    }
+    if (t >= z->at[z->count - 1]) {
+        if (z->has_rule) return rule_daylight(&z->rule, t) ? z->rule.dst_name : z->rule.std_name;
+        return z->names + z->named[z->count - 1];
+    }
+    lo = 0;
+    hi = z->count - 1;
+    while (lo + 1 < hi) {
+        size_t mid;
+        mid = lo + (hi - lo) / 2;
+        if (z->at[mid] <= t) lo = mid;
+        else hi = mid;
+    }
+    return z->names + z->named[lo];
 }
 
 /* The first change of displacement after t, if there is one. */

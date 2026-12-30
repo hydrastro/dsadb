@@ -97,6 +97,53 @@ const db_call_t *db_overload(const db_call_t *call, const db_value_t *args)
     return best;
 }
 
+/* Whether PostgreSQL's EXTRACT has field op for a value of type. */
+static int extract_takes(db_op_t op, int type)
+{
+    int zone, time_field, date_field;
+    zone = op == OP_TZ_HOUR || op == OP_TZ_MINUTE || op == OP_TZ_SECONDS;
+    time_field = op >= OP_HOUR && op <= OP_EPOCH;
+    date_field = (op >= OP_YEAR && op <= OP_ISOYEAR) || op == OP_EPOCH || op == OP_JULIAN;
+    switch (type) {
+    case DB_DATE: return date_field;
+    case DB_TIME: return time_field;
+    case DB_TIME_TZ: return time_field || zone;
+    case DB_TIMESTAMP: return !zone;
+    case DB_TIMESTAMP_TZ: return 1;
+    case DB_INTERVAL:
+        return op == OP_YEAR || op == OP_MONTH || op == OP_DAY || op == OP_QUARTER || op == OP_DECADE ||
+               op == OP_CENTURY || op == OP_MILLENNIUM || time_field;
+    case DB_INTERVAL_YM: return op == OP_YEAR || op == OP_MONTH;
+    case DB_INTERVAL_DT:
+        return op == OP_DAY || op == OP_HOUR || op == OP_MINUTE || op == OP_SECOND || op == OP_EPOCH;
+    default: return 0;
+    }
+}
+
+/* PostgreSQL's error for a field its EXTRACT has not for the type. */
+static db_status_t unit_refused(db_t *db, const db_instruction_t *ins, db_op_t op, int type)
+{
+    static const struct { db_op_t op; const char *name; } units[] = {
+        {OP_YEAR, "year"}, {OP_MONTH, "month"}, {OP_DAY, "day"}, {OP_QUARTER, "quarter"}, {OP_DOY, "doy"},
+        {OP_ISODOW, "isodow"}, {OP_DOW, "dow"}, {OP_DECADE, "decade"}, {OP_CENTURY, "century"},
+        {OP_MILLENNIUM, "millennium"}, {OP_WEEK, "week"}, {OP_ISOYEAR, "isoyear"}, {OP_HOUR, "hour"},
+        {OP_MINUTE, "minute"}, {OP_SECOND, "second"}, {OP_MILLISECOND, "milliseconds"},
+        {OP_MICROSECOND, "microseconds"}, {OP_EPOCH, "epoch"}, {OP_TZ_HOUR, "timezone_hour"},
+        {OP_TZ_MINUTE, "timezone_minute"}, {OP_TZ_SECONDS, "timezone"}, {OP_JULIAN, "julian"}
+    };
+    char message[120];
+    const char *unit, *name;
+    size_t i;
+    unit = "";
+    for (i = 0; i < sizeof(units) / sizeof(units[0]); i++)
+        if (units[i].op == op) unit = units[i].name;
+    name = type == DB_DATE ? "date" : type == DB_TIME ? "time without time zone" :
+           type == DB_TIME_TZ ? "time with time zone" : type == DB_TIMESTAMP ? "timestamp without time zone" :
+           type == DB_TIMESTAMP_TZ ? "timestamp with time zone" : "interval";
+    sprintf(message, "unit \"%s\" not supported for type %s", unit, name);
+    return db_fail_state(db, "0A000", DB_TYPE, ins->offset, message);
+}
+
 db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
                            const db_value_t *args, int *out)
 {
@@ -524,24 +571,21 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
                ins->value.u.basic.integer > UNIT_DAY ? DB_TIMESTAMP : (int)args[1].u.basic.integer;
         return DB_OK;
     }
-    if (op >= OP_YEAR && op <= OP_EPOCH && (int)args[0].u.basic.integer == DB_INTERVAL) {
-        /* PostgreSQL's interval: its fields but the calendar's own. */
-        if (op == OP_DOY || op == OP_ISODOW || op == OP_DOW || op == OP_WEEK || op == OP_ISOYEAR) goto mismatch;
-        *out = op == OP_SECOND || op == OP_MILLISECOND || op == OP_EPOCH ? DB_DECIMAL : DB_INTEGER;
-        return DB_OK;
-    }
-    if (op >= OP_YEAR && op <= OP_EPOCH && db_is_interval((int)args[0].u.basic.integer)) {
+    if ((op >= OP_YEAR && op <= OP_EPOCH) || op == OP_TZ_HOUR || op == OP_TZ_MINUTE || op == OP_TZ_SECONDS ||
+        op == OP_JULIAN) {
+        /* EXTRACT's fields, each of the types PostgreSQL has it for
+         * (0A000 for the others): of a value WITH TIME ZONE, those of
+         * its local time; date_part's (value set) reads a date as a
+         * timestamp. */
         actual = (int)args[0].u.basic.integer;
-        if (actual == DB_INTERVAL_YM ? op != OP_YEAR && op != OP_MONTH :
-            op != OP_DAY && op != OP_HOUR && op != OP_MINUTE && op != OP_SECOND && op != OP_EPOCH)
+        if (actual == DB_DATE && ins->value.u.basic.integer) actual = DB_TIMESTAMP;
+        if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_INTERVAL && !db_is_interval(actual) &&
+            !db_is_temporal(actual))
             goto mismatch;
-        *out = op == OP_SECOND || op == OP_EPOCH ? DB_DECIMAL : DB_INTEGER;
-        return DB_OK;
-    }
-    if (op == OP_TZ_HOUR || op == OP_TZ_MINUTE || op == OP_TZ_SECONDS) {
-        actual = (int)args[0].u.basic.integer;
-        if (actual != DB_NULL && actual != DB_UNKNOWN && !db_has_zone(actual)) goto mismatch;
-        *out = DB_INTEGER;
+        if (actual != DB_NULL && actual != DB_UNKNOWN && !extract_takes(op, actual))
+            return unit_refused(s->db, ins, op, actual);
+        *out = op == OP_SECOND || op == OP_EPOCH || op == OP_JULIAN ||
+               (op == OP_MILLISECOND && !db_is_interval(actual)) ? DB_DECIMAL : DB_INTEGER;
         return DB_OK;
     }
     if (op == OP_AT_ZONE) {
@@ -550,7 +594,9 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         if (actual != DB_NULL && actual != DB_UNKNOWN && !db_is_temporal(actual)) goto mismatch;
         if (ins->index == 2) {
             type = (int)args[1].u.basic.integer;
-            if (type != DB_NULL && type != DB_UNKNOWN && type != DB_INTERVAL_DT && type != DB_TEXT) goto mismatch;
+            if (type != DB_NULL && type != DB_UNKNOWN && type != DB_INTERVAL_DT && type != DB_INTERVAL &&
+                type != DB_TEXT)
+                goto mismatch;
         }
         if (db_zoneless(actual) == DB_TIME) *out = DB_TIME_TZ;
         else if (ins->value.u.basic.integer)
@@ -558,16 +604,6 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
              * its timestamptz) to the local time; a local one to the instant. */
             *out = actual == DB_TIMESTAMP || actual == DB_DATE ? DB_TIMESTAMP_TZ : DB_TIMESTAMP;
         else *out = DB_TIMESTAMP_TZ;
-        return DB_OK;
-    }
-    if (op >= OP_YEAR && op <= OP_EPOCH) {
-        actual = (int)args[0].u.basic.integer;
-        /* Fields of a value WITH TIME ZONE are those of its local time. */
-        if (op != OP_EPOCH) actual = db_zoneless(actual);
-        if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_TIMESTAMP &&
-            (op == OP_EPOCH ? !db_is_temporal(actual) : actual != (op <= OP_ISOYEAR ? DB_DATE : DB_TIME)))
-            goto mismatch;
-        *out = op == OP_SECOND || op == OP_MILLISECOND || op == OP_EPOCH ? DB_DECIMAL : DB_INTEGER;
         return DB_OK;
     }
     if ((op == OP_MAKE_TIMESTAMP && ins->index != 2) || op == OP_MAKE_TIMESTAMPTZ) {

@@ -181,22 +181,82 @@ static void split(const db_value_t *v, parts_t *p)
     }
 }
 
+/* A zone's pattern at i, in upper or lower case: 'H' for TZH, 'M' for
+ * TZM, 'O' for OF, 'T' for TZ, 't' for tz; 0 for none. */
+static int zone_word(const char *f, size_t n, size_t i)
+{
+    static const char *const words[5] = { "TZH", "TZM", "OF", "TZ", "tz" };
+    static const char kinds[5] = { 'H', 'M', 'O', 'T', 't' };
+    size_t k, j, length;
+    for (k = 0; k < 5; k++) {
+        int upper, lower;
+        length = strlen(words[k]);
+        if (i + length > n) continue;
+        upper = lower = 1;
+        for (j = 0; j < length; j++) {
+            char c, w;
+            c = f[i + j];
+            w = words[k][j];
+            if (w >= 'a' && w <= 'z') w = (char)(w - 32);
+            if (c != w) upper = 0;
+            if (c != w + 32) lower = 0;
+        }
+        if (k == 3 ? upper : k == 4 ? lower : upper || lower) return kinds[k];
+    }
+    return 0;
+}
+
+/* A zone's field: TZ's abbreviation (upper case, tz lower), "" for a
+ * value without a zone; OF, TZH and TZM its displacement, +00 without. */
+static void put_zone(out_text_t *o, const parts_t *p, const char *name, int which, int fill)
+{
+    long zone;
+    zone = p->zone < 0 ? -p->zone : p->zone;
+    if (which == 'T' || which == 't') {
+        put_name(o, p->zoned ? name : "", which == 'T', 0, 0, 0);
+        return;
+    }
+    if (which != 'M') {
+        put_bytes(o, p->zone < 0 ? "-" : "+", 1);
+        put_number(o, zone / 60, 2, which == 'O' && fill);
+    }
+    if (which == 'M') put_number(o, zone % 60, 2, 0);
+    else if (which == 'O' && zone % 60) {
+        put_bytes(o, ":", 1);
+        put_number(o, zone % 60, 2, 0);
+    }
+}
+
 /* TO_CHAR(datetime, format). */
 static db_status_t format_datetime(db_stmt_t *s, const db_value_t *v, const db_text_t *fmt, db_value_t *out)
 {
     out_text_t o;
     parts_t p;
-    const char *f;
+    const char *f, *abbreviation;
+    char abbreviation_text[16];
     size_t i, n;
     int fill, upper, initial, ordinal;
     long value;
     memset(&o, 0, sizeof(o));
     o.s = s;
-    {
+    abbreviation = "";
+    if (v->type == DB_DATE) {
+        /* A date as PostgreSQL formats it: the timestamptz of its
+         * midnight in the session's zone. */
+        db_value_t midnight;
+        midnight = *v;
+        midnight.type = DB_TIMESTAMP;
+        midnight.u.temporal.second = midnight.u.temporal.microsecond = 0;
+        split(&midnight, &p);
+        p.zoned = 1;
+        p.zone = db_session_minutes_for(s->db, &midnight);
+        abbreviation = db_zone_abbreviation_local(s->db, &midnight, p.zone, abbreviation_text);
+    } else {
         /* timestamptz in the session's zone, as timestamptz_model reads it. */
         db_value_t shown;
         shown = db_zone_reading(s->db, v);
         split(&shown, &p);
+        if (p.zoned) abbreviation = db_zone_abbreviation_of(s->db, &shown, abbreviation_text);
     }
     f = fmt->data;
     n = fmt->size;
@@ -319,6 +379,7 @@ static db_status_t format_datetime(db_stmt_t *s, const db_value_t *v, const db_t
                 FIELD("YY", p.year % 100, 2)
                 FIELD("IW", p.iso_week, 2)
                 FIELD("WW", (p.doy - 1) / 7 + 1, 2)
+                FIELD("W", (p.day - 1) / 7 + 1, 1)
                 FIELD("DDD", p.doy, 3)
                 FIELD("DD", p.day, 2)
                 FIELD("ID", p.dow + 1, 1)
@@ -334,8 +395,8 @@ static db_status_t format_datetime(db_stmt_t *s, const db_value_t *v, const db_t
                 FIELD("HH12", p.hour % 12 ? p.hour % 12 : 12, 2)
                 FIELD("HH", p.hour % 12 ? p.hour % 12 : 12, 2)
                 FIELD("MI", p.minute, 2)
-                FIELD("SSSSS", p.hour * 3600 + p.minute * 60 + p.second, 5)
-                FIELD("SSSS", p.hour * 3600 + p.minute * 60 + p.second, 5)
+                FIELD("SSSSS", p.hour * 3600 + p.minute * 60 + p.second, 0)
+                FIELD("SSSS", p.hour * 3600 + p.minute * 60 + p.second, 0)
                 FIELD("SS", p.second, 2)
                 FIELD("MS", p.microsecond / 1000, 3)
                 FIELD("US", p.microsecond, 6)
@@ -358,23 +419,28 @@ static db_status_t format_datetime(db_stmt_t *s, const db_value_t *v, const db_t
                     continue;
                 }
             }
-            if (p.zoned && !continue_after) {
-                long zone;
-                zone = p.zone < 0 ? -p.zone : p.zone;
-                if (starts(f, n, i, "TZH")) {
-                    put_bytes(&o, p.zone < 0 ? "-" : "+", 1);
-                    put_number(&o, zone / 60, 2, 0);
-                    i += 3;
+            if (!continue_after && p.dated) {
+                /* The zone's fields; a timestamp's, of no zone, are empty
+                 * and +00 (PostgreSQL's). A suffix TH changes nothing. */
+                int which;
+                which = zone_word(f, n, i);
+                if (which) {
+                    put_zone(&o, &p, abbreviation, which, fill);
+                    i += which == 'H' || which == 'M' ? 3 : 2;
+                    if (starts(f, n, i, "TH")) i += 2;
                     continue;
                 }
-                if (starts(f, n, i, "TZM")) { put_number(&o, zone % 60, 2, 0); i += 3; continue; }
-                if (starts(f, n, i, "OF")) {
-                    put_bytes(&o, p.zone < 0 ? "-" : "+", 1);
-                    put_number(&o, zone / 60, 2, 0);
-                    if (zone % 60) { put_bytes(&o, ":", 1); put_number(&o, zone % 60, 2, 0); }
-                    i += 2;
-                    continue;
-                }
+            } else if (!continue_after && zone_word(f, n, i)) {
+                /* A time formats as PostgreSQL's interval does, with no
+                 * zone; TIME WITH TIME ZONE has its displacement. */
+                int which;
+                which = zone_word(f, n, i);
+                if (!p.zoned)
+                    return db_fail_state(s->db, "22007", DB_RANGE, 0,
+                                         "invalid format specification for an interval value");
+                put_zone(&o, &p, abbreviation, which, fill);
+                i += which == 'H' || which == 'M' ? 3 : 2;
+                continue;
             }
             if (continue_after) {
                 /* A number may take an ordinal suffix: DDth, DDTH. */
