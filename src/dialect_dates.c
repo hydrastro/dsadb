@@ -291,6 +291,12 @@ static db_status_t sqlserver_datepart(db_stmt_t *stmt, const db_instruction_t *i
 db_status_t db_dialect_date_function(db_stmt_t *stmt, const db_instruction_t *ins, const db_value_t *args,
                                      db_value_t *out)
 {
+    if (db_infinite(&args[0])) {
+        /* An infinite date: truncated, itself; its parts, none. */
+        if (ins->op == OP_ORACLE_TRUNC) *out = args[0];
+        else db_value_clear(out);
+        return DB_OK;
+    }
     if (ins->op == OP_MYSQL_WEEK || ins->op == OP_MYSQL_YEARWEEK) return mysql_week(stmt->db, ins, args, out);
     if (ins->op == OP_ORACLE_TRUNC) return oracle_trunc(stmt->db, ins, args, out);
     return sqlserver_datepart(stmt, ins, args, out);

@@ -157,7 +157,8 @@ records all use this encoding.
 Column types 6, 7 and 8 denote DATE, TIME and TIMESTAMP. TIME and
 TIMESTAMP add one fractional-precision byte after the flags (0 through 6).
 A present DATE stores one little-endian u32 day ordinal, with 0001-01-01
-as zero and 9999-12-31 as 3652058. A present TIME stores seconds since
+as zero and 9999-12-31 as 3652058; 3652059 is `infinity` and 0xFFFFFFFF
+`-infinity`, with zero time fields. A present TIME stores seconds since
 midnight and fractional microseconds in two little-endian u32 fields.
 A TIMESTAMP stores the ordinal followed by both time fields. The reader
 validates each range and the fractional precision declared by the column.

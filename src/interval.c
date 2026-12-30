@@ -618,6 +618,13 @@ static db_status_t add_months_to(db_t *db, db_value_t *datetime, double months, 
  * cascading, and datetimes moved by months and days on the calendar (in
  * the session's zone for a timestamptz read as PostgreSQL's), then the
  * time. A DATE so moved is a TIMESTAMP. */
+/* The interval between infinite datetimes, which an interval here
+ * cannot hold (PostgreSQL 17's is infinite). */
+static db_status_t infinite_difference(db_t *db, size_t offset)
+{
+    return db_fail_state(db, "22008", DB_RANGE, offset, "interval out of range");
+}
+
 static db_status_t pg_arithmetic(db_t *db, db_op_t op, const db_value_t *a, const db_value_t *b, size_t offset,
                                  db_value_t *out)
 {
@@ -626,6 +633,7 @@ static db_status_t pg_arithmetic(db_t *db, db_op_t op, const db_value_t *a, cons
     ib = db_is_any_interval(b->type);
     if (op == OP_POS) return db_pgi_from(db, a, offset, out);
     if (op == OP_NEG) return db_pgi_negate(db, a, offset, out);
+    if (!ia && !ib && (db_infinite(a) || db_infinite(b))) return infinite_difference(db, offset);
     if (!ia && !ib) return db_pgi_difference(db, a, b, offset, out);
     if (op == OP_MUL || op == OP_DIV) {
         const db_value_t *factor;
@@ -640,6 +648,12 @@ static db_status_t pg_arithmetic(db_t *db, db_op_t op, const db_value_t *a, cons
         db_status_t status;
         when = ia ? b : a;
         amount = ia ? a : b;
+        if (db_infinite(when)) {
+            /* Infinity moved is infinity (a date's, a timestamp's). */
+            *out = *when;
+            if (out->type == DB_DATE) out->type = DB_TIMESTAMP;
+            return DB_OK;
+        }
         db_pgi_of(amount, &months, &days, &micros);
         if (op == OP_SUB) {
             months = -months;
@@ -691,6 +705,7 @@ db_status_t db_interval_arithmetic(db_t *db, db_op_t op, const db_value_t *a, co
         }
         return DB_OK;
     }
+    if (!ia && !ib && (db_infinite(a) || db_infinite(b))) return infinite_difference(db, offset);
     if (!ia && !ib) {
         /* datetime - datetime */
         span_t s;
@@ -740,6 +755,11 @@ db_status_t db_interval_arithmetic(db_t *db, db_op_t op, const db_value_t *a, co
         when = ia ? b : a;
         amount = ia ? a : b;
         negate = op == OP_SUB;
+        if (db_infinite(when)) {
+            *out = *when;
+            if (out->type == DB_DATE && amount->type != DB_INTERVAL_YM) out->type = DB_TIMESTAMP;
+            return DB_OK;
+        }
         if (when->type == DB_TIMESTAMP_TZ) {
             /* Months move the local datetime, in the value's own zone or,
              * as PostgreSQL reads timestamptz, the session's; there whole

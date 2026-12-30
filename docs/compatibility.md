@@ -412,15 +412,16 @@ mask, and `inet || text` takes the address as written, without the
 The built-in [range types](sql.md#range-types) give PostgreSQL's text,
 order, operators and functions. A `tstzrange` keeps its bounds in the
 time zone of the session that wrote them, where PostgreSQL shows them in
-the reading session's; dates, timestamps and numbers have no infinite
-values here, so neither do their ranges' bounds; `CREATE TYPE ... AS
-RANGE` is not there yet. `min` and `max` of ranges work, where
-PostgreSQL 17 has none, and a multirange's `+`, `*` and `-` take a
-range beside it, where PostgreSQL's take only multiranges (42883).
-[Exclusion constraints](sql.md#exclusion-constraints) take columns with
-`=`, `<>`, `&&` and `-|-`, not expressions, a `WHERE` clause or
-`DEFERRABLE`, and are checked with a pass over the table where
-PostgreSQL searches the constraint's index.
+the reading session's; numbers have no infinite values here, so neither
+do their ranges' bounds (dates and timestamps do:
+`daterange('2020-01-01', 'infinity')`); `CREATE TYPE ... AS RANGE` is
+not there yet. `min` and `max` of ranges work, where PostgreSQL 17 has
+none, and a multirange's `+`, `*` and `-` take a range beside it, where
+PostgreSQL's take only multiranges (42883). [Exclusion
+constraints](sql.md#exclusion-constraints) take columns with `=`, `<>`,
+`&&` and `-|-`, not expressions, a `WHERE` clause or `DEFERRABLE`, and
+are checked with a pass over the table where PostgreSQL searches the
+constraint's index.
 
 More of PostgreSQL's built-in functions give what PostgreSQL's give,
 their errors and SQLSTATEs too (`src/builtins.c`):
@@ -819,7 +820,11 @@ Dates and times read PostgreSQL's special words too, in any case:
 `epoch` (1970-01-01 00:00:00 UTC), `allballs` (a TIME's midnight), and
 `now`, `today`, `tomorrow` and `yesterday`, from the clock in the
 session's time zone when the value is read, so `DEFAULT 'now'` is the
-time of each insert. `infinity` and `-infinity` are refused (0A000).
+time of each insert. `infinity` and `-infinity` are the values after
+and before all others ([details](sql.md#dates-times-and-timestamps));
+EXTRACT of a field such as YEAR or EPOCH of one is NULL, where
+PostgreSQL's is -Infinity or Infinity, and a difference of timestamps
+with one is 22008, where PostgreSQL 17's is an infinite interval.
 
 Arrays take PostgreSQL's `a @> b` (every element of b is in a), `a <@ b`
 (the other way) and `a && b` (an element in common), and their functions

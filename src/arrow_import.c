@@ -616,6 +616,13 @@ static db_status_t read_value(db_t *db, const struct ArrowArray *a, const field_
         return decimal_value(db, data + (size_t)f->width * (size_t)i, f, out);
     case I_DATE32: case I_DATE64:
         v = f->kind == I_DATE32 ? signed_at(data + 4 * i, 4) : floor_div(signed_at(data + 8 * i, 8), 86400000L);
+        if (f->kind == I_DATE32 && (v >= 2147483647L || v <= -2147483647L)) {
+            /* DuckDB's infinity and -infinity. */
+            db_value_clear(out);
+            out->type = DB_DATE;
+            out->u.temporal.day = v > 0 ? DB_DAY_INFINITY : DB_DAY_NEG_INFINITY;
+            return DB_OK;
+        }
         if (v < -EPOCH_DAY || v > LAST_DAY - EPOCH_DAY) return value_error(db, "22008", "date out of range");
         out->type = DB_DATE;
         out->u.temporal.day = v + EPOCH_DAY;
@@ -629,6 +636,13 @@ static db_status_t read_value(db_t *db, const struct ArrowArray *a, const field_
         out->u.temporal.microsecond = micros % 1000000L;
         return DB_OK;
     case I_TIMESTAMP:
+        v = signed_at(data + 8 * i, 8);
+        if (v == LONG_MAX || v <= -LONG_MAX) {
+            db_value_clear(out);
+            out->type = f->zoned ? DB_TIMESTAMP_TZ : DB_TIMESTAMP;
+            out->u.temporal.day = v > 0 ? DB_DAY_INFINITY : DB_DAY_NEG_INFINITY;
+            return DB_OK;
+        }
         if (!micros_of(signed_at(data + 8 * i, 8), f->unit, (LAST_DAY + 1) * MICROS_PER_DAY, 0, &micros))
             return value_error(db, "22008", "timestamp out of range");
         return timestamp_value(db, micros, f, out);

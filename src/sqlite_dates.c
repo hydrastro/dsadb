@@ -716,6 +716,7 @@ static int is_date(db_stmt_t *stmt, const db_value_t *args, size_t count, sdt_t 
         return 0;
     }
     if (db_is_numeric(args[0].type)) set_raw_number(p, db_to_double(&args[0]));
+    else if (db_infinite(&args[0])) return 1;   /* No date, as SQLite reads 'infinity'. */
     else if (db_is_temporal(args[0].type)) {
         /* A datetime of this engine: its UTC instant when it has a zone. */
         const db_temporal_t *t;

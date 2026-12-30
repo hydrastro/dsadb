@@ -223,6 +223,14 @@ db_status_t db_prepare_sql(db_t *db, const char *sql, db_stmt_t **out);
  * FORMAT JSON creates a fragment for its immediate parent; never stored. */
 #define DB_JSON_FRAGMENT 29
 #define DB_LAST_DAY 3652058L
+/* PostgreSQL's infinity and -infinity of a DATE, TIMESTAMP or TIMESTAMP
+ * WITH TIME ZONE: the day after the last and the one before the first
+ * (time 0, displacement 0), so that they sort after and before every
+ * other value. */
+#define DB_DAY_INFINITY (DB_LAST_DAY + 1L)
+#define DB_DAY_NEG_INFINITY (-1L)
+#define db_infinite(v) (((v)->type == DB_DATE || (v)->type == DB_TIMESTAMP || (v)->type == DB_TIMESTAMP_TZ) && \
+                        ((v)->u.temporal.day > DB_LAST_DAY || (v)->u.temporal.day < 0))
 #define DB_PRECISION 38
 #define DB_LAST_TYPE DB_RECORD
 /* Interval fields and qualifiers: start * 16 + end. */

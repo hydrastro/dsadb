@@ -347,6 +347,28 @@ static long digits_at(const char *s, size_t n, size_t *i, int count)
     return v;
 }
 
+/* 1 for the text "infinity", -1 for "-infinity", else 0. */
+static int infinity_text(const char *s, size_t n)
+{
+    if (n == 8 && !memcmp(s, "infinity", 8)) return 1;
+    if (n == 9 && !memcmp(s, "-infinity", 9)) return -1;
+    return 0;
+}
+
+/* Whether 8 bytes are an int64's greatest (1) or least (-1). */
+static int infinity_micros(const unsigned char *p)
+{
+    size_t k;
+    int top, bottom;
+    top = p[0] == 0x7F;
+    bottom = p[0] == 0x80;
+    for (k = 1; k < 8; k++) {
+        if (p[k] != 0xFF) top = 0;
+        if (p[k] != 0) bottom = 0;
+    }
+    return top ? 1 : bottom ? -1 : 0;
+}
+
 /* "[-]YYYY-MM-DD": days from 2000-01-01. */
 static int parse_date(const char *s, size_t n, size_t *i, long *days)
 {
@@ -1805,6 +1827,12 @@ static int value_binary(buffer_t *b, int type, long integer, const db_text_t *vi
     case DB_DATE: {
         long days;
         i = 0;
+        if (infinity_text(s, n)) {
+            /* PostgreSQL's infinity and -infinity: the int32's ends. */
+            put_int32(b, 4);
+            put_int32(b, infinity_text(s, n) > 0 ? DB_INTEGER_MAX : DB_INTEGER_MIN);
+            return 1;
+        }
         if (!parse_date(s, n, &i, &days)) return 0;
         put_int32(b, 4);
         put_int32(b, days);
@@ -1832,6 +1860,14 @@ static int value_binary(buffer_t *b, int type, long integer, const db_text_t *vi
     case DB_TIMESTAMP: case DB_TIMESTAMP_TZ: {
         long days, seconds, micros, east;
         i = 0;
+        if (infinity_text(s, n)) {
+            /* The int64's ends. */
+            memset(x, infinity_text(s, n) > 0 ? 0xFF : 0, 8);
+            x[0] = infinity_text(s, n) > 0 ? 0x7F : 0x80;
+            put_int32(b, 8);
+            put_bytes(b, x, 8);
+            return 1;
+        }
         if (!parse_date(s, n, &i, &days) || i >= n || (s[i] != ' ' && s[i] != 'T')) return 0;
         i++;
         if (!parse_clock(s, n, &i, &seconds, &micros)) return 0;
@@ -2051,11 +2087,16 @@ static char *range_text(unsigned long oid, const unsigned char *data, long lengt
         value[0] = '\0';
         if (oid == 3904 && size == 4) sprintf(value, "%ld", get_int32_signed(data + at));
         else if (oid == 3926 && size == 8) be64_text(data + at, value);
+        else if (oid == 3912 && size == 4 &&
+                 (get_int32_signed(data + at) == DB_INTEGER_MAX || get_int32_signed(data + at) == DB_INTEGER_MIN))
+            strcpy(value, get_int32_signed(data + at) > 0 ? "infinity" : "-infinity");
         else if (oid == 3912 && size == 4) {
             long y, m, d;
             civil_from_days(get_int32_signed(data + at) + PG_EPOCH_DAYS, &y, &m, &d);
             sprintf(value, "%04ld-%02ld-%02ld", y, m, d);
-        } else if ((oid == 3908 || oid == 3910) && size == 8) {
+        } else if ((oid == 3908 || oid == 3910) && size == 8 && infinity_micros(data + at))
+            strcpy(value, infinity_micros(data + at) > 0 ? "infinity" : "-infinity");
+        else if ((oid == 3908 || oid == 3910) && size == 8) {
             long days, seconds, micros, y, m, d;
             be64_micros(data + at, &days, &seconds, &micros);
             civil_from_days(days + PG_EPOCH_DAYS, &y, &m, &d);
@@ -2171,6 +2212,8 @@ static db_status_t bind_one(db_stmt_t *stmt, size_t index, unsigned long oid, in
         case 1082: {
             long y, m, d;
             if (length != 4) return DB_TYPE;
+            if (get_int32_signed(data) == DB_INTEGER_MAX || get_int32_signed(data) == DB_INTEGER_MIN)
+                return db_bind_date(stmt, index, get_int32_signed(data) > 0 ? "infinity" : "-infinity");
             civil_from_days(get_int32_signed(data) + PG_EPOCH_DAYS, &y, &m, &d);
             sprintf(text, "%04ld-%02ld-%02ld", y, m, d);
             return db_bind_date(stmt, index, text);
@@ -2178,6 +2221,8 @@ static db_status_t bind_one(db_stmt_t *stmt, size_t index, unsigned long oid, in
         case 1114: case 1184: {
             long days, seconds, micros, y, m, d;
             if (length != 8) return DB_TYPE;
+            if (infinity_micros(data))
+                return db_bind_timestamp(stmt, index, infinity_micros(data) > 0 ? "infinity" : "-infinity");
             be64_micros(data, &days, &seconds, &micros);
             civil_from_days(days + PG_EPOCH_DAYS, &y, &m, &d);
             sprintf(text, "%04ld-%02ld-%02ld %02ld:%02ld:%02ld.%06ld%s", y, m, d, seconds / 3600, seconds / 60 % 60,

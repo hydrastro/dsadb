@@ -196,8 +196,8 @@ static int get_element(const unsigned char **at, const unsigned char *end, int t
     case DB_DATE: case DB_TIME: case DB_TIMESTAMP: case DB_TIME_TZ: case DB_TIMESTAMP_TZ:
         if (end - p < (db_has_zone(type) ? 14 : 12)) return 0;
         n = get32(p);
-        if (n > (unsigned long)DB_LAST_DAY) return 0;
-        out->u.temporal.day = (long)n;
+        if (n > (unsigned long)DB_DAY_INFINITY && n != 0xFFFFFFFFUL) return 0;
+        out->u.temporal.day = n == 0xFFFFFFFFUL ? DB_DAY_NEG_INFINITY : (long)n;
         n = get32(p + 4);
         if (n >= 86400UL) return 0;
         out->u.temporal.second = (long)n;

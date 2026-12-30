@@ -372,6 +372,7 @@ db_status_t db_convert_styled(db_stmt_t *stmt, const db_instruction_t *ins, cons
                                  "the style is not one of SQL Server's datetime styles");
         return db_scalar(stmt, &cast, &source, out);
     }
+    if (db_infinite(&source)) return db_scalar(stmt, &cast, &source, out); /* 'infinity', as CAST writes it */
     if (db_is_temporal(source.type) && cast.value.type == DB_TEXT) {
         fields_t f;
         char *copy;
@@ -1016,7 +1017,8 @@ db_status_t db_format_net(db_stmt_t *stmt, const db_instruction_t *ins, const db
     size_t n;
     memset(&o, 0, sizeof(o));
     db_value_clear(out);
-    if (args[0].type == DB_NULL || args[1].type != DB_TEXT) return DB_OK;
+    /* An infinite date has no fields to write, as TO_CHAR's has not. */
+    if (args[0].type == DB_NULL || args[1].type != DB_TEXT || db_infinite(&args[0])) return DB_OK;
     if (ins->index > 2 && args[2].type != DB_NULL) {
         /* en-US, or the invariant culture: others are not kept here. */
         const db_text_t *culture;

@@ -539,6 +539,7 @@ static db_status_t left_scan(db_stmt_t *s, const db_value_t **row)
         if (g->temporal && g->direction) {
             /* Dates or timestamps by an interval. */
             db_value_t next;
+            db_status_t status;
             g->cell[0] = g->value;
             if (g->ordinal_name) {
                 size_t k;
@@ -550,7 +551,11 @@ static db_status_t left_scan(db_stmt_t *s, const db_value_t **row)
                 }
             }
             *row = g->cell;
-            if (db_series_step(s, g, &next) != DB_OK) {
+            status = db_series_step(s, g, &next);
+            if (status != DB_OK) {
+                /* Past the years a datetime has: the end, unless the
+                 * bound is infinite (PostgreSQL's, at its own end). */
+                if (db_infinite(&g->limit)) return status;
                 db_clear_error(s->db);
                 g->done = 1;
             } else {

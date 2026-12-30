@@ -119,14 +119,15 @@ static int shift_minutes(db_temporal_t *t, int time_only, long minutes)
     return t->day >= 0 && t->day <= DB_LAST_DAY;
 }
 
-/* A value WITH TIME ZONE as the local datetime of its own zone. */
+/* A value WITH TIME ZONE as the local datetime of its own zone (an
+ * infinite one as it is). */
 db_value_t db_zone_local(const db_value_t *v)
 {
     db_value_t local;
     local = *v;
     local.type = db_zoneless(v->type);
     local.zone = 0;
-    shift_minutes(&local.u.temporal, local.type == DB_TIME, v->zone);
+    if (!db_infinite(v)) shift_minutes(&local.u.temporal, local.type == DB_TIME, v->zone);
     return local;
 }
 
@@ -223,6 +224,13 @@ db_status_t db_zone_from_local(db_t *db, const db_value_t *local, int zone, size
     db_value_t v;
     v = *local;
     if (v.type == DB_DATE) v.u.temporal.second = v.u.temporal.microsecond = 0;
+    if (db_infinite(&v)) {
+        /* Infinity is so in every zone. */
+        v.type = DB_TIMESTAMP_TZ;
+        v.zone = 0;
+        *out = v;
+        return DB_OK;
+    }
     v.type = v.type == DB_TIME ? DB_TIME_TZ : DB_TIMESTAMP_TZ;
     v.zone = (short)zone;
     if (!shift_minutes(&v.u.temporal, v.type == DB_TIME_TZ, -(long)zone))
@@ -293,6 +301,7 @@ db_status_t db_zone_shift(db_t *db, const db_value_t *v, int zone, size_t offset
     if (zone < -DB_ZONE_LIMIT || zone > DB_ZONE_LIMIT)
         return db_fail(db, DB_RANGE, offset, "time zone displacement must be between -14:00 and +14:00");
     *out = *v;
+    if (db_infinite(v)) return DB_OK;
     out->zone = (short)zone;
     local = db_zone_local(out);
     /* A timestamp shown in another zone must still be a valid local datetime. */
@@ -489,7 +498,8 @@ static long digits(const char *p, size_t count)
 
 /* PostgreSQL's special values: now, today, tomorrow and yesterday (from
  * the clock, in the session's zone), epoch and allballs (TIME's
- * midnight), in any case with spaces around; *found 0 for other text. */
+ * midnight), infinity and -infinity (no TIME's), in any case with spaces
+ * around; *found 0 for other text. */
 static db_status_t special_temporal(db_t *db, const char *str, size_t size, db_type_t type, size_t offset,
                                     db_value_t *out, int *found)
 {
@@ -501,7 +511,11 @@ static db_status_t special_temporal(db_t *db, const char *str, size_t size, db_t
     db_value_t local;
     db_status_t status;
     int time;
+    const char *written;
+    size_t written_size;
     *found = 0;
+    written = str;
+    written_size = size;
     while (size && *str == ' ') { str++; size--; }
     while (size && str[size - 1] == ' ') size--;
     if (size < 3 || size > 9) return DB_OK;
@@ -510,9 +524,21 @@ static db_status_t special_temporal(db_t *db, const char *str, size_t size, db_t
     for (k = 0; k < sizeof(words) / sizeof(words[0]) && strcmp(word, words[k]); k++) {}
     if (k == sizeof(words) / sizeof(words[0])) return DB_OK;
     *found = 1;
-    if (k >= 6)
-        return db_fail_state(db, "0A000", DB_UNSUPPORTED, offset, "infinite dates and times are not supported");
     time = db_zoneless(type) == DB_TIME;
+    if (k >= 6) {
+        /* PostgreSQL's infinity and -infinity of a date or timestamp. */
+        db_temporal_t forever;
+        char message[96];
+        if (time) {
+            sprintf(message, "invalid input syntax for type time: \"%.*s\"",
+                    (int)(written_size < 40 ? written_size : 40), written);
+            return db_fail_state(db, "22007", DB_RANGE, offset, message);
+        }
+        memset(&forever, 0, sizeof(forever));
+        forever.day = k == 7 ? DB_DAY_NEG_INFINITY : DB_DAY_INFINITY;
+        *out = db_temporal_part(type, forever);
+        return DB_OK;
+    }
     if (time ? k != 0 && k != 5 : k == 5) return db_fail(db, DB_RANGE, offset, "invalid or out-of-range ISO date/time");
     memset(&utc, 0, sizeof(utc));
     if (k == 5) {
@@ -685,6 +711,10 @@ size_t db_format_temporal(const db_value_t *v, char *out)
     char *p;
     const db_temporal_t *t;
     long y, m, d;
+    if (db_infinite(v)) {
+        strcpy(out, v->u.temporal.day < 0 ? "-infinity" : "infinity");
+        return strlen(out);
+    }
     if (db_has_zone(v->type)) {
         /* The local datetime in the value's zone, then +HH:MM. */
         db_value_t local;
@@ -795,15 +825,23 @@ db_status_t db_temporal_arithmetic(db_t *db, db_op_t op, const db_value_t *a,
     int type;
     type = db_temporal_arithmetic_type(op,a->type,b->type);
     if (type == DB_INTEGER) {
+        if (db_infinite(a) || db_infinite(b))
+            return db_fail_state(db, "22008", DB_RANGE, offset, "cannot subtract infinite dates");
         out->type = DB_INTEGER;
         out->u.basic.integer = a->u.temporal.day - b->u.temporal.day;
     } else if (type == DB_TIMESTAMP) {
         out->type = DB_TIMESTAMP;
         out->u.temporal = (a->type == DB_TIME ? a : b)->u.temporal;
         out->u.temporal.day = (a->type == DB_DATE ? a : b)->u.temporal.day;
+        /* An infinite date and a time: the infinite timestamp. */
+        if (db_infinite(out)) out->u.temporal.second = out->u.temporal.microsecond = 0;
     } else if (type == DB_DATE) {
         day = (a->type == DB_DATE ? a : b)->u.temporal.day;
         days = (a->type == DB_INTEGER ? a : b)->u.basic.integer;
+        if (db_infinite(a->type == DB_DATE ? a : b)) {
+            *out = *(a->type == DB_DATE ? a : b);
+            return DB_OK;
+        }
         if (op == OP_SUB) {
             if (days > day || days < day - DB_LAST_DAY) goto overflow;
             day -= days;
@@ -1580,11 +1618,51 @@ static db_status_t make_timestamp(db_t *db, const db_instruction_t *ins, const d
     }
 }
 
+/* A function of an infinite date or timestamp, as PostgreSQL has it: 1
+ * when answered (NULL fields, infinity truncated, binned or moved, an
+ * age's error), 0 when the function reads it as it reads others. */
+static int infinite_function(db_t *db, const db_instruction_t *ins, const db_value_t *args, db_value_t *out,
+                             db_status_t *status)
+{
+    const db_value_t *when;
+    size_t i;
+    when = NULL;
+    for (i = 0; i < ins->index && i < 3 && !when; i++)
+        if (db_infinite(&args[i])) when = &args[i];
+    if (!when) return 0;
+    *status = DB_OK;
+    switch (ins->op) {
+    case OP_DATE_TRUNC: case OP_DATE_BIN: case OP_TIME_BUCKET: case OP_TIMESTAMPADD: case OP_ADD_MONTHS:
+        /* Infinity truncated, binned or moved is itself. */
+        *out = *when;
+        if (ins->result_type == DB_TIMESTAMP_TZ && out->type != DB_TIMESTAMP_TZ) out->type = DB_TIMESTAMP_TZ;
+        else if (ins->result_type == DB_TIMESTAMP && out->type == DB_DATE) out->type = DB_TIMESTAMP;
+        return 1;
+    case OP_AGE: case OP_TIMESTAMPDIFF: case OP_MONTHS_BETWEEN: case OP_DATEDIFF:
+        *status = db_fail_state(db, "22008", DB_RANGE, ins->offset, "interval out of range");
+        return 1;
+    case OP_AT_ZONE:
+        return 0;
+    default:
+        if ((ins->op >= OP_YEAR && ins->op <= OP_EPOCH) || ins->op == OP_TZ_HOUR || ins->op == OP_TZ_MINUTE ||
+            ins->op == OP_TZ_SECONDS || ins->op == OP_JULIAN || ins->op == OP_LAST_DAY ||
+            ins->op == OP_DAYS_IN_MONTH || ins->op == OP_LEAP_YEAR) {
+            /* No field of infinity: NULL (PostgreSQL gives the years and
+             * the epoch as infinite numbers, which a DECIMAL here is not). */
+            db_value_clear(out);
+            return 1;
+        }
+        return 0;
+    }
+}
+
 db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
                                  const db_value_t *args, db_value_t *out)
 {
     db_temporal_t v;
+    db_status_t status;
     memset(&v,0,sizeof(v));
+    if (infinite_function(db, ins, args, out, &status)) return status;
     if (ins->op == OP_LAST_DAY || ins->op == OP_DAYS_IN_MONTH || ins->op == OP_LEAP_YEAR) {
         long y,m,d,last;
         decode_date(args->u.temporal.day,&y,&m,&d);

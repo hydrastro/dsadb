@@ -240,6 +240,11 @@ static db_status_t format_datetime(db_stmt_t *s, const db_value_t *v, const db_t
     memset(&o, 0, sizeof(o));
     o.s = s;
     abbreviation = "";
+    if (db_infinite(v)) {
+        /* Infinity has no fields: NULL, as in PostgreSQL. */
+        db_value_clear(out);
+        return DB_OK;
+    }
     if (v->type == DB_DATE) {
         /* A date as PostgreSQL formats it: the timestamptz of its
          * midnight in the session's zone. */

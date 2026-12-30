@@ -297,6 +297,67 @@ def range_wire(psycopg, server):
     conn.close()
 
 
+def infinite_wire(psycopg, server):
+    """Infinite dates and timestamps on the wire: 'infinity' and
+    '-infinity' in text, the int32's ends for a date and the int64's for
+    a timestamp in binary (PostgreSQL's date_send and timestamp_send,
+    range bounds too), and binary parameters with those ends bind them."""
+    from psycopg.adapt import Dumper, Loader
+
+    class Raw(Loader):
+        format = psycopg.pq.Format.BINARY
+
+        def load(self, data):
+            return bytes(data)
+
+    class Text(Loader):
+        def load(self, data):
+            return bytes(data).decode()
+
+    class Day:
+        def __init__(self, raw):
+            self.raw = raw
+
+    class Instant(Day):
+        pass
+
+    class DayDumper(Dumper):
+        format = psycopg.pq.Format.BINARY
+        oid = 1082
+
+        def dump(self, obj):
+            return obj.raw
+
+    class InstantDumper(DayDumper):
+        oid = 1114
+
+    top4, bottom4 = b"\x7f\xff\xff\xff", b"\x80\x00\x00\x00"
+    top8, bottom8 = b"\x7f" + b"\xff" * 7, b"\x80" + b"\x00" * 7
+    conn = psycopg.connect(server.dsn(), autocommit=True)
+    for oid in (1082, 1114, 1184, 3912):
+        conn.adapters.register_loader(oid, Raw)
+        conn.adapters.register_loader(oid, Text)
+    conn.adapters.register_dumper(Day, DayDumper)
+    conn.adapters.register_dumper(Instant, InstantDumper)
+    query = ("SELECT 'infinity'::date, '-infinity'::date, 'infinity'::timestamp, '-infinity'::timestamptz, "
+             "daterange('2020-01-01', 'infinity')")
+    cur = conn.cursor()
+    cur.execute(query)
+    check(cur.fetchall(), [("infinity", "-infinity", "infinity", "-infinity", "[2020-01-01,infinity)")],
+          "infinity in text")
+    cur = conn.cursor(binary=True)
+    cur.execute(query)
+    check(cur.fetchall(), [(top4, bottom4, top8, bottom8,
+                            b"\x02" + b"\x00\x00\x00\x04" + struct.pack(">i", 7305) +
+                            b"\x00\x00\x00\x04" + top4)], "infinity in binary")
+    cur.execute("SELECT CAST(%s AS TEXT), CAST(%s AS TEXT), CAST(%s AS TEXT), CAST(%s AS TEXT)",
+                (Day(top4), Day(bottom4), Instant(top8), Instant(bottom8)))
+    check(cur.fetchall(), [("infinity", "-infinity", "infinity", "-infinity")], "infinite binary parameters")
+    cur.execute("SELECT CAST(%s AS TEXT)", (Day(struct.pack(">i", 7305)),))
+    check(cur.fetchall(), [("2020-01-01",)], "a finite binary date")
+    conn.close()
+
+
 def multirange_wire(psycopg, server):
     """Multirange columns are described with PostgreSQL's multirange types,
     so psycopg reads Multirange objects, in text and in binary
@@ -3344,6 +3405,7 @@ def main():
                 wire_types(psycopg, server)
                 text_kept_types(psycopg, server)
                 range_wire(psycopg, server)
+                infinite_wire(psycopg, server)
                 multirange_wire(psycopg, server)
                 error_fields(psycopg, server)
                 errors_and_blocks(psycopg, server)

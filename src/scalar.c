@@ -2335,6 +2335,11 @@ bad_boolean:
                 moved = db_zone_local(&moved);
             }
             if (status != DB_OK) return status;
+            if (db_infinite(&moved) && db_zoneless(target) == DB_TIME) {
+                /* Infinity has no time of day: NULL, as in PostgreSQL. */
+                db_value_clear(out);
+                return DB_OK;
+            }
             *out = db_temporal_part(ins->value.type, moved.u.temporal);
             if (db_has_zone(target)) out->zone = moved.zone;
         }

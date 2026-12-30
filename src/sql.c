@@ -3043,7 +3043,7 @@ static int compat_call(parser_t *p, db_expr_t *expr)
          * PostgreSQL 18's uuidv4. */
         { "date_subtract", 2, "(CAST(\"$1\" AS TIMESTAMP WITH TIME ZONE) - CAST(\"$2\" AS INTERVAL))" },
         { "uuidv4", 0, "GEN_RANDOM_UUID()" },
-        { "isfinite", 1, "CASE WHEN \"$1\" IS NOT NULL THEN TRUE END" },
+        { "isfinite", 1, "(CAST(\"$1\" AS TEXT) NOT IN ('infinity', '-infinity'))" },
         { "num_nulls", 1, "((CASE WHEN \"$1\" IS NULL THEN 1 ELSE 0 END))" },
         { "num_nulls", 2, "((CASE WHEN \"$1\" IS NULL THEN 1 ELSE 0 END) + "
           "(CASE WHEN \"$2\" IS NULL THEN 1 ELSE 0 END))" },

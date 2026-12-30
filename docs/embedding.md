@@ -272,8 +272,10 @@ ZONE when it names a zone (the zone's offset when it is one, UTC
 otherwise); duration INTERVAL DAY TO SECOND; interval_months INTERVAL
 YEAR TO MONTH; interval_day_time and month_day_nano PostgreSQL's
 INTERVAL; lists of any of these arrays; null TEXT; a dictionary its
-values. Nanoseconds are cut to microseconds. NaN and the infinities are
-refused, as structs, maps, unions and lists of lists are (0A000). A
+values. Nanoseconds are cut to microseconds. NaN and the infinities of
+floats are refused, as structs, maps, unions and lists of lists are
+(0A000); infinite dates and timestamps come and go as DuckDB keeps
+them, the greatest int32 or int64 and its negation. A
 million rows of the five columns above import in 0.55 s here, against
 0.36 s for `INSERT ... SELECT` inside the database and 0.89 s for `COPY`
 of the same rows as CSV. The same connection's own

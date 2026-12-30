@@ -394,6 +394,26 @@ expressions use UTC. On NixOS, run the event-duration report with
   (2000-01-01 for widths of months and years, which it allows), a DATE
   gives a DATE, and on integers `TIME_BUCKET(width, x[, offset])` is
   `floor((x - offset) / width) * width + offset`.
+- PostgreSQL's `infinity` and `-infinity` (in any case, `+infinity` too)
+  are a DATE, TIMESTAMP or TIMESTAMP WITH TIME ZONE after and before
+  every other value, also in a typed literal (`DATE 'infinity'`). Casts
+  among the three keep them, as do adding or subtracting days or an
+  interval, `DATE_TRUNC`, `DATE_BIN`, `TIME_BUCKET` and `AT TIME ZONE`;
+  `isfinite(x)` is false for them. A TIME of one, its `TO_CHAR` and a
+  field such as its MONTH are NULL; a TIME is never infinite (22007);
+  the difference of two dates with one is 22008 (`cannot subtract
+  infinite dates`), and so is that of timestamps. PostgreSQL's EXTRACT
+  of YEAR, EPOCH, JULIAN and the other fields that grow with the value
+  gives -Infinity or Infinity, and PostgreSQL 17's difference of
+  timestamps an infinite interval: here they are NULL and 22008, as a
+  DECIMAL and an INTERVAL have no infinite values yet. A range bound of
+  `infinity` has no successor (`[2020-01-01,infinity]` stays closed). A
+  GENERATE_SERIES to an infinite bound is 22008 at the end of the years,
+  as PostgreSQL's is at its own (294276), and one from an infinite start
+  repeats that start while it is within the bound. Indexes, snapshots,
+  the log, COPY, dumps, Arrow (as DuckDB keeps them: the greatest int32
+  or int64 and its negation) and the server's binary format
+  (PostgreSQL's: the int32's or int64's ends) keep them.
 - `BETWEEN SYMMETRIC` accepts its inclusive bounds in either order.
   `BETWEEN ASYMMETRIC` spells out the usual ordered-bounds behavior.
 - Other engines' date functions answer as those engines do: SQLite's

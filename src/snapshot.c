@@ -402,7 +402,10 @@ static void write_cell(snapshot_stream_t *s, const db_column_t *column, const db
     }
     case DB_DATE: case DB_TIME: case DB_TIMESTAMP: case DB_TIME_TZ: case DB_TIMESTAMP_TZ:
         /* WITH TIME ZONE: the UTC instant, then the displacement in minutes. */
-        if (db_zoneless(cell->type) != DB_TIME) write_u32(s,(size_t)cell->u.temporal.day);
+        /* -infinity's day as the last u32 (infinity's is the day after
+         * the last). */
+        if (db_zoneless(cell->type) != DB_TIME)
+            write_u32(s, cell->u.temporal.day < 0 ? (size_t)0xFFFFFFFFUL : (size_t)cell->u.temporal.day);
         if (cell->type != DB_DATE) {
             write_u32(s,(size_t)cell->u.temporal.second);
             write_u32(s,(size_t)cell->u.temporal.microsecond);
@@ -2306,8 +2309,8 @@ static void read_cell(snapshot_stream_t *s, const db_column_t *col, db_value_t *
     case DB_DATE: case DB_TIME: case DB_TIMESTAMP: case DB_TIME_TZ: case DB_TIMESTAMP_TZ:
         if (db_zoneless(col->type) != DB_TIME) {
             n = read_u32(s);
-            if (n > (unsigned long)DB_LAST_DAY) { corrupt(s); return; }
-            cell->u.temporal.day = (long)n;
+            if (n > (unsigned long)DB_DAY_INFINITY && n != 0xFFFFFFFFUL) { corrupt(s); return; }
+            cell->u.temporal.day = n == 0xFFFFFFFFUL ? DB_DAY_NEG_INFINITY : (long)n;
         }
         if (col->type != DB_DATE) {
             n = read_u32(s);

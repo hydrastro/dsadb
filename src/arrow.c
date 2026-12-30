@@ -569,7 +569,9 @@ static int append(stream_state_t *x, builder_t *b, int valid, long integer, cons
     }
     case K_DATE: {
         int i;
-        if (raw) v = raw->u.temporal.day - EPOCH_DAY;
+        /* Infinity and -infinity as DuckDB's dates keep them. */
+        if (raw && db_infinite(raw)) v = raw->u.temporal.day < 0 ? -2147483647L : 2147483647L;
+        else if (raw) v = raw->u.temporal.day - EPOCH_DAY;
         else if (!view_date(text->data, text->size, &v)) return failure(x, "an unreadable date");
         i = (int)v;
         memcpy(slot, &i, 4);
@@ -584,8 +586,10 @@ static int append(stream_state_t *x, builder_t *b, int valid, long integer, cons
         break;
     }
     case K_TIMESTAMP: case K_TIMESTAMP_UTC:
-        /* A zoned value's own instant is in UTC. */
-        if (raw)
+        /* A zoned value's own instant is in UTC; infinity is the
+         * greatest count and -infinity its negation, as in DuckDB. */
+        if (raw && db_infinite(raw)) v = raw->u.temporal.day < 0 ? -LONG_MAX : LONG_MAX;
+        else if (raw)
             v = (raw->u.temporal.day - EPOCH_DAY) * MICROS_PER_DAY + raw->u.temporal.second * 1000000L +
                 raw->u.temporal.microsecond;
         else if (!view_timestamp(text->data, text->size, b->kind == K_TIMESTAMP_UTC, &v))

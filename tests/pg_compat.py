@@ -3707,6 +3707,119 @@ def group_keys(dsadb):
     db.close()
 
 
+def infinite_datetimes(dsadb, work=None):
+    """PostgreSQL's infinite dates and timestamps, 'infinity' and
+    '-infinity': after and before every other value, kept by casts,
+    arithmetic, date_trunc, date_bin and AT TIME ZONE, NULL for to_char,
+    a time and a field like the month, a range bound with no successor,
+    in JSON, arrays and indexes, written to the log and to a snapshot."""
+    db = dsadb.connect()
+    for sql in ("SET timestamptz_model = postgresql", "SET at_time_zone = postgresql",
+                "SET interval_model = postgresql", "SET default_null_order = nulls_last_on_asc_first_on_desc"):
+        run(db, sql)
+    case(db, "SET TIME ZONE 'Europe/Rome'", [])
+    case(db, "SELECT CAST('infinity'::timestamp AS TEXT), CAST('-infinity'::timestamp AS TEXT), "
+             "CAST('infinity'::date AS TEXT), CAST('+infinity'::timestamptz AS TEXT), "
+             "CAST(' -Infinity '::date AS TEXT), CAST(DATE 'infinity' AS TEXT), CAST(TIMESTAMPTZ '-infinity' AS TEXT)",
+         [("infinity", "-infinity", "infinity", "infinity", "-infinity", "infinity", "-infinity")])
+    case(db, "SELECT CAST(CAST('infinity'::date AS timestamp) AS TEXT), CAST(CAST('-infinity'::timestamptz AS date) "
+             "AS TEXT), CAST(CAST('infinity'::timestamp AS timestamptz) AS TEXT), CAST('infinity'::timestamp AS time), "
+             "CAST('-infinity'::timestamptz AS timetz)", [("infinity", "-infinity", "infinity", None, None)])
+    case(db, "SELECT CAST('infinity'::timestamp + INTERVAL '1 day' AS TEXT), CAST('infinity'::date + 1 AS TEXT), "
+             "CAST('-infinity'::timestamp - INTERVAL '1 year' AS TEXT), CAST('infinity'::date - 10 AS TEXT), "
+             "CAST('-infinity'::date + INTERVAL '1 day' AS TEXT), CAST('infinity'::date + TIME '10:00' AS TEXT), "
+             "CAST(INTERVAL '1 month' + '-infinity'::timestamptz AS TEXT)",
+         [("infinity", "infinity", "-infinity", "infinity", "-infinity", "infinity", "-infinity")])
+    case(db, "SELECT 'infinity'::date - DATE '2020-01-01'", "cannot subtract infinite dates")
+    case(db, "SELECT '-infinity'::date - 'infinity'::date", "cannot subtract infinite dates")
+    case(db, "SELECT 'infinity'::time", 'invalid input syntax for type time: "infinity"')
+    case(db, "SELECT 'infinity'::timestamp > TIMESTAMP '9999-12-31 23:59:59', '-infinity'::date < DATE '0001-01-01', "
+             "'infinity'::timestamp = 'infinity'::timestamptz, 'infinity'::date = 'infinity'::timestamp, "
+             "'-infinity'::date < 'infinity'::date, CAST('infinity'::date AS timestamptz) > now()",
+         [(True, True, True, True, True, True)])
+    case(db, "SELECT isfinite('infinity'::timestamp), isfinite(DATE '2020-01-01'), isfinite('-infinity'::date), "
+             "isfinite('infinity'::timestamptz), isfinite(TIMESTAMP '2020-01-01 10:00')",
+         [(False, True, False, False, True)])
+    case(db, "SELECT CAST(date_trunc('day', 'infinity'::timestamp) AS TEXT), CAST(date_trunc('month', "
+             "'-infinity'::timestamptz) AS TEXT), CAST(date_trunc('year', 'infinity'::date) AS TEXT), "
+             "CAST(date_bin(INTERVAL '1 hour', 'infinity'::timestamp, TIMESTAMP '2001-01-01') AS TEXT)",
+         [("infinity", "-infinity", "infinity", "infinity")])
+    case(db, "SELECT extract(month FROM 'infinity'::timestamp), extract(day FROM 'infinity'::date), "
+             "extract(dow FROM '-infinity'::date), extract(hour FROM 'infinity'::timestamptz), "
+             "extract(timezone FROM 'infinity'::timestamptz), date_part('minute', '-infinity'::timestamp)",
+         [(None, None, None, None, None, None)])
+    case(db, "SELECT to_char('infinity'::timestamp, 'YYYY'), to_char('-infinity'::date, 'YYYY-MM-DD'), "
+             "to_char('infinity'::timestamptz, 'HH24 TZ')", [(None, None, None)])
+    case(db, "SELECT CAST('infinity'::timestamptz AT TIME ZONE 'UTC' AS TEXT), CAST('-infinity'::timestamp AT TIME "
+             "ZONE 'Asia/Tokyo' AS TEXT), CAST(timezone('America/New_York', 'infinity'::timestamptz) AS TEXT)",
+         [("infinity", "-infinity", "infinity")])
+    case(db, "SELECT CAST(daterange('2020-01-01', 'infinity', '[]') AS TEXT), CAST(tsrange('-infinity', "
+             "'2020-01-01') AS TEXT), upper_inf(daterange('2020-01-01', 'infinity')), CAST(upper(daterange("
+             "'2020-01-01', 'infinity')) AS TEXT), DATE '2030-01-01' <@ daterange('2020-01-01', 'infinity'), "
+             "'infinity'::date <@ daterange('2020-01-01', 'infinity')",
+         [("[2020-01-01,infinity]", '[-infinity,"2020-01-01 00:00:00")', False, "infinity", True, False)])
+    case(db, "SELECT CAST(to_json('infinity'::timestamp) AS TEXT), CAST(to_jsonb('-infinity'::date) AS TEXT), "
+             "CAST(ARRAY['infinity'::date, '-infinity'] AS TEXT), CAST(json_build_object('a', 'infinity'::timestamptz) "
+             "AS TEXT)", [('"infinity"', '"-infinity"', "{infinity,-infinity}", '{"a" : "infinity"}')])
+    try:
+        db.execute("SELECT count(*) FROM generate_series(TIMESTAMP '9990-01-01', 'infinity'::timestamp, "
+                   "INTERVAL '1 year')")
+        raise AssertionError("a series to infinity")
+    except dsadb.Error as e:
+        check(e.sqlstate, "22008", "a series to infinity ends at the end of the years")
+    case(db, "SELECT count(*) FROM generate_series('infinity'::timestamp, TIMESTAMP '2020-01-01', INTERVAL '1 year')",
+         [(0,)])
+    case(db, "SELECT count(*) FROM generate_series(TIMESTAMP '2020-01-01', '-infinity'::timestamp, INTERVAL '1 day')",
+         [(0,)])
+    case(db, "SELECT CAST(GREATEST(DATE '2020-01-01', 'infinity') AS TEXT), CAST(LEAST(TIMESTAMP '2020-01-01', "
+             "'-infinity') AS TEXT)", [("infinity", "-infinity")])
+    case(db, "CREATE TEMPORARY TABLE infd (id INTEGER PRIMARY KEY, d DATE, ts TIMESTAMP, tz TIMESTAMPTZ)", [])
+    case(db, "CREATE INDEX infd_d ON infd (d)", [])
+    case(db, "CREATE INDEX infd_ts ON infd (ts)", [])
+    case(db, "INSERT INTO infd VALUES (1, 'infinity', 'infinity', 'infinity'), (2, '-infinity', '-infinity', "
+             "'-infinity'), (3, '2020-01-01', '2020-01-01 10:00', '2020-01-01 10:00+00'), (4, '1999-12-31', "
+             "'1999-12-31 23:59:59', '1999-12-31 23:59:59+00'), (5, NULL, NULL, NULL)", [])
+    case(db, "SELECT id, CAST(d AS TEXT) FROM infd WHERE d > DATE '2000-01-01' ORDER BY d",
+         [(3, "2020-01-01"), (1, "infinity")])
+    case(db, "SELECT id FROM infd WHERE d < DATE '2000-01-01' ORDER BY d DESC", [(4,), (2,)])
+    case(db, "SELECT id FROM infd WHERE d = 'infinity' OR ts = '-infinity' ORDER BY id", [(1,), (2,)])
+    case(db, "SELECT id FROM infd WHERE ts BETWEEN '-infinity' AND '2000-01-01' ORDER BY id", [(2,), (4,)])
+    case(db, "SELECT id FROM infd ORDER BY ts", [(2,), (4,), (3,), (1,), (5,)])
+    case(db, "SELECT id FROM infd ORDER BY tz DESC", [(5,), (1,), (3,), (4,), (2,)])
+    case(db, "SELECT CAST(min(d) AS TEXT), CAST(max(d) AS TEXT), CAST(min(tz) AS TEXT), CAST(max(tz) AS TEXT), "
+             "count(*) FILTER (WHERE tz > now()) FROM infd", [("-infinity", "infinity", "-infinity", "infinity", 1)])
+    case(db, "SELECT id, count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '1 day' PRECEDING AND CURRENT ROW) FROM "
+             "infd ORDER BY id", [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1)])
+    case(db, "SELECT CAST(d AS TEXT), count(*) FROM infd GROUP BY d ORDER BY d NULLS FIRST",
+         [(None, 1), ("-infinity", 1), ("1999-12-31", 1), ("2020-01-01", 1), ("infinity", 1)])
+    case(db, "CREATE TEMPORARY TABLE infu (d DATE UNIQUE)", [])
+    case(db, "INSERT INTO infu VALUES ('infinity'), ('-infinity')", [])
+    case(db, "INSERT INTO infu VALUES ('infinity')", "duplicate key")
+    db.close()
+    if work is None:
+        return
+    path = os.path.join(work, "infinite")
+    db = dsadb.connect(live=path)
+    db.execute("CREATE TABLE kept (id INTEGER PRIMARY KEY, d DATE, ts TIMESTAMP, tz TIMESTAMPTZ, a DATE ARRAY, "
+               "r daterange)")
+    db.execute("INSERT INTO kept VALUES (1, 'infinity', 'infinity', '-infinity', ARRAY[CAST('infinity' AS DATE), "
+               "DATE '2020-01-01'], daterange('2020-01-01', 'infinity')), (2, '-infinity', '2020-01-01', 'infinity', "
+               "ARRAY[CAST('-infinity' AS DATE)], daterange('-infinity', '2020-01-01'))")
+    query = "SELECT id, CAST(d AS TEXT), CAST(ts AS TEXT), CAST(tz AS TEXT), CAST(a AS TEXT), CAST(r AS TEXT) FROM kept"
+    want = [(1, "infinity", "infinity", "-infinity", "{infinity,2020-01-01}", "[2020-01-01,infinity)"),
+            (2, "-infinity", "2020-01-01 00:00:00", "infinity", "{-infinity}", "[-infinity,2020-01-01)")]
+    check(db.execute(query + " ORDER BY id"), want, "infinite values written")
+    db.close()
+    db = dsadb.connect(live=path)
+    check(db.execute(query + " ORDER BY id"), want, "infinite values read from the log")
+    db.save(path + ".snapshot")
+    db.close()
+    db = dsadb.connect(load=path + ".snapshot")
+    check(db.execute(query + " ORDER BY id"), want, "infinite values read from a snapshot")
+    check(db.execute("SELECT id FROM kept WHERE d > DATE '2000-01-01'"), [(1,)], "an infinite date compared")
+    db.close()
+
+
 def special_datetimes(dsadb):
     """PostgreSQL's special date and time input: epoch, allballs, and now,
     today, tomorrow and yesterday from the clock in the session's zone."""
@@ -3725,7 +3838,7 @@ def special_datetimes(dsadb):
     case(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMPTZ DEFAULT 'now', d DATE DEFAULT 'today')", [])
     case(db, "INSERT INTO t (id) VALUES (1)", [])
     case(db, "SELECT ts >= now() - INTERVAL '1 minute', d = CURRENT_DATE FROM t", [(True, True)])
-    case(db, "SELECT 'infinity'::TIMESTAMP", "infinite dates and times are not supported")
+    case(db, "SELECT CAST('infinity'::TIMESTAMP AS TEXT)", [("infinity",)])
     case(db, "SELECT 'allballs'::DATE", "invalid")
     case(db, "SELECT 'today'::TIME", "invalid")
     case(db, "SELECT 'nowx'::TIMESTAMP", "invalid")
@@ -5407,6 +5520,7 @@ def main():
         json_populate(dsadb)
         group_keys(dsadb)
         special_datetimes(dsadb)
+        infinite_datetimes(dsadb, work)
         custom_settings(dsadb)
         trigger_names(dsadb, cli, work)
         create_as_execute(dsadb)

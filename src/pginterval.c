@@ -1054,6 +1054,7 @@ db_status_t db_pgi_make(db_t *db, long years, long months, long weeks, long days
 db_status_t db_pgi_move(db_t *db, db_value_t *when, long months, long days, long micros, size_t offset)
 {
     long day, second, micro, carry;
+    if (db_infinite(when)) return DB_OK;   /* Infinity moved is infinity. */
     if (db_zoneless(when->type) == DB_TIME) {
         long total;
         total = (when->u.temporal.second * USECS_PER_SEC + when->u.temporal.microsecond) + trem(micros, USECS_PER_DAY);

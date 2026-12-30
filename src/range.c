@@ -234,12 +234,13 @@ static db_status_t settle(db_t *db, range_t *r, size_t offset)
         }
     }
     if (!discrete(r->kind)) return DB_OK;
-    if (!r->lower.infinite && !r->lower.inclusive) {
+    /* An infinite date has no successor: its bound stays as written. */
+    if (!r->lower.infinite && !r->lower.inclusive && !db_infinite(&r->lower.value)) {
         status = successor(db, r->kind, &r->lower.value, offset);
         if (status != DB_OK) return status;
         r->lower.inclusive = 1;
     }
-    if (!r->upper.infinite && r->upper.inclusive) {
+    if (!r->upper.infinite && r->upper.inclusive && !db_infinite(&r->upper.value)) {
         status = successor(db, r->kind, &r->upper.value, offset);
         if (status != DB_OK) return status;
         r->upper.inclusive = 0;

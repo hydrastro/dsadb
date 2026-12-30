@@ -12180,10 +12180,24 @@ db_status_t db_series_step(db_stmt_t *s, db_series_t *g, db_value_t *next)
     return DB_OK;
 }
 
+/* An interval's sign as PostgreSQL compares it with zero: a month as 30
+ * days. */
+static int interval_sign(const db_value_t *v)
+{
+    long months, days, micros;
+    double total;
+    db_pgi_of(v, &months, &days, &micros);
+    total = ((double)months * 30.0 + (double)days) * 86400000000.0 + (double)micros;
+    return total > 0.0 ? 1 : total < 0.0 ? -1 : 0;
+}
+
 /* GENERATE_SERIES (start, stop[, step]) of DATEs or TIMESTAMPs, with a
  * time zone when either end has one (the other read in the session's): a
  * DATE series steps by days (an INTEGER, 1 by default) or by an interval,
- * a TIMESTAMP series by an interval. */
+ * a TIMESTAMP series by an interval. An infinite start stays as it is,
+ * as many times as it is within the bound; before an infinite bound, the
+ * end of the years a datetime has is an error, as PostgreSQL's (later)
+ * is. */
 static db_status_t start_temporal_series(db_stmt_t *s, db_series_t *g)
 {
     db_value_t v[3], next;
@@ -12207,6 +12221,13 @@ static db_status_t start_temporal_series(db_stmt_t *s, db_series_t *g)
     }
     g->done = empty;
     if (empty) return DB_OK;
+    if (v[2].type == DB_INTEGER && g->type == DB_DATE && (db_infinite(&v[0]) || db_infinite(&v[1]))) {
+        /* Days by an infinite end: an interval of days. */
+        if (!v[2].u.basic.integer) return db_fail(s->db, DB_RANGE, 0, "series step cannot be zero");
+        rc = db_pgi_set(s->db, 0, v[2].u.basic.integer, 0, 0, &next);
+        if (rc != DB_OK) return rc;
+        v[2] = next;
+    }
     if (v[2].type == DB_INTEGER && g->type == DB_DATE) {
         /* Days, as GENERATE_DATES steps. */
         g->temporal = 0;
@@ -12230,12 +12251,14 @@ static db_status_t start_temporal_series(db_stmt_t *s, db_series_t *g)
     g->value = v[0];
     g->limit = v[1];
     g->interval = v[2];
-    rc = db_series_step(s, g, &next);
+    rc = db_infinite(&g->value) ? DB_RANGE : db_series_step(s, g, &next);
     if (rc == DB_TYPE) return rc;
     if (rc != DB_OK) {
-        /* No second value: the first alone, when it is within the bound. */
+        /* No second value (the first alone, when it is within the bound),
+         * or an infinite start: the step's sign. */
         db_clear_error(s->db);
-        g->direction = 1;
+        g->direction = interval_sign(&g->interval);
+        if (!g->direction) return db_fail(s->db, DB_RANGE, 0, "series step cannot be zero");
     } else {
         g->direction = db_compare_values(&next, &g->value);
         if (!g->direction) return db_fail(s->db, DB_RANGE, 0, "series step cannot be zero");
