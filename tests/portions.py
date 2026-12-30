@@ -394,12 +394,13 @@ def fixed(library):
     case("DROP TRIGGER bi", [])
     case("DROP TRIGGER ru", [])
     case("DROP TRIGGER sf", [])
-    case("UPDATE r FOR PORTION OF p FROM DATE '2020-01-02' TO DATE '2020-01-03' SET v = -1", "CHECK constraint failed: positive")
+    case("UPDATE r FOR PORTION OF p FROM DATE '2020-01-02' TO DATE '2020-01-03' SET v = -1",
+         'violates check constraint "positive"')
     case("CREATE TRIGGER neg BEFORE INSERT ON r FOR EACH ROW WHEN (NEW.f < DATE '2020-01-05') SET NEW.v = -1", [])
     case("UPDATE r FOR PORTION OF p FROM DATE '2020-01-03' TO DATE '2020-01-04' SET v = 5",
-         "CHECK constraint failed: positive")
+         'violates check constraint "positive"')
     case("DELETE FROM r FOR PORTION OF p FROM DATE '2020-01-03' TO DATE '2020-01-04'",
-         "CHECK constraint failed: positive")
+         'violates check constraint "positive"')
     case("CREATE TRIGGER stop BEFORE INSERT ON r FOR EACH ROW WHEN (NEW.f = DATE '2020-01-11') "
          "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'no leftover here'", [])
     case("UPDATE r FOR PORTION OF p FROM DATE '2020-01-11' TO DATE '2020-01-12' SET v = 5", "no leftover here")
@@ -429,7 +430,8 @@ def fixed(library):
     # Keys: leftovers copy every column, so a key without the period refuses them.
     case("CREATE TABLE ip (id INTEGER PRIMARY KEY, s DATE, f DATE, PERIOD FOR p (s, f))", [])
     case("INSERT INTO ip VALUES (1, DATE '2020-01-01', DATE '2020-03-01')", [])
-    case("DELETE FROM ip FOR PORTION OF p FROM DATE '2020-02-01' TO DATE '2020-02-15'", "duplicate primary key")
+    case("DELETE FROM ip FOR PORTION OF p FROM DATE '2020-02-01' TO DATE '2020-02-15'",
+         "duplicate key value violates unique constraint")
     case("DELETE FROM ip FOR PORTION OF p FROM DATE '2019-01-01' TO DATE '2020-02-15'", [])
     case("SELECT id, s, f FROM ip", [(1, "2020-02-15", "2020-03-01")])
     case("CREATE TABLE u (k INTEGER UNIQUE, s DATE, f DATE, PERIOD FOR p (s, f))", [])

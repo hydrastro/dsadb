@@ -45,11 +45,9 @@ static int unique_key(const db_unique_t *u, const db_value_t *row, db_value_t *k
     return 1;
 }
 
-db_status_t db_unique_violation(db_t *db, const db_unique_t *u)
+db_status_t db_unique_violation(db_t *db, const db_table_t *t, const db_unique_t *u, const db_value_t *row)
 {
-    char message[128];
-    sprintf(message, "duplicate key violates %s constraint %.63s", u->primary ? "PRIMARY KEY" : "UNIQUE", u->name);
-    return db_fail(db, DB_CONSTRAINT, 0, message);
+    return db_key_violation(db, t, u->name, u->columns, u->count, row, NULL);
 }
 
 /* flags: 1 NULLS NOT DISTINCT, 2 a UNIQUE index, 4 the PRIMARY KEY, 8
@@ -308,7 +306,6 @@ static db_status_t pending_table(db_t *db, db_table_t *t, int scope, const db_un
     db_unique_extra_t *e;
     size_t i, k;
     unsigned long owner;
-    char message[160];
     owner = db->transaction ? db->txn_stamp : 0;
     for (k = 0; k < ds_vec_size(&t->uniques); k++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, k);
@@ -325,9 +322,7 @@ static db_status_t pending_table(db_t *db, db_table_t *t, int scope, const db_un
                 extra_remove(t, u, i--, key);
                 continue;
             }
-            sprintf(message, "duplicate key violates %s constraint %.63s", u->primary ? "PRIMARY KEY" : "UNIQUE",
-                    u->name);
-            return db_fail_state(db, "23505", DB_CONSTRAINT, 0, message);
+            return db_key_violation(db, t, u->name, u->columns, u->count, NULL, key);
         }
     }
     return DB_OK;
@@ -689,7 +684,9 @@ db_status_t db_unique_fill(db_t *db, db_table_t *t, db_unique_t *u)
         row = db_row_get(db, t, db_slot(t, pos));
         if (!row || !unique_key(u, row, key)) continue;
         rc = db_map_insert(&u->map, key, &pos);
-        if (rc == DS_EXISTS) return db->row_fault != DB_OK ? db_row_fault_check(db) : db_unique_violation(db, u);
+        if (rc == DS_EXISTS)
+            return db->row_fault != DB_OK ? db_row_fault_check(db) :
+                   db_duplicated_key(db, t, u->name, u->columns, u->count, row);
         if (rc != DS_OK) return db_alloc_error(db);
     }
     return db_row_fault_check(db);
@@ -782,7 +779,7 @@ db_status_t db_unique_check(db_t *db, db_table_t *t, ds_vec_t *pending, int skip
                 }
                 if (rc == DS_EXISTS && !arbiter) {
                     db_map_destroy(&seen);
-                    return db_unique_violation(db, u);
+                    return db_unique_violation(db, t, u, rows[j]);
                 }
                 if (rc == DS_EXISTS) db_row_destroy(db, rows[j], ds_vec_size(&t->columns));
                 else rows[keep++] = rows[j];
@@ -851,7 +848,7 @@ db_status_t db_unique_insert(db_t *db, db_table_t *t, const db_value_t *row, siz
             other = *(db_unique_t **)ds_vec_at(&t->uniques, j);
             if (unique_key(other, row, key)) unique_unlink(t, other, key, position);
         }
-        return rc == DS_EXISTS ? db_unique_violation(db, u) : db_alloc_error(db);
+        return rc == DS_EXISTS ? db_unique_violation(db, t, u, row) : db_alloc_error(db);
     }
     if (ds_vec_size(&t->indexes) || t->build) {
         db_status_t status;
@@ -955,7 +952,7 @@ db_status_t db_unique_insert_changed(db_t *db, db_table_t *t, const db_value_t *
             taken = *(db_unique_t **)ds_vec_at(&t->uniques, j);
             if (!unique_same(taken, row, other) && unique_key(taken, row, key)) unique_unlink(t, taken, key, position);
         }
-        return rc == DS_EXISTS ? db_unique_violation(db, u) : db_alloc_error(db);
+        return rc == DS_EXISTS ? db_unique_violation(db, t, u, row) : db_alloc_error(db);
     }
     if (ds_vec_size(&t->indexes) || t->build) {
         db_status_t status;

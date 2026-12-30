@@ -244,11 +244,12 @@ def fixed_cases(engine):
     ok("CREATE TRIGGER totals_ins INSTEAD OF INSERT ON totals "
        "INSERT INTO emp VALUES (100 + new.total, 'new', new.dept, new.total)")
     ok("INSERT INTO totals (dept, total) VALUES ('hr', 5), ('qa', 6) RETURNING *", [("hr", 5, None), ("qa", 6, None)])
-    error("INSERT INTO totals (dept, total) VALUES ('x', 7), ('y', 7)", -8, "trigger totals_ins: duplicate primary key")
+    error("INSERT INTO totals (dept, total) VALUES ('x', 7), ('y', 7)", -8,
+          'trigger totals_ins: duplicate key value violates unique constraint "emp_pkey"')
     ok("SELECT id, dept FROM emp ORDER BY id", [(1, "dev"), (3, "dev"), (105, "hr"), (106, "qa")])
     error("INSERT INTO totals VALUES ('x', 'y', 1)", -5)
     error("INSERT INTO totals (dept, total) SELECT name, id - 100 FROM emp ORDER BY id DESC", -8,
-          "trigger totals_ins: duplicate primary key")
+          'trigger totals_ins: duplicate key value violates unique constraint "emp_pkey"')
     error("INSERT INTO totals (dept, total) SELECT id, name FROM emp", -5, "SELECT type differs from INSERT target")
     ok("INSERT INTO totals (dept, total) SELECT name, id + 200 FROM emp WHERE id < 2")
     ok("SELECT COUNT(*) FROM emp WHERE id = 301", [(1,)])

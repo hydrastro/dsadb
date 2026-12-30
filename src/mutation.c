@@ -54,8 +54,13 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
         return DB_OK;
     }
     if (column->type == DB_BIGINT && db_bigint_copy(source, target)) return DB_OK;
-    if (source->type == DB_NULL && column->not_null)
-        return db_fail(db, DB_CONSTRAINT, 0, "NOT NULL constraint failed");
+    if (source->type == DB_NULL && column->not_null) {
+        /* The relation is the statement's (db_violation_relation). */
+        char message[120];
+        sprintf(message, "null value in column \"%.63s\" violates not-null constraint",
+                column->name ? column->name : "");
+        return db_violation(db, "23502", message, NULL, NULL, column->name, NULL);
+    }
     if (db_is_numeric(source->type) && db_is_numeric(column->type) &&
         (db_is_wide(source->type) || db_is_wide(column->type) || source->type != column->type))
         return db_numeric_assign(db,column,source,target);
@@ -422,7 +427,11 @@ db_status_t db_apply_edits(db_t *db, db_change_t *change, int reverse)
                         change_key(db, t, reverse ? edits[j].after : edits[j].before, NULL, edits[j].position, 2);
                 if (db_rows_keyed(t))
                     (void)unique_edits(db, t, edits, n, !reverse);
-                if (rc == DS_EXISTS) return db_fail(db, DB_CONSTRAINT, 0, "duplicate primary key");
+                if (rc == DS_EXISTS) {
+                    const db_value_t *at;
+                    at = reverse ? edits[i].before : edits[i].after;
+                    return db_primary_violation(db, t, at ? &at[t->primary] : NULL);
+                }
                 return db_alloc_error(db);
             }
         }
@@ -541,7 +550,7 @@ db_status_t db_check_row(db_stmt_t *s, const db_value_t *row)
     db_check_program_t *check;
     db_value_t result;
     db_status_t status;
-    char message[112];
+    char message[192];
     size_t i;
     for (i = 0; i < ds_vec_size(&s->domain_checks); i++) {
         const db_domain_rules_t *d;
@@ -572,8 +581,12 @@ db_status_t db_check_row(db_stmt_t *s, const db_value_t *row)
             return db_fail(s->db, DB_CONSTRAINT, 0, message);
         }
         if (result.type != DB_NULL && !result.u.basic.integer) {
-            sprintf(message, "CHECK constraint failed: %.63s", check->name);
-            return db_fail(s->db, DB_CONSTRAINT, 0, message);
+            /* PostgreSQL's words, and the row in its detail. */
+            char detail[192];
+            sprintf(message, "new row for relation \"%.63s\" violates check constraint \"%.63s\"",
+                    db_bare_name(s->table->name), check->name);
+            db_row_detail(s->db, s->table, row, detail, sizeof(detail));
+            return db_violation(s->db, "23514", message, check->name, s->table, NULL, detail);
         }
     }
     return DB_OK;
@@ -716,9 +729,10 @@ db_status_t db_updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned char
     db_column_t *columns;
     db_status_t status;
     size_t i, width, count;
-    int generated, share;
+    int generated, share, nulled;
     unsigned char kept[DB_MAX_COLUMNS / 8];
     t = stmt->table;
+    nulled = 0;
     width = DB_VSIZE(&t->columns);
     columns = (db_column_t *)DB_VDATA(&t->columns);
     generated = DB_VSIZE(&t->generated) != 0;
@@ -754,6 +768,11 @@ db_status_t db_updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned char
                 continue;
             }
             status = clone_cell(stmt->db, &values[i], &edit->after[i], 0);
+        } else if (values[i].type == DB_NULL && columns[i].not_null) {
+            /* Checked once the row is whole, after its BEFORE triggers. */
+            db_value_clear(&edit->after[i]);
+            nulled = 1;
+            continue;
         } else status = db_copy_cell(stmt->db, &columns[i], &values[i], &edit->after[i]);
         if (status != DB_OK) {
             /* The row is released with its cells: the rest are empty. */
@@ -773,6 +792,10 @@ db_status_t db_updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned char
     }
     if (ds_vec_size(&stmt->generated)) {
         status = generate(stmt, edit->after, generated ? kept : NULL);
+        if (status != DB_OK) return status;
+    }
+    if (nulled || stmt->triggers) {
+        status = db_not_null_row(stmt, t, edit->after);
         if (status != DB_OK) return status;
     }
     return DB_HAS_CHECKS(stmt) ? db_check_row(stmt, edit->after) : DB_OK;
@@ -1031,10 +1054,12 @@ db_status_t db_upsert_image(db_stmt_t *s, db_change_t *change, db_edit_t *edit, 
     db_column_t *cols;
     db_status_t status;
     size_t i, width;
+    int nulled;
     unsigned char set[(DB_MAX_COLUMNS + 7) / 8], kept[DB_MAX_COLUMNS / 8];
     width = ds_vec_size(&s->table->columns);
     cols = (db_column_t *)ds_vec_data(&s->table->columns);
     edit->after = NULL;
+    nulled = 0;
     memcpy(input, edit->before, width * sizeof(*input));
     memcpy(input + width, incoming, width * sizeof(*input));
     if (s->upsert_predicate) {
@@ -1069,6 +1094,7 @@ db_status_t db_upsert_image(db_stmt_t *s, db_change_t *change, db_edit_t *edit, 
             edit->after[i] = values[i];
             continue;
         }
+        if (values[i].type == DB_NULL && cols[i].not_null) { nulled = 1; continue; }
         status = db_copy_cell(s->db, &cols[i], &values[i], &edit->after[i]);
         if (status != DB_OK) goto failed;
     }
@@ -1079,6 +1105,10 @@ db_status_t db_upsert_image(db_stmt_t *s, db_change_t *change, db_edit_t *edit, 
     }
     if (ds_vec_size(&s->generated)) {
         status = generate(s, edit->after, kept);
+        if (status != DB_OK) goto failed;
+    }
+    if (nulled || s->triggers) {
+        status = db_not_null_row(s, s->table, edit->after);
         if (status != DB_OK) goto failed;
     }
     if (DB_HAS_CHECKS(s)) {
@@ -1181,7 +1211,7 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
             if (status != DB_OK) return status;
         }
         if (t->primary != DB_NONE && db_keymap_contains(&t->index, &key))
-            return db_fail(s->db, DB_CONSTRAINT, 0, "duplicate primary key");
+            return db_primary_violation(s->db, t, &(*incoming)[t->primary]);
         slot.stored = *incoming;
         slot.id = t->last_id + 1;
         change->kind = ST_INSERT;

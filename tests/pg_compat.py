@@ -245,7 +245,7 @@ def expression_defaults(dsadb):
     case(db, "CREATE TABLE ck (status VARCHAR(10), CONSTRAINT k CHECK (((status)::text = ANY "
              "((ARRAY['new'::character varying, 'paid'::character varying])::text[]))))", [])
     case(db, "INSERT INTO ck VALUES ('new')", [])
-    case(db, "INSERT INTO ck VALUES ('bad')", "CHECK constraint failed")
+    case(db, "INSERT INTO ck VALUES ('bad')", "violates check constraint")
     case(db, "SELECT 1 = ANY (5)", "incompatible")
     case(db, "SELECT status FROM ck WHERE status <> ALL (ARRAY['x', 'y'])", [("new",)])
     # An untyped string beside = ANY is the array text of its operand's
@@ -418,10 +418,10 @@ def sample(dsadb, cli, work):
           [(4, 0.5, decimal.Decimal("0.00"), True, "ok", [], "", True, 36)], "defaults")
     check(db.execute("SELECT order_no, status, placed IS NOT NULL FROM shop.orders WHERE person_id = 4"),
           [(4, "new", True)], "serial and now()")
-    case(db, "INSERT INTO shop.orders (total, status) VALUES (5, 'bad')", "CHECK constraint failed: status_known")
-    case(db, "INSERT INTO people (name, age) VALUES ('Neg', -1)", "CHECK constraint failed")
-    case(db, "INSERT INTO people (name) VALUES ('Ann')", "UNIQUE")
-    case(db, "INSERT INTO shop.items VALUES (99, 1, 'Z', 1)", "violates foreign key items_order_no_fkey")
+    case(db, "INSERT INTO shop.orders (total, status) VALUES (5, 'bad')", 'violates check constraint "status_known"')
+    case(db, "INSERT INTO people (name, age) VALUES ('Neg', -1)", "violates check constraint")
+    case(db, "INSERT INTO people (name) VALUES ('Ann')", "violates unique constraint")
+    case(db, "INSERT INTO shop.items VALUES (99, 1, 'Z', 1)", 'violates foreign key constraint "items_order_no_fkey"')
     db.execute("DELETE FROM shop.orders WHERE order_no = 1")
     check(db.execute("SELECT count(*) FROM shop.items"), [(1,)], "ON DELETE CASCADE")
     db.execute("DELETE FROM people WHERE id = 2")
@@ -783,8 +783,8 @@ def migrations(dsadb):
                 "CREATE UNIQUE INDEX kids_parent_once ON kids (parent_id) NULLS NOT DISTINCT"):
         case(db, sql, [])
     case(db, "SELECT id, code FROM kids ORDER BY id", [(1, decimal.Decimal("10.00")), (2, decimal.Decimal("20.00"))])
-    case(db, "INSERT INTO kids VALUES (3, 9, 1)", "violates foreign key kids_parent_fk")
-    case(db, "INSERT INTO kids VALUES (-1, NULL, 1)", "CHECK constraint")
+    case(db, "INSERT INTO kids VALUES (3, 9, 1)", 'violates foreign key constraint "kids_parent_fk"')
+    case(db, "INSERT INTO kids VALUES (-1, NULL, 1)", "violates check constraint")
     case(db, "INSERT INTO kids VALUES (3, NULL, 1)", [])
     case(db, "INSERT INTO kids VALUES (4, NULL, 1)", "duplicate key")
     case(db, "ALTER TABLE kids VALIDATE CONSTRAINT nothing_here", "constraint does not exist")
@@ -829,7 +829,7 @@ def structure_sample(dsadb, cli, work):
          [(1, "active", "{}", [], decimal.Decimal("0.00"))])
     case(db, "UPDATE accounts SET score = 5", [])
     case(db, "SELECT updated_at > created_at FROM accounts", [(True,)])
-    case(db, "UPDATE accounts SET score = -1", "CHECK constraint")
+    case(db, "UPDATE accounts SET score = -1", "violates check constraint")
     case(db, "INSERT INTO posts (account_id, title, created_at, updated_at) VALUES (1, 'hi', now(), now())", [])
     case(db, "SELECT id, length(uuid), published FROM posts", [(1, 36, False)])
     case(db, "INSERT INTO posts (account_id, title, created_at, updated_at) VALUES (9, 'no', now(), now())",
@@ -1612,7 +1612,7 @@ def migration_transactions(dsadb, work):
             case(db, sql, want)
         case(db, "INSERT INTO app_item (id, name, slug) VALUES (2, 'b', 'a')", "duplicate key")
         case(db, "INSERT INTO app_item (id, name, slug, category) VALUES (2, 'b', 'b', 0)", "app_item_cat_pos")
-        case(db, "INSERT INTO app_user (id, n) VALUES (9, NULL)", "NOT NULL")
+        case(db, "INSERT INTO app_user (id, n) VALUES (9, NULL)", "violates not-null constraint")
         db.close()
 
 
@@ -3716,6 +3716,89 @@ def like_copies(dsadb):
     db.close()
 
 
+def integrity_errors(dsadb, cli, work):
+    """Integrity errors as PostgreSQL 17 words them, with the fields its
+    drivers read: dsadb.Error's detail, constraint, table, schema and
+    column (None where an error has none), and psql's DETAIL line. NOT
+    NULL is checked on the whole row, after BEFORE triggers: one may fill
+    a column the statement leaves NULL, and one that sets NULL fails."""
+    db = dsadb.connect()
+
+    def fails(sql):
+        try:
+            db.execute(sql)
+        except dsadb.Error as e:
+            return (e.sqlstate, str(e), e.detail, e.constraint, e.table, e.schema, e.column)
+        raise AssertionError(sql)
+
+    db.execute("CREATE SCHEMA ie")
+    db.execute("CREATE TABLE ie.k (id INTEGER PRIMARY KEY, a TEXT, b DATE, CONSTRAINT k_ab UNIQUE (a, b))")
+    db.execute("INSERT INTO ie.k VALUES (1, 'x', DATE '2024-01-02')")
+    check(fails("INSERT INTO ie.k VALUES (1, 'y', NULL)"),
+          ("23505", 'duplicate key value violates unique constraint "k_pkey"', "Key (id)=(1) already exists.",
+           "k_pkey", "k", "ie", None), "a primary key, in a schema")
+    check(fails("INSERT INTO ie.k VALUES (2, 'x', DATE '2024-01-02')"),
+          ("23505", 'duplicate key value violates unique constraint "k_ab"',
+           "Key (a, b)=(x, 2024-01-02) already exists.", "k_ab", "k", "ie", None), "a composite key's values")
+    db.execute("CREATE TABLE ie.v (id INTEGER, n TEXT NOT NULL, w INTEGER CHECK (w > 0))")
+    check(fails("INSERT INTO ie.v VALUES (1, NULL, 1)"),
+          ("23502", 'null value in column "n" of relation "v" violates not-null constraint',
+           "Failing row contains (1, null, 1).", None, "v", "ie", "n"), "NOT NULL with the row")
+    check(fails("INSERT INTO ie.v (id) VALUES (2)"),
+          ("23502", 'null value in column "n" of relation "v" violates not-null constraint',
+           "Failing row contains (2, null, null).", None, "v", "ie", "n"), "a column left out")
+    check(db.execute("INSERT INTO ie.v (id) SELECT 1 WHERE false"), [], "no row, no error")
+    check(fails("INSERT INTO ie.v VALUES (3, 'a', 0)"),
+          ("23514", 'new row for relation "v" violates check constraint "v_w_check"',
+           "Failing row contains (3, a, 0).", "v_w_check", "v", "ie", None), "CHECK with the row")
+    db.execute("CREATE FUNCTION ie.fill() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+               "IF NEW.n IS NULL THEN NEW.n := 'filled'; END IF; IF NEW.n = 'drop' THEN NEW.n := NULL; END IF; "
+               "RETURN NEW; END $$")
+    db.execute("CREATE TRIGGER v_fill BEFORE INSERT OR UPDATE ON ie.v FOR EACH ROW EXECUTE FUNCTION ie.fill()")
+    db.execute("INSERT INTO ie.v VALUES (4, NULL, 4)")
+    db.execute("INSERT INTO ie.v (id, w) VALUES (5, 5)")
+    db.execute("UPDATE ie.v SET n = NULL WHERE id = 4")
+    check(db.execute("SELECT id, n FROM ie.v ORDER BY id"), [(4, "filled"), (5, "filled")], "a trigger fills NULLs")
+    check(fails("UPDATE ie.v SET n = 'drop' WHERE id = 5"),
+          ("23502", 'null value in column "n" of relation "v" violates not-null constraint',
+           "Failing row contains (5, null, 5).", None, "v", "ie", "n"), "a trigger's NULL fails")
+    db.execute("CREATE TABLE ie.p (id INTEGER PRIMARY KEY)")
+    db.execute("CREATE TABLE ie.c (id INTEGER PRIMARY KEY, p INTEGER REFERENCES ie.p)")
+    db.execute("INSERT INTO ie.p VALUES (7)")
+    db.execute("INSERT INTO ie.c VALUES (1, 7)")
+    check(fails("INSERT INTO ie.c VALUES (2, 8)"),
+          ("23503", 'insert or update on table "c" violates foreign key constraint "c_p_fkey"',
+           'Key (p)=(8) is not present in table "p".', "c_p_fkey", "c", "ie", None), "a missing parent")
+    check(fails("DELETE FROM ie.p"),
+          ("23503", 'update or delete on table "p" violates foreign key constraint "c_p_fkey" on table "c"',
+           'Key (id)=(7) is still referenced from table "c".', "c_p_fkey", "c", "ie", None), "a parent in use")
+    db.execute("INSERT INTO ie.v VALUES (6, 'a', 6)")
+    check(fails("ALTER TABLE ie.v ADD CONSTRAINT v_big CHECK (w > 5)"),
+          ("23514", 'check constraint "v_big" of relation "v" is violated by some row', None, "v_big", "v", "ie",
+           None), "ADD CONSTRAINT over the rows")
+    db.execute("CREATE TABLE ie.z (id INTEGER, q INTEGER)")
+    db.execute("INSERT INTO ie.z VALUES (1, NULL), (1, 2)")
+    check(fails("ALTER TABLE ie.z ALTER COLUMN q SET NOT NULL"),
+          ("23502", 'column "q" of relation "z" contains null values', None, None, "z", "ie", "q"), "SET NOT NULL")
+    check(fails("ALTER TABLE ie.z ADD COLUMN r INTEGER NOT NULL"),
+          ("23502", 'column "r" of relation "z" contains null values', None, None, "z", "ie", "r"),
+          "ADD COLUMN NOT NULL")
+    check(fails("CREATE UNIQUE INDEX z_id ON ie.z (id)"),
+          ("23505", 'could not create unique index "z_id"', "Key (id)=(1) is duplicated.", "z_id", "z", "ie", None),
+          "CREATE UNIQUE INDEX over duplicates")
+    db.execute("CREATE TABLE ie.d (id INTEGER PRIMARY KEY, u INTEGER UNIQUE DEFERRABLE INITIALLY DEFERRED)")
+    db.execute("BEGIN")
+    db.execute("INSERT INTO ie.d VALUES (1, 5), (2, 5)")
+    check(fails("COMMIT"),
+          ("23505", 'duplicate key value violates unique constraint "d_u_key"', "Key (u)=(5) already exists.",
+           "d_u_key", "d", "ie", None), "a deferred key at COMMIT")
+    check(fails("SELECT 1 / 0")[2:], (None, None, None, None, None), "no fields for other errors")
+    script = "CREATE TABLE t (id INTEGER PRIMARY KEY);\nINSERT INTO t VALUES (1);\nINSERT INTO t VALUES (1);\n"
+    done = subprocess.run([cli], input=script.encode(), capture_output=True)
+    check('violates unique constraint "t_pkey"\nDETAIL:  Key (id)=(1) already exists.\n' in done.stderr.decode(),
+          True, ("psql's DETAIL line", done.stderr))
+
+
 def drop_dependents(dsadb, work):
     """DROP COLUMN as PostgreSQL 17's: the table's own CHECKs that read
     the column, keys (primary, UNIQUE, EXCLUDE), indexes and foreign keys
@@ -3983,6 +4066,7 @@ def main():
         exclusion_constraints(dsadb, cli, work)
         like_copies(dsadb)
         drop_dependents(dsadb, work)
+        integrity_errors(dsadb, cli, work)
         parameter_defaults(dsadb)
         drivers(dsadb)
         jdbc_keys(dsadb)

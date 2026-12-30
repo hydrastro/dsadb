@@ -284,7 +284,7 @@ def distinguish_drop_kinds(cli, work):
             assert b'CREATE UNIQUE INDEX "shared"' not in export and b'CREATE INDEX "also_shared"' not in export
             run(cli, *args, "-e", "INSERT INTO child VALUES (2,8,1)")
             run(cli, *args, "-e", "INSERT INTO child VALUES (3,99,1)", fails="23503")
-            run(cli, *args, "-e", "INSERT INTO child VALUES (3,8,0)", fails="CHECK")
+            run(cli, *args, "-e", "INSERT INTO child VALUES (3,8,0)", fails="violates check constraint")
         else:
             run(cli, *args, "-e", "ALTER TABLE child DROP CONSTRAINT shared; "
                 "ALTER TABLE child DROP CONSTRAINT also_shared")

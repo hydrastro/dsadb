@@ -253,7 +253,7 @@ def fixed(library):
          "overlapping periods of one key violate PRIMARY KEY constraint c_pkey")
     case("INSERT INTO c VALUES (1, TIMESTAMP '2020-01-03 00:00:00', TIMESTAMP '2020-01-03 00:00:00', 3)",
          "period validity must start before it ends")
-    case("INSERT INTO c VALUES (1, NULL, TIMESTAMP '2020-01-03 00:00:00', 3)", "NOT NULL constraint failed")
+    case("INSERT INTO c VALUES (1, NULL, TIMESTAMP '2020-01-03 00:00:00', 3)", "violates not-null constraint")
     # Column changes keep the period's columns.
     case("ALTER TABLE c DROP COLUMN vf", "column is used by a period")
     case("ALTER TABLE c DROP COLUMN vt", "column is used by a period")
@@ -361,7 +361,7 @@ def fixed(library):
     case("INSERT INTO child VALUES (1, 0), (2, 0)", [])
     case("INSERT INTO temporal_child VALUES (1, DATE '2020-01-01', DATE '2020-02-01'), "
          "(2, DATE '2020-01-15', DATE '2020-03-01')", [])
-    case("DELETE FROM child WHERE room = 1", "still referenced")
+    case("DELETE FROM child WHERE room = 1", "violates foreign key constraint")
     case("UPDATE child SET room = 3 WHERE room = 2", [])
     case("SELECT room FROM temporal_child ORDER BY 1", [(1,), (3,)])
     case("UPDATE child SET room = 1 WHERE room = 3", "duplicate key")

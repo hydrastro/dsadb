@@ -181,7 +181,7 @@ def not_enforced(folder):
                "c INTEGER, CONSTRAINT c_small CHECK (c < 10) NOT ENFORCED)")
     db.execute("INSERT INTO t VALUES (-1, 1, 50)")
     expect_error(db, "INSERT INTO t VALUES (1, -1, 0)", "CONSTRAINT", "t_b_check")
-    expect_error(db, "INSERT INTO t VALUES (NULL, 1, 0)", "CONSTRAINT", "NOT NULL")
+    expect_error(db, "INSERT INTO t VALUES (NULL, 1, 0)", "CONSTRAINT", "violates not-null constraint")
     # Added NOT ENFORCED, existing rows are not checked either.
     db.execute("ALTER TABLE t ADD CONSTRAINT never CHECK (a > 1000) NOT ENFORCED")
     expect_error(db, "ALTER TABLE t ADD CONSTRAINT now CHECK (a > 1000)", "CONSTRAINT", "now")

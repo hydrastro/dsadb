@@ -81,6 +81,8 @@ db_status_t db_fail(db_t *db, db_status_t code, size_t offset, const char *text)
         if (n > sizeof(db->error.message) - 1) n = sizeof(db->error.message) - 1;
         memmove(db->error.message, text, n);
         db->error.message[n] = '\0';
+        /* No fields after it (db_violation's) but those set after. */
+        if (n + 1 < sizeof(db->error.message)) db->error.message[n + 1] = '\0';
     }
     db_classify_error(&db->error);
     return code;
@@ -123,7 +125,7 @@ void db_prefix_error(db_t *db, const char *kind, const char *name, size_t offset
     message[n++] = ' ';
     for (i = 0; db->error.message[i] && n < sizeof(message) - 1; i++) message[n++] = db->error.message[i];
     message[n] = '\0';
-    memcpy(db->error.message, message, n + 1);
+    db_error_retext(db, message);
     db->error.offset = offset;
 }
 

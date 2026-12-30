@@ -4285,13 +4285,22 @@ static void test_returning_and_checks(void)
     }
     /* Error text names the constraint; NOT NULL still precedes CHECK. */
     expect_error(db, "UPDATE r SET qty = 0", DB_CONSTRAINT);
-    CHECK(strcmp(db_last_error(db)->message, "CHECK constraint failed: qty_positive") == 0);
+    CHECK(strcmp(db_last_error(db)->message,
+                 "new row for relation \"r\" violates check constraint \"qty_positive\"") == 0);
+    CHECK(strcmp(db_last_error_field(db, 'n'), "qty_positive") == 0);
+    CHECK(strcmp(db_last_error_field(db, 't'), "r") == 0);
+    CHECK(strcmp(db_last_error_field(db, 's'), "public") == 0);
+    CHECK(db_last_error_field(db, 'c') == NULL);
+    CHECK(!strncmp(db_last_error_field(db, 'D'), "Failing row contains (", 22));
     expect_error(db, "UPDATE r SET name = ''", DB_CONSTRAINT);
-    CHECK(strcmp(db_last_error(db)->message, "CHECK constraint failed: r_name_check") == 0);
+    CHECK(strstr(db_last_error(db)->message, "violates check constraint \"r_name_check\"") != NULL);
     expect_error(db, "UPDATE r SET qty = 200", DB_CONSTRAINT);
-    CHECK(strcmp(db_last_error(db)->message, "CHECK constraint failed: bounded") == 0);
+    CHECK(strstr(db_last_error(db)->message, "violates check constraint \"bounded\"") != NULL);
     expect_error(db, "UPDATE r SET name = NULL", DB_CONSTRAINT);
-    CHECK(strcmp(db_last_error(db)->message, "NOT NULL constraint failed") == 0);
+    CHECK(strcmp(db_last_error(db)->message,
+                 "null value in column \"name\" of relation \"r\" violates not-null constraint") == 0);
+    CHECK(strcmp(db_last_error_field(db, 'c'), "name") == 0);
+    CHECK(strcmp(db_last_error(db)->sqlstate, "23502") == 0);
     CHECK(execute(db, "UPDATE r SET qty = 200, note = NULL WHERE id = 1") == 1);
 
     /* Rows arrive in batches of three and keep their text until reset. */
@@ -4364,13 +4373,13 @@ static void test_returning_and_checks(void)
     CHECK(db_open_live(&config, dir, &db) == DB_OK);
     diagnostic_db = db;
     expect_error(db, "INSERT INTO p VALUES (3, 3)", DB_CONSTRAINT);
-    CHECK(strcmp(db_last_error(db)->message, "CHECK constraint failed: p_check") == 0);
+    CHECK(strstr(db_last_error(db)->message, "violates check constraint \"p_check\"") != NULL);
     execute(db, "CHECKPOINT");
     close_db(db);
     CHECK(db_open_live(&config, dir, &db) == DB_OK);
     diagnostic_db = db;
     expect_error(db, "UPDATE p SET v = 10", DB_CONSTRAINT);
-    CHECK(strcmp(db_last_error(db)->message, "CHECK constraint failed: p_v_check") == 0);
+    CHECK(strstr(db_last_error(db)->message, "violates check constraint \"p_v_check\"") != NULL);
     expect_error(db, "ALTER TABLE p RENAME COLUMN v TO w", DB_CONSTRAINT);
     execute(db, "ALTER TABLE p RENAME TO q");
     sprintf(path, "%s.snap", dir);

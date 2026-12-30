@@ -94,6 +94,7 @@ static db_status_t add_check(db_stmt_t *s, db_change_t *change)
     db_finalize(rules);
     if (status == DB_OK && db_check_enforced(check.text) && db_check_subquery(check.text))
         status = db_table_check_holds(db, t, &check);
+    if (status == DB_CONSTRAINT) status = db_check_rows(db, t);
     if (status != DB_OK) {
         ds_vec_pop(&t->checks, NULL);
         db_free(db, check.name);
@@ -165,8 +166,9 @@ static db_status_t promote_key(db_t *db, db_table_t *t, size_t column, const cha
         if (!row) continue;
         if (!db_primary_key(&row[column], &key)) status = db_fail(db, DB_CONSTRAINT, 0, "invalid primary key value");
         else if (db_keymap_contains(&t->index, &key)) {
-            sprintf(message, "duplicate key violates PRIMARY KEY constraint %.63s", name ? name : t->name);
-            status = db_fail(db, DB_CONSTRAINT, 0, message);
+            if (name) sprintf(message, "%.63s", name);
+            else sprintf(message, "%.54s_pkey", db_bare_name(t->name));
+            status = db_duplicated_key(db, t, message, &column, 1, row);
         } else if (db_keymap_insert(&t->index, &key, pos) != DS_OK) status = db_alloc_error(db);
         else db_note_key(db, t, &key);
     }

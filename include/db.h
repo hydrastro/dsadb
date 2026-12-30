@@ -463,6 +463,10 @@ int db_collection_next(const db_text_t *view, db_type_t element_type, size_t *of
 size_t db_array_pg_text(int type, const db_text_t *view, char *out, size_t room);
 
 const db_error_t *db_last_error(const db_t *db);
+/* PostgreSQL's fields of the last error, beside its message: 'n' the
+ * constraint, 't' the table, 's' its schema, 'c' the column and 'D' the
+ * detail (Key (id)=(1) already exists.); NULL where it has none. */
+const char *db_last_error_field(const db_t *db, int field);
 void db_memory_stats(const db_t *db, db_memory_stats_t *out);
 /* Logical GROUP BY, ORDER BY and SELECT DISTINCT run size for future prepares. Zero keeps sorts in memory. */
 void db_set_sort_memory(db_t *db, size_t bytes);

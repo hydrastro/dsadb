@@ -358,7 +358,7 @@ def fixed_cases(dsadb, work):
     # A gap in the parent fails its delete; the deleted part of a parent
     # used by no child does not.
     raises(lambda: q("DELETE FROM p FOR PORTION OF valid FROM %s TO %s WHERE id = 1" % (lit(9), lit(11))),
-           ("still referenced",))
+           ("violates foreign key constraint",))
     q("DELETE FROM p FOR PORTION OF valid FROM %s TO %s WHERE id = 1" % (lit(16), lit(20)))
     check(sorted(q("SELECT vf, vt FROM p WHERE id = 1")) == [(str(BASE), "2020-01-11"), ("2020-01-11", "2020-01-17")],
           q("SELECT vf, vt FROM p WHERE id = 1"))
@@ -400,7 +400,7 @@ def fixed_cases(dsadb, work):
     q("INSERT INTO emp VALUES (1, NULL, %s, %s)" % (lit(0), lit(100)))
     q("INSERT INTO emp VALUES (2, 1, %s, %s)" % (lit(10), lit(50)))
     raises(lambda: q("INSERT INTO emp VALUES (3, 2, %s, %s)" % (lit(40), lit(60))), ("foreign key",))
-    raises(lambda: q("UPDATE emp SET vt = %s WHERE id = 1" % lit(30)), ("still referenced",))
+    raises(lambda: q("UPDATE emp SET vt = %s WHERE id = 1" % lit(30)), ("violates foreign key constraint",))
     q("INSERT INTO emp VALUES (3, 2, %s, %s), (2, 1, %s, %s)" % (lit(40), lit(60), lit(50), lit(70)))
     # TIMESTAMP periods.
     q("CREATE TABLE tp (id INTEGER, s TIMESTAMP, e TIMESTAMP, PERIOD FOR t (s, e), PRIMARY KEY (id, t WITHOUT OVERLAPS))")
@@ -420,7 +420,7 @@ def fixed_cases(dsadb, work):
         if statement.strip():
             db2.execute(statement)
     raises(lambda: db2.execute("INSERT INTO c VALUES (9, 2, %s, %s)" % (lit(4), lit(8))), ("foreign key",))
-    raises(lambda: db2.execute("DELETE FROM emp WHERE id = 1"), ("still referenced",))
+    raises(lambda: db2.execute("DELETE FROM emp WHERE id = 1"), ("violates foreign key constraint",))
     db2.close()
     db.close()
 
@@ -444,8 +444,9 @@ def evicted_rows(dsadb):
     evicted = q("SELECT rows_evicted FROM dsadb_buffer_pool")[0][0]
     check(evicted > 0, "rows left memory while loading")
     q("ALTER TABLE ec ADD CONSTRAINT ec_fk FOREIGN KEY (pid, PERIOD valid) REFERENCES ep (id, PERIOD valid)")
-    raises(lambda: q("DELETE FROM ep WHERE id = 1234 AND vf = %s" % lit(10)), ("still referenced",))
-    raises(lambda: q("UPDATE ep SET vt = %s WHERE id = 77 AND vf = %s" % (lit(15), lit(10))), ("still referenced",))
+    raises(lambda: q("DELETE FROM ep WHERE id = 1234 AND vf = %s" % lit(10)), ("violates foreign key constraint",))
+    raises(lambda: q("UPDATE ep SET vt = %s WHERE id = 77 AND vf = %s" % (lit(15), lit(10))),
+           ("violates foreign key constraint",))
     q("UPDATE ep SET vt = %s WHERE id = 77 AND vf = %s" % (lit(25), lit(10)))
     raises(lambda: q("INSERT INTO ec VALUES (9001, 2999, 'x', %s, %s)" % (lit(25), lit(31))), ("foreign key",))
     q("INSERT INTO ec VALUES (9001, 2999, 'x', %s, %s)" % (lit(25), lit(30)))

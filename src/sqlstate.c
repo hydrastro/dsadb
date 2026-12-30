@@ -1,5 +1,8 @@
 #include "internal.h"
 
+#include <stdio.h>
+#include <string.h>
+
 /* SQLSTATE (SQL:2023 24.1): every failure carries a five-character code,
  * class then subclass. Standard subclasses are used where the standard has
  * one; others are implementation-defined (subclasses starting with 5-9 or
@@ -46,6 +49,8 @@ static const sqlstate_rule_t rules[] = {
     { DB_OK, "for portion of bounds", "22020" },
     { DB_OK, "violates with check option", "44000" },
     { DB_OK, "duplicate key violates", "23505" },
+    { DB_OK, "duplicate key value violates", "23505" },
+    { DB_OK, "violates not-null constraint", "23502" },
     { DB_OK, "duplicate primary key", "23505" },
     { DB_OK, "overlapping periods", "23P01" },
     { DB_OK, "violates foreign key", "23503" },
@@ -230,4 +235,276 @@ db_status_t db_fail_state(db_t *db, const char *sqlstate, db_status_t code, size
     memcpy(db->error.sqlstate, sqlstate, 5);
     db->error.sqlstate[5] = '\0';
     return code;
+}
+
+/* ---- PostgreSQL's integrity errors ------------------------------------ */
+
+/* The fields beside an error's message: after its NUL, each a tag byte,
+ * its text and a NUL; a zero byte where a tag would be ends them. */
+static size_t fields_end(const db_error_t *e)
+{
+    size_t at, n;
+    at = strlen(e->message) + 1;
+    n = sizeof(e->message);
+    while (at < n && e->message[at]) {
+        at++;
+        while (at < n && e->message[at]) at++;
+        at++;
+    }
+    return at < n ? at : n;
+}
+
+/* A field's text, cut to fit the room left (but a name, which must fit
+ * whole). */
+static void put_field(db_error_t *e, int tag, const char *text, int whole)
+{
+    size_t at, n, room;
+    if (!text || !*text) return;
+    at = fields_end(e);
+    n = strlen(text);
+    if (at + 3 > sizeof(e->message)) return;
+    room = sizeof(e->message) - at - 3;
+    if (n > room) {
+        if (whole) return;
+        n = room;
+    }
+    e->message[at] = (char)tag;
+    memcpy(e->message + at + 1, text, n);
+    e->message[at + 1 + n] = '\0';
+    e->message[at + 2 + n] = '\0';
+}
+
+/* A new message for the last error (COPY's line, a routine's name in
+ * front), its fields kept where they still fit. */
+void db_error_retext(db_t *db, const char *text)
+{
+    db_error_t *e;
+    char kept[sizeof(db->error.message) + 1];
+    size_t from, to, n, at;
+    e = &db->error;
+    from = strlen(e->message) + 1;
+    to = fields_end(e);
+    n = from < to ? to - from : 0;
+    if (n) memcpy(kept, e->message + from, n);
+    kept[n] = '\0';
+    at = strlen(text);
+    if (at > sizeof(e->message) - 1) at = sizeof(e->message) - 1;
+    memmove(e->message, text, at);
+    e->message[at] = '\0';
+    if (at + 1 < sizeof(e->message)) e->message[at + 1] = '\0';
+    for (at = 0; at < n && kept[at]; at += strlen(kept + at + 1) + 2)
+        put_field(e, kept[at], kept + at + 1, kept[at] != 'D');
+}
+
+const char *db_last_error_field(const db_t *db, int field)
+{
+    const db_error_t *e;
+    size_t at, n;
+    if (!db) return NULL;
+    e = db_last_error(db);
+    if (e->code == DB_OK) return NULL;
+    at = strlen(e->message) + 1;
+    n = sizeof(e->message);
+    while (at < n && e->message[at]) {
+        if (e->message[at] == field && at + 1 < n) return e->message + at + 1;
+        at++;
+        while (at < n && e->message[at]) at++;
+        at++;
+    }
+    return NULL;
+}
+
+/* The table and its schema ("public" for a name without one). */
+static void relation_fields(db_error_t *e, const db_table_t *t)
+{
+    char schema[64];
+    const char *dot;
+    put_field(e, 't', db_bare_name(t->name), 1);
+    dot = strchr(t->name, '.');
+    if (dot && (size_t)(dot - t->name) < sizeof(schema)) {
+        memcpy(schema, t->name, (size_t)(dot - t->name));
+        schema[dot - t->name] = '\0';
+    } else strcpy(schema, "public");
+    put_field(e, 's', schema, 1);
+}
+
+db_status_t db_violation(db_t *db, const char *sqlstate, const char *message, const char *constraint,
+                         const db_table_t *t, const char *column, const char *detail)
+{
+    db_fail_state(db, sqlstate, DB_CONSTRAINT, 0, message);
+    put_field(&db->error, 'n', constraint, 1);
+    put_field(&db->error, 'c', column, 1);
+    put_field(&db->error, 'D', detail, 0);
+    if (t) relation_fields(&db->error, t);
+    return DB_CONSTRAINT;
+}
+
+/* A cell as PostgreSQL's output writes it, cut to room - 1 bytes. */
+static size_t cell_text(db_t *db, const db_value_t *v, char *out, size_t room)
+{
+    char buffer[DB_VALUE_TEXT + 8];
+    const char *s;
+    size_t n;
+    s = buffer;
+    switch (v->type) {
+    case DB_NULL: s = "null"; n = 4; break;
+    case DB_BOOLEAN: s = v->u.basic.integer ? "t" : "f"; n = 1; break;
+    case DB_INTEGER: case DB_BIGINT: case DB_DECIMAL: n = db_format_number(v, buffer); break;
+    case DB_DOUBLE: n = db_format_double(v->u.real, buffer); break;
+    default:
+        if (db_is_string(v->type)) {
+            s = v->u.basic.text.data;
+            n = v->u.basic.text.size;
+        } else if (db_is_any_interval(v->type)) n = db_format_interval(v, buffer);
+        else if (db_is_temporal(v->type)) n = db_format_reading(db, v, buffer);
+        else { s = "..."; n = 3; }
+        break;
+    }
+    if (room == 0) return 0;
+    if (n > room - 1) n = room - 1;
+    memcpy(out, s, n);
+    out[n] = '\0';
+    return n;
+}
+
+void db_key_detail(db_t *db, const db_table_t *t, const size_t *columns, size_t count, const db_value_t *row,
+                   const db_value_t *key, char *out, size_t room)
+{
+    size_t i, n;
+    const db_column_t *c;
+    char cell[96];
+    if (room < 16) { if (room) out[0] = '\0'; return; }
+    strcpy(out, "Key (");
+    n = 5;
+    for (i = 0; i < count && n + 4 < room; i++) {
+        c = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, columns[i]);
+        n += (size_t)sprintf(out + n, "%s%.*s", i ? ", " : "", (int)(room - n - 4 > 63 ? 63 : room - n - 4), c->name);
+    }
+    if (n + 4 >= room) { out[0] = '\0'; return; }
+    strcpy(out + n, ")=(");
+    n += 3;
+    for (i = 0; i < count && n + 2 < room; i++) {
+        if (i) { out[n++] = ','; out[n++] = ' '; }
+        cell_text(db, row ? &row[columns[i]] : &key[i], cell, sizeof(cell));
+        n += (size_t)sprintf(out + n, "%.*s", (int)(room - n - 2), cell);
+    }
+    if (n + 1 < room) out[n++] = ')';
+    out[n < room ? n : room - 1] = '\0';
+}
+
+void db_row_detail(db_t *db, const db_table_t *t, const db_value_t *row, char *out, size_t room)
+{
+    size_t i, n, k;
+    const db_column_t *c;
+    char cell[96];
+    if (room < 32) { if (room) out[0] = '\0'; return; }
+    strcpy(out, "Failing row contains (");
+    n = strlen(out);
+    for (i = k = 0; i < ds_vec_size((ds_vec_t *)&t->columns) && n + 3 < room; i++) {
+        c = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i);
+        if (db_hidden_column(c)) continue;
+        if (k++) { out[n++] = ','; out[n++] = ' '; }
+        cell_text(db, &row[i], cell, sizeof(cell));
+        n += (size_t)sprintf(out + n, "%.*s", (int)(room - n - 3), cell);
+    }
+    if (n + 2 < room) { out[n++] = ')'; out[n++] = '.'; }
+    out[n < room ? n : room - 1] = '\0';
+}
+
+db_status_t db_key_violation(db_t *db, const db_table_t *t, const char *name, const size_t *columns,
+                             size_t count, const db_value_t *row, const db_value_t *key)
+{
+    char message[160], detail[192];
+    sprintf(message, "duplicate key value violates unique constraint \"%.63s\"", name);
+    detail[0] = '\0';
+    if (t && (row || key)) {
+        db_key_detail(db, t, columns, count, row, key, detail, sizeof(detail) - 20);
+        if (detail[0]) strcat(detail, " already exists.");
+    }
+    return db_violation(db, "23505", message, name, t, NULL, detail[0] ? detail : NULL);
+}
+
+db_status_t db_duplicated_key(db_t *db, const db_table_t *t, const char *name, const size_t *columns, size_t count,
+                              const db_value_t *row)
+{
+    char message[160], detail[192];
+    sprintf(message, "could not create unique index \"%.63s\"", name);
+    detail[0] = '\0';
+    if (t && row) {
+        db_key_detail(db, t, columns, count, row, NULL, detail, sizeof(detail) - 20);
+        if (detail[0]) strcat(detail, " is duplicated.");
+    }
+    return db_violation(db, "23505", message, name, t, NULL, detail[0] ? detail : NULL);
+}
+
+db_status_t db_primary_violation(db_t *db, const db_table_t *t, const db_value_t *value)
+{
+    char name[72];
+    db_primary_name(t, name);
+    return db_key_violation(db, t, name, &t->primary, 1, NULL, value);
+}
+
+void db_violation_relation(db_t *db, const db_table_t *t)
+{
+    db_error_t *e;
+    const char *column, *at;
+    char needle[96], message[sizeof(db->error.message) + 96];
+    size_t head;
+    e = &db->error;
+    if (!t || e->code == DB_OK || e->sqlstate[0] != '2' || e->sqlstate[1] != '3') return;
+    if (db_last_error_field(db, 't')) return;
+    column = db_last_error_field(db, 'c');
+    if (!strcmp(e->sqlstate, "23502") && column && strlen(column) < 64) {
+        /* null value in column "c" of relation "t" ..., wherever the
+         * message has it (after COPY's line, say). */
+        sprintf(needle, "null value in column \"%s\"", column);
+        at = strstr(e->message, needle);
+        if (at && strncmp(at + strlen(needle), " of relation ", 13)) {
+            head = (size_t)(at - e->message) + strlen(needle);
+            memcpy(message, e->message, head);
+            sprintf(message + head, " of relation \"%.63s\"%.*s", db_bare_name(t->name),
+                    (int)(sizeof(e->message) - 1), e->message + head);
+            if (strlen(message) < sizeof(e->message)) db_error_retext(db, message);
+        }
+    }
+    relation_fields(e, t);
+}
+
+db_status_t db_null_rows(db_t *db, const db_table_t *t, const char *column, int domain)
+{
+    char message[192];
+    sprintf(message, "column \"%.63s\" of %s \"%.63s\" contains null values", column, domain ? "table" : "relation",
+            db_bare_name(t->name));
+    return db_violation(db, "23502", message, NULL, t, column, NULL);
+}
+
+db_status_t db_check_rows(db_t *db, const db_table_t *t)
+{
+    char message[192], name[72];
+    const char *n;
+    if (db->error.code != DB_CONSTRAINT || strcmp(db->error.sqlstate, "23514")) return db->error.code;
+    n = db_last_error_field(db, 'n');
+    if (!n || strlen(n) >= sizeof(name)) return db->error.code;
+    strcpy(name, n);
+    sprintf(message, "check constraint \"%.63s\" of relation \"%.63s\" is violated by some row", name,
+            db_bare_name(t->name));
+    return db_violation(db, "23514", message, name, t, NULL, NULL);
+}
+
+db_status_t db_not_null_row(db_stmt_t *s, const db_table_t *t, const db_value_t *row)
+{
+    const db_column_t *c;
+    char message[208], detail[192];
+    size_t i, n;
+    n = DB_VSIZE(&t->columns);
+    c = (const db_column_t *)DB_VDATA(&t->columns);
+    for (i = 0; i < n; i++) {
+        /* A generated column's own computation checks it. */
+        if (!c[i].not_null || row[i].type != DB_NULL || db_is_generated(t, i)) continue;
+        sprintf(message, "null value in column \"%.63s\" of relation \"%.63s\" violates not-null constraint",
+                c[i].name, db_bare_name(t->name));
+        db_row_detail(s->db, t, row, detail, sizeof(detail));
+        return db_violation(s->db, "23502", message, NULL, t, c[i].name, detail);
+    }
+    return DB_OK;
 }

@@ -750,7 +750,7 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
         else if (definition->has_default) fill = c->column.default_value;
         if (status == DB_OK && fill.type == DB_NULL && definition->not_null &&
             ds_vec_size(&t->rows) != t->holes)
-            status = db_fail(db, DB_CONSTRAINT, 0, "NOT NULL column needs a DEFAULT for existing rows");
+            status = db_null_rows(db, t, c->column.name, 0);
         if (status == DB_OK) status = rebuild(db, t, c, 1, &fill);
         if (status != DB_OK) {
             db_free(db, c->column.name);
@@ -889,7 +889,7 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
                 if (row && row[c->index].type == DB_NULL) {
                     db_row_holder_release(db, &held);
                     db_free(db, c);
-                    return db_fail(db, DB_CONSTRAINT, 0, "column contains NULL values");
+                    return db_null_rows(db, t, col->name, 0);
                 }
             }
             db_row_holder_release(db, &held);

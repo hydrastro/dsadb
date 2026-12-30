@@ -2934,7 +2934,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
     unsigned char supplied[DB_MAX_COLUMNS];
     db_key_t key, next_key;
     size_t staged, mark;
-    int single, batches, deferred, upserting;
+    int single, batches, deferred, upserting, nulled, omitted;
     db_upsert_t upsert;
     db_copy_t *copy;
     db = stmt->db;
@@ -2957,9 +2957,16 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
     memset(supplied, 0, sizeof(supplied));
     for (j = 0; j < stmt->insert_width; j++) supplied[targets ? targets[j].column : j] = 1;
     default_count = 0;
+    omitted = 0;
     for (j = 0; j < width; j++) {
         column = (db_column_t *)ds_vec_at(&table->columns, j);
         if (!supplied[j] && column->has_default) defaults[default_count++] = j;
+        /* A NOT NULL column left without a value: a BEFORE trigger
+         * may yet fill it. */
+        else if (!supplied[j] && column->not_null && !(stmt->auto_key && j == table->primary) &&
+                 !(stmt->identity_fill && table->identity && j == table->identity_column) &&
+                 !db_is_generated(table, j))
+            omitted = 1;
     }
     ds_vec_init(&pending, sizeof(db_value_t *), &db->context);
     memset(&keys, 0, sizeof(keys));
@@ -2998,6 +3005,9 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
         if (ds_vec_push(&pending, &row) != DS_OK) {
             db_free(db, row); status = db_alloc_error(db); goto done;
         }
+        /* A NULL for a NOT NULL column stays until the row is whole: its
+         * BEFORE triggers may yet fill it (db_not_null_row). */
+        nulled = 0;
         for (j = 0; j < default_count; j++) {
             slot = defaults[j];
             column = (db_column_t *)ds_vec_at(&table->columns, slot);
@@ -3005,6 +3015,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
                 status = db_computed_default(stmt, column, &value);
                 if (status != DB_OK) goto done;
             } else value = column->default_value;
+            if (value.type == DB_NULL && column->not_null) { nulled = 1; continue; }
             status = db_copy_cell(db, column, &value, &row[slot]);
             if (status != DB_OK) goto done;
         }
@@ -3033,6 +3044,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
                 row[slot] = value;
                 continue;
             }
+            if (value.type == DB_NULL && column->not_null) { nulled = 1; continue; }
             status = db_copy_cell(db, column, &value, &row[slot]);
             if (status != DB_OK) goto done;
         }
@@ -3072,6 +3084,10 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
             status = db_generate(stmt, row);
             if (status != DB_OK) goto done;
         }
+        if (nulled || omitted || stmt->triggers) {
+            status = db_not_null_row(stmt, table, row);
+            if (status != DB_OK) goto done;
+        }
         /* CHECK sees the proposed row before conflict handling. */
         if (DB_HAS_CHECKS(stmt)) {
             status = db_check_row(stmt, row);
@@ -3099,7 +3115,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
                         db_row_destroy(db, row, width);
                         continue;
                     }
-                    status = db_fail(db, DB_CONSTRAINT, 0, "duplicate primary key");
+                    status = db_primary_violation(db, table, &row[table->primary]);
                     goto done;
                 }
             }
@@ -3110,7 +3126,8 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
                     db_row_destroy(db, row, width);
                     continue;
                 }
-                status = db_fail(db, DB_CONSTRAINT, 0, "duplicate primary key"); goto done;
+                status = db_primary_violation(db, table, &row[table->primary]);
+                goto done;
             }
             if (!single && ds_rh_map_insert(&keys, &key, &i) != DS_OK) { status = db_alloc_error(db); goto done; }
         }
@@ -7067,7 +7084,7 @@ db_status_t db_publish_rows(db_t *db, db_table_t *t, ds_vec_t *rows)
             row = *(db_value_t **)ds_vec_at(rows, i);
             db_primary_key(&row[t->primary], &key);
             if (db_keymap_contains(&t->index, &key) || ds_rh_map_contains(&keys, &key))
-                status = db_fail(db, DB_CONSTRAINT, 0, "duplicate primary key");
+                status = db_primary_violation(db, t, &row[t->primary]);
             else if (ds_rh_map_insert(&keys, &key, &i) != DS_OK) status = db_alloc_error(db);
         }
         ds_rh_map_destroy(&keys);
@@ -11755,6 +11772,19 @@ static double stat_ms(const struct timespec *a, const struct timespec *b)
 
 static db_status_t execute_statement_tracked(db_stmt_t *stmt);
 
+/* A statement; an integrity error of a data change without its table
+ * names the statement's (a NOT NULL cell's, which knows only its
+ * column). A DDL statement's table may be gone after its failure. */
+static db_status_t execute_named(db_stmt_t *stmt)
+{
+    db_status_t status;
+    status = execute_statement_tracked(stmt);
+    if (status == DB_CONSTRAINT && stmt &&
+        (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE || stmt->kind == ST_MERGE))
+        db_violation_relation(stmt->db, stmt->table);
+    return status;
+}
+
 db_status_t db_execute(db_stmt_t *stmt)
 {
     struct timespec begin, end;
@@ -11762,9 +11792,9 @@ db_status_t db_execute(db_stmt_t *stmt)
     db_query_stats_t *e;
     if (!stmt || !stmt->stat_text || stmt->db->execute_depth || !stmt->db->settings[DB_SETTING_TRACK_STATEMENTS] ||
         clock_gettime(CLOCK_MONOTONIC, &begin) != 0)
-        return execute_statement_tracked(stmt);
+        return execute_named(stmt);
     stat_close(stmt);
-    status = execute_statement_tracked(stmt);
+    status = execute_named(stmt);
     /* Failed or waiting statements are not counted (PostgreSQL's way). */
     if (status != DB_OK || clock_gettime(CLOCK_MONOTONIC, &end) != 0) return status;
     e = stat_entry(stmt);
@@ -12930,7 +12960,7 @@ static db_status_t fast_insert(db_stmt_t *stmt)
         hit = db_keymap_emplace(&t->index, &key, &inserted);
         if (!hit) goto memory;
         if (!inserted) {
-            status = db_fail(db, DB_CONSTRAINT, 0, "duplicate primary key");
+            status = db_primary_violation(db, t, &row[t->primary]);
             goto discard;
         }
         *hit = position;

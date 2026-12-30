@@ -675,7 +675,7 @@ static db_status_t locate(import_state_t *im, db_status_t status, size_t column)
     char message[sizeof(im->db->error.message)];
     if (status == DB_NOMEM || status == DB_CANCELLED) return status;
     sprintf(message, "Arrow row %lu, column %.40s: %.120s", im->total + 1, im->names[column], im->db->error.message);
-    strcpy(im->db->error.message, message);
+    db_error_retext(im->db, message);
     return status;
 }
 

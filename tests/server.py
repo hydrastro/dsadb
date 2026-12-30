@@ -328,6 +328,65 @@ def multirange_wire(psycopg, server):
     conn.close()
 
 
+def error_fields(psycopg, server):
+    """Integrity errors carry PostgreSQL's fields beside the message, the
+    ones drivers read (psycopg's diag, pgx's PgError, node-postgres'):
+    the constraint, table, schema and column, and the DETAIL with the key
+    or the failing row."""
+    conn = psycopg.connect(server.dsn(), autocommit=True)
+    conn.execute("DROP TABLE IF EXISTS fld_c, fld_p, fld_u, fld_n")
+    conn.execute("CREATE TABLE fld_u (id int PRIMARY KEY, a text UNIQUE, b int, c int, "
+                 "CONSTRAINT fld_u_bc UNIQUE (b, c))")
+    conn.execute("INSERT INTO fld_u VALUES (1, 'x', 1, 2)")
+    conn.execute("CREATE TABLE fld_n (id int PRIMARY KEY, n text NOT NULL, k int CHECK (k > 0))")
+    conn.execute("INSERT INTO fld_n VALUES (5, 'a', 5)")
+    conn.execute("CREATE TABLE fld_p (id int PRIMARY KEY)")
+    conn.execute("CREATE TABLE fld_c (id int PRIMARY KEY, p int REFERENCES fld_p)")
+    conn.execute("INSERT INTO fld_p VALUES (1)")
+    conn.execute("INSERT INTO fld_c VALUES (1, 1)")
+    cases = [
+        ("INSERT INTO fld_u VALUES (1, 'y', 3, 4)",
+         ("23505", 'duplicate key value violates unique constraint "fld_u_pkey"', "Key (id)=(1) already exists.",
+          "fld_u_pkey", "fld_u", "public", None)),
+        ("INSERT INTO fld_u VALUES (2, 'x', 3, 4)",
+         ("23505", 'duplicate key value violates unique constraint "fld_u_a_key"', "Key (a)=(x) already exists.",
+          "fld_u_a_key", "fld_u", "public", None)),
+        ("INSERT INTO fld_u VALUES (3, 'z', 1, 2)",
+         ("23505", 'duplicate key value violates unique constraint "fld_u_bc"', "Key (b, c)=(1, 2) already exists.",
+          "fld_u_bc", "fld_u", "public", None)),
+        ("INSERT INTO fld_n VALUES (1, NULL, 1)",
+         ("23502", 'null value in column "n" of relation "fld_n" violates not-null constraint',
+          "Failing row contains (1, null, 1).", None, "fld_n", "public", "n")),
+        ("UPDATE fld_n SET n = NULL WHERE id = 5",
+         ("23502", 'null value in column "n" of relation "fld_n" violates not-null constraint',
+          "Failing row contains (5, null, 5).", None, "fld_n", "public", "n")),
+        ("INSERT INTO fld_n VALUES (3, 'a', -1)",
+         ("23514", 'new row for relation "fld_n" violates check constraint "fld_n_k_check"',
+          "Failing row contains (3, a, -1).", "fld_n_k_check", "fld_n", "public", None)),
+        ("INSERT INTO fld_c VALUES (2, 9)",
+         ("23503", 'insert or update on table "fld_c" violates foreign key constraint "fld_c_p_fkey"',
+          'Key (p)=(9) is not present in table "fld_p".', "fld_c_p_fkey", "fld_c", "public", None)),
+        ("DELETE FROM fld_p WHERE id = 1",
+         ("23503", 'update or delete on table "fld_p" violates foreign key constraint "fld_c_p_fkey" on table '
+          '"fld_c"', 'Key (id)=(1) is still referenced from table "fld_c".', "fld_c_p_fkey", "fld_c", "public",
+          None)),
+        ("ALTER TABLE fld_n ADD CONSTRAINT fld_n_big CHECK (k > 10)",
+         ("23514", 'check constraint "fld_n_big" of relation "fld_n" is violated by some row', None,
+          "fld_n_big", "fld_n", "public", None)),
+    ]
+    for sql, want in cases:
+        try:
+            conn.execute(sql)
+            got = None
+        except psycopg.Error as e:
+            d = e.diag
+            got = (e.sqlstate, d.message_primary, d.message_detail, d.constraint_name, d.table_name,
+                   d.schema_name, d.column_name)
+        check(got, want, sql)
+    conn.execute("DROP TABLE fld_c, fld_p, fld_u, fld_n")
+    conn.close()
+
+
 def prepared_again(psycopg, server):
     """A statement prepared on the server (psycopg prepares one after a few
     runs; here at once) goes on after DDL elsewhere, prepared again as
@@ -3286,6 +3345,7 @@ def main():
                 text_kept_types(psycopg, server)
                 range_wire(psycopg, server)
                 multirange_wire(psycopg, server)
+                error_fields(psycopg, server)
                 errors_and_blocks(psycopg, server)
                 copy(psycopg, server)
                 sessions(psycopg, server)

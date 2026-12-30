@@ -107,7 +107,7 @@ def pinned(root):
         w.execute("INSERT INTO t VALUES (99999, 1, 'dup', 15)")
         raise AssertionError("UNIQUE after compactions")
     except dsadb.Error as e:
-        check("UNIQUE" in str(e), True, ("UNIQUE after compactions", str(e)))
+        check("violates unique constraint" in str(e), True, ("UNIQUE after compactions", str(e)))
     for c in (w, r):
         c.execute("INSERT INTO t VALUES (99999, 1, 'last', 999999)")
     with dsadb.connect(live=str(paged), reader=True) as fresh:
@@ -272,7 +272,7 @@ def catalogs(root):
         w.execute("INSERT INTO empty VALUES (4, 30)")
         raise AssertionError("UNIQUE on a compacted empty table")
     except dsadb.Error as e:
-        check("UNIQUE" in str(e), True, str(e))
+        check("violates unique constraint" in str(e), True, str(e))
     w.execute("INSERT INTO gone VALUES (5, 5)")
     w.execute("INSERT INTO big VALUES (-9223372036854775000, -2, 'bottom')")
     check(w.execute("SELECT k FROM big WHERE k > 9000000000000000000 OR k < -9000000000000000000 ORDER BY k"),

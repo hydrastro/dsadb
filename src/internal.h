@@ -4053,6 +4053,37 @@ void db_unique_free(db_t *db, db_unique_t *u);
 void db_foreign_key_free(db_t *db, db_foreign_key_t *fk);
 int db_unique_referenced(db_t *db, const db_table_t *t, const db_unique_t *u);
 int db_primary_referenced(db_t *db, const db_table_t *t);
+/* PostgreSQL's integrity errors (sqlstate.c): the message, then beside it
+ * the fields its protocol carries (db_last_error_field): the constraint,
+ * the table and its schema, the column, the detail. A NULL leaves one
+ * out. */
+db_status_t db_violation(db_t *db, const char *sqlstate, const char *message, const char *constraint,
+                         const db_table_t *t, const char *column, const char *detail);
+/* Key (a, b)=(1, x), of the row's cells (or the key's own, row NULL),
+ * into out of room bytes, cut to fit. */
+void db_key_detail(db_t *db, const db_table_t *t, const size_t *columns, size_t count, const db_value_t *row,
+                   const db_value_t *key, char *out, size_t room);
+/* Failing row contains (1, null, x). */
+void db_row_detail(db_t *db, const db_table_t *t, const db_value_t *row, char *out, size_t room);
+void db_error_retext(db_t *db, const char *text);
+/* 23505 on a key: duplicate key value violates unique constraint "name",
+ * Key (...)=(...) already exists. */
+db_status_t db_key_violation(db_t *db, const db_table_t *t, const char *name, const size_t *columns,
+                             size_t count, const db_value_t *row, const db_value_t *key);
+/* 23505 on the table's INTEGER primary key, of its value. */
+db_status_t db_primary_violation(db_t *db, const db_table_t *t, const db_value_t *value);
+/* A table's error (23...) of a statement on t: its table and schema where
+ * the error has none, and a NOT NULL's relation. */
+void db_violation_relation(db_t *db, const db_table_t *t);
+/* ALTER's 23502 for rows that leave a column NULL: column "c" of
+ * relation "t" (ALTER DOMAIN's: of table "t") contains null values. */
+db_status_t db_null_rows(db_t *db, const db_table_t *t, const char *column, int domain);
+/* ALTER's 23514 for rows a new CHECK fails (the error's constraint):
+ * check constraint "c" of relation "t" is violated by some row. */
+db_status_t db_check_rows(db_t *db, const db_table_t *t);
+/* NOT NULL over a whole proposed row, after its BEFORE triggers, as
+ * PostgreSQL checks it: the column, and the row in the detail. */
+db_status_t db_not_null_row(db_stmt_t *s, const db_table_t *t, const db_value_t *row);
 int db_key_dependent(db_t *db, const db_table_t *t, const db_unique_t *u, db_table_t **child, size_t *index);
 /* Foreign keys (src/reference.c) */
 int db_references_involved(db_t *db, const db_table_t *t);
@@ -5606,7 +5637,11 @@ db_status_t db_check_overlaps(db_t *db, size_t mark);
 int db_has_primary(const db_table_t *t);
 void db_primary_name(const db_table_t *t, char *out);
 void db_unique_destroy(db_t *db, db_table_t *t);
-db_status_t db_unique_violation(db_t *db, const db_unique_t *u);
+db_status_t db_unique_violation(db_t *db, const db_table_t *t, const db_unique_t *u, const db_value_t *row);
+/* 23505 for a key made over rows that repeat it: could not create unique
+ * index "name", Key (...)=(...) is duplicated. */
+db_status_t db_duplicated_key(db_t *db, const db_table_t *t, const char *name, const size_t *columns, size_t count,
+                              const db_value_t *row);
 /* Whether a deferrable key waits for COMMIT, as constraint modes say. */
 int db_unique_deferred(const db_t *db, const db_unique_t *u);
 /* The open transaction's rows that share a deferrable key: scope 0 after

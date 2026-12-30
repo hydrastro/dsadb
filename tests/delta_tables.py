@@ -392,7 +392,7 @@ def fixed(library):
     case("SELECT 1 / (x.id - 7) FROM FINAL TABLE (INSERT INTO t (id) VALUES (7)) AS x", "division by zero")
     case("SELECT * FROM FINAL TABLE (INSERT INTO t (id, a) VALUES (7, 1), (8, 100)) AS x", -8)
     case("SELECT * FROM FINAL TABLE (INSERT INTO t (id) VALUES (7)) AS x, "
-         "FINAL TABLE (INSERT INTO t (id) VALUES (7)) AS y", "duplicate primary key")
+         "FINAL TABLE (INSERT INTO t (id) VALUES (7)) AS y", "duplicate key value violates unique constraint")
     case("SELECT * FROM t", [(1, 17, "d")])
     case("BEGIN", [])
     case("INSERT INTO t (id) VALUES (20)", [])

@@ -1314,6 +1314,7 @@ static db_status_t view_targets(db_stmt_t *stmt)
 }
 
 static db_status_t conflict_target(db_stmt_t *s);
+static db_status_t omitted_column(db_stmt_t *s, const db_table_t *t, size_t column);
 
 /* A deferrable key cannot decide a conflict: its rows may wait. */
 static db_status_t deferrable_arbiter(db_stmt_t *s)
@@ -1373,8 +1374,6 @@ static db_status_t bind_targets(db_stmt_t *stmt)
             if (stmt->table->identity && j == stmt->table->identity_column) { stmt->identity_fill = 1; continue; }
             if (db_is_generated(stmt->table, j)) continue;
             if (columns[j].primary && !columns[j].has_default) { stmt->auto_key = 1; continue; }
-            if (columns[j].not_null && !columns[j].has_default)
-                return db_fail(stmt->db, DB_CONSTRAINT, 0, "required INSERT column omitted");
         }
         return DB_OK;
     }
@@ -1425,12 +1424,9 @@ static db_status_t bind_targets(db_stmt_t *stmt)
             continue;
         }
         if (db_is_generated(stmt->table, j)) continue;
-        if (!assigned[j] && columns[j].primary && !columns[j].has_default) {
-            stmt->auto_key = 1;
-            continue;
-        }
-        if (!assigned[j] && columns[j].not_null && !columns[j].has_default)
-            return db_fail(stmt->db, DB_CONSTRAINT, 0, "required INSERT column omitted");
+        /* A NOT NULL column left out is the rows' to fail, after their
+         * BEFORE triggers (db_not_null_row), as PostgreSQL's. */
+        if (!assigned[j] && columns[j].primary && !columns[j].has_default) stmt->auto_key = 1;
     }
     return DB_OK;
 }
@@ -2070,6 +2066,18 @@ static db_status_t match_truth(db_stmt_t *s, db_expr_t *e)
  * PostgreSQL type kept as text (uuid, an address): its normal form in the
  * statement's tree too, where keyed lookups and ranges read it, as the
  * program's literal has it (db_check_program). */
+/* A NOT NULL column an INSERT leaves without a value or default:
+ * PostgreSQL's 23502 for its rows' NULL. */
+static db_status_t omitted_column(db_stmt_t *s, const db_table_t *t, size_t column)
+{
+    const db_column_t *c;
+    char message[200];
+    c = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, column);
+    sprintf(message, "null value in column \"%.63s\" of relation \"%.63s\" violates not-null constraint", c->name,
+            db_bare_name(t->name));
+    return db_violation(s->db, "23502", message, NULL, t, c->name, NULL);
+}
+
 static db_status_t pg_operand(db_stmt_t *s, const db_expr_t *column, db_expr_t *value)
 {
     const db_column_t *c;
@@ -7446,7 +7454,7 @@ static db_status_t compile_merge(db_stmt_t *s)
             if (col->clock_default) s->uses_clock = 1;
             if (!seen[k] && col->not_null && !col->has_default && !col->primary &&
                 !(s->table->identity && k == s->table->identity_column) && !db_is_generated(s->table, k))
-                return db_fail(s->db, DB_CONSTRAINT, c->offset, "required INSERT column omitted");
+                return omitted_column(s, s->table, k);
         }
     }
     status = parse_checks(s, check_exprs);

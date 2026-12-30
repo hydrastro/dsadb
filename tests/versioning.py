@@ -340,11 +340,11 @@ def fixed(library):
          [(70, stamp(10), END)])
     case("UPDATE account SET row_end = DEFAULT, balance = 75 WHERE id = 1", [])
     case("UPDATE account SET row_start = TIMESTAMP '2020-01-01 00:00:00'", "a generated column takes only DEFAULT")
-    case("UPDATE account SET balance = -1 WHERE id = 2", "CHECK constraint failed")
+    case("UPDATE account SET balance = -1 WHERE id = 2", "violates check constraint")
     clock(20)
     case("DELETE FROM account WHERE id = 3", [])
     case("UPDATE account FOR PORTION OF validity FROM DATE '2024-06-01' TO DATE '2024-07-01' SET balance = 0 "
-         "WHERE id = 2", "duplicate primary key")
+         "WHERE id = 2", "duplicate key value violates unique constraint")
     case("SELECT id, balance, row_start, row_end FROM account FOR SYSTEM_TIME ALL ORDER BY row_start, id",
          [(1, 100, stamp(0), stamp(10)), (2, 50, stamp(0), END), (3, 1, stamp(0), stamp(20)),
           (1, 75, stamp(10), END)])

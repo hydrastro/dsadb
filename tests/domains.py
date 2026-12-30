@@ -529,7 +529,7 @@ def fixed(library):
         ("DROP DOMAIN IF EXISTS nothing", []),
         ("ALTER DOMAIN nothing SET DEFAULT 1", -7),
         ("ALTER DOMAIN pos RENAME TO p2", "cannot be renamed"),
-        ("ALTER DOMAIN pos ADD CHECK (VALUE < 3)", "column c of table t contains values that violate"),
+        ("ALTER DOMAIN pos ADD CHECK (VALUE < 3)", 'column "c" of table "t" contains values that violate'),
         ("ALTER DOMAIN pos ADD CHECK (VALUE < 9)", []),
         ("ALTER DOMAIN pos ADD CHECK (VALUE <> 7) NOT VALID", "NOT VALID"),
         ("ALTER DOMAIN pos DROP CONSTRAINT nothing", -7),
@@ -562,7 +562,7 @@ def fixed(library):
         ("ALTER DOMAIN pos DROP NOT NULL", []),
         ("INSERT INTO t (id) VALUES (5)", []),
         ("SELECT a, c FROM t WHERE id = 5", [(2, None)]),
-        ("ALTER DOMAIN pos SET NOT NULL", "column c of table t contains null values"),
+        ("ALTER DOMAIN pos SET NOT NULL", 'column "c" of table "t" contains null values'),
         ("UPDATE t SET b = DEFAULT, c = DEFAULT WHERE id = 5", []),
         ("SELECT b, c FROM t WHERE id = 5", [("none", None)]),
         # ADD COLUMN fills existing rows with a value the domain must accept.

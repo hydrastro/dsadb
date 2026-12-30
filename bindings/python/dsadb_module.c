@@ -45,6 +45,26 @@ typedef struct {
     PyObject *pool;                /* Its open Pool (borrowed): the database is the pool's. */
 } Connection;
 
+/* The error's fields as PostgreSQL's drivers name them (psycopg's
+ * diag): the class gives None where an error has none. */
+static const char error_tags[] = "Dntsc";
+static const char *const error_names[] = {"detail", "constraint", "table", "schema", "column"};
+
+static void error_fields(PyObject *exc, const db_t *db)
+{
+    size_t i;
+    for (i = 0; error_tags[i]; i++) {
+        const char *field;
+        PyObject *value;
+        field = db_last_error_field(db, error_tags[i]);
+        if (!field) continue;
+        value = PyUnicode_DecodeUTF8(field, (Py_ssize_t)strlen(field), "replace");
+        if (!value) { PyErr_Clear(); continue; }
+        if (PyObject_SetAttrString(exc, error_names[i], value) < 0) PyErr_Clear();
+        Py_DECREF(value);
+    }
+}
+
 static PyObject *raise_status_at(db_t *db, db_status_t status, Py_ssize_t index)
 {
     const db_error_t *e;
@@ -75,6 +95,7 @@ static PyObject *raise_status_at(db_t *db, db_status_t status, Py_ssize_t index)
             Py_DECREF(code);
         }
     }
+    if (e && e->code == status) error_fields(exc, db);
     PyErr_SetObject(DsadbError, exc);
     Py_DECREF(exc);
     return NULL;
@@ -3341,7 +3362,20 @@ PyMODINIT_FUNC PyInit_dsadb(void)
     json_dumps = PyObject_GetAttrString(decimal, "dumps");
     Py_DECREF(decimal);
     if (!json_dumps) { Py_DECREF(m); return NULL; }
-    DsadbError = PyErr_NewException("dsadb.Error", NULL, NULL);
+    {
+        PyObject *fields;
+        size_t i;
+        fields = PyDict_New();
+        if (!fields) { Py_DECREF(m); return NULL; }
+        for (i = 0; error_tags[i]; i++)
+            if (PyDict_SetItemString(fields, error_names[i], Py_None) < 0) {
+                Py_DECREF(fields);
+                Py_DECREF(m);
+                return NULL;
+            }
+        DsadbError = PyErr_NewException("dsadb.Error", NULL, fields);
+        Py_DECREF(fields);
+    }
     if (!DsadbError) { Py_DECREF(m); return NULL; }
     Py_INCREF(DsadbError);
     if (PyModule_AddObject(m, "Error", DsadbError) < 0) { Py_DECREF(m); return NULL; }

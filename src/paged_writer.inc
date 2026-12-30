@@ -1317,7 +1317,7 @@ static db_status_t paged_new_values(db_stmt_t *s, paged_unique_set_t *set, ds_ve
         row = edits ? edits[i].after : *(db_value_t **)ds_vec_at(items, i);
         if (!paged_unique_key(u, row, key)) continue;
         rc = db_map_insert(&set->values, key, NULL);
-        if (rc == DS_EXISTS) return db_unique_violation(s->db, u);
+        if (rc == DS_EXISTS) return db_unique_violation(s->db, s->table, u, row);
         if (rc != DS_OK) return db_store_error(s->db, rc);
     }
     if (edits) for (i = 0; i < n; i++) {
@@ -1414,7 +1414,7 @@ static db_status_t paged_unique_probe(db_stmt_t *s, paged_unique_set_t *set, db_
     while ((status = db_disk_next(&reader, &row)) == DB_ROW) {
         if (edits && paged_edited(edits, n, reader.disk_scan->slot - 1)) continue;
         if (paged_unique_key(u, row, tuple) && db_map_contains(&set->values, tuple)) {
-            status = db_unique_violation(s->db, u);
+            status = db_unique_violation(s->db, s->table, u, row);
             break;
         }
     }
@@ -1446,7 +1446,7 @@ static db_status_t paged_unique_scan(db_stmt_t *s, paged_unique_set_t **sets, si
             u = sets[j]->key;
             if (!paged_unique_key(u, row, key)) continue;
             if (db_map_contains(&sets[j]->values, key)) {
-                status = db_unique_violation(s->db, u);
+                status = db_unique_violation(s->db, s->table, u, row);
                 break;
             }
         }
@@ -1566,7 +1566,7 @@ static db_status_t check_new_keys(db_stmt_t *s, db_change_t *change)
         code = indexed_key(s->table, edits[i].after);
         rc = ds_rh_map_insert(&keys, &code, &code);
         if (rc != DS_OK) {
-            status = rc == DS_EXISTS ? db_fail(s->db, DB_CONSTRAINT, 0, "duplicate primary key") :
+            status = rc == DS_EXISTS ? db_primary_violation(s->db, s->table, &edits[i].after[s->table->primary]) :
                      db_store_error(s->db, rc);
             break;
         }
@@ -1580,7 +1580,7 @@ static db_status_t check_new_keys(db_stmt_t *s, db_change_t *change)
             if (edits[mid].position < v[3]) lo = mid + 1; else hi = mid;
         }
         if (lo == n || edits[lo].position != v[3]) {
-            status = db_fail(s->db, DB_CONSTRAINT, 0, "duplicate primary key");
+            status = db_primary_violation(s->db, s->table, &edits[i].after[s->table->primary]);
             break;
         }
     }
@@ -1895,7 +1895,7 @@ static db_status_t paged_conflict_row(db_stmt_t *s, db_value_t *incoming,
     if (status != DB_OK) return status;
     if (indexed_key(t, edit.before) != indexed_key(t, edit.after)) {
         status = db_paged_conflict(s, edit.after, &found);
-        if (status == DB_OK && found) status = db_fail(s->db, DB_CONSTRAINT, 0, "duplicate primary key");
+        if (status == DB_OK && found) status = db_primary_violation(s->db, t, &edit.after[t->primary]);
     }
     if (status == DB_OK && s->returning) status = db_return_row(s, edit.after);
     ds_vec_clear(&change->items);

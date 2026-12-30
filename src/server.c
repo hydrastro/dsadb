@@ -1348,10 +1348,13 @@ static void cql_state_error(client_t *c, const char *sqlstate, const char *messa
 static void mongo_state_error(client_t *c, const char *sqlstate, const char *message);
 static void redis_state_error(client_t *c, const char *sqlstate, const char *message);
 
-static void send_error_fields(client_t *c, const char *severity, const char *sqlstate, const char *message,
-                              long position)
+/* An ErrorResponse; db, when given, adds its last error's fields
+ * (DETAIL, schema, table, column, constraint), as PostgreSQL sends them. */
+static void error_reply(client_t *c, const char *severity, const char *sqlstate, const char *message, long position,
+                        const db_t *db)
 {
-    size_t at;
+    static const char tags[] = "Dstcn";
+    size_t at, i;
     char number[24];
     if (c->mongo) {
         /* A MongoDB connection's: a reply of ok 0 (mongowire.inc). */
@@ -1383,8 +1386,21 @@ static void send_error_fields(client_t *c, const char *severity, const char *sql
         sprintf(number, "%ld", position);
         put_byte(&c->held, 'P'); put_string(&c->held, number);
     }
+    for (i = 0; db && tags[i]; i++) {
+        const char *field;
+        field = db_last_error_field(db, tags[i]);
+        if (!field) continue;
+        put_byte(&c->held, (unsigned char)tags[i]);
+        put_string(&c->held, field);
+    }
     put_byte(&c->held, 0);
     finish(&c->held, at);
+}
+
+static void send_error_fields(client_t *c, const char *severity, const char *sqlstate, const char *message,
+                              long position)
+{
+    error_reply(c, severity, sqlstate, message, position, NULL);
 }
 
 static void send_notice(client_t *c, const char *severity, const char *sqlstate, const char *message,
@@ -1418,8 +1434,8 @@ static void send_db_error(server_t *s, client_t *c, const char *sql)
         for (i = 0; i <= e->offset; i++)
             if (((unsigned char)sql[i] & 0xC0) != 0x80) position++;
     }
-    send_error_fields(c, "ERROR", e->sqlstate[0] ? e->sqlstate : db_status_sqlstate(e->code),
-                      e->message[0] ? e->message : db_status_name(e->code), position);
+    error_reply(c, "ERROR", e->sqlstate[0] ? e->sqlstate : db_status_sqlstate(e->code),
+                e->message[0] ? e->message : db_status_name(e->code), position, s->db);
     if (s->options.verbose) fprintf(stderr, "dsadb: connection %ld: %s: %s\n", c->pid, e->sqlstate, e->message);
 }
 

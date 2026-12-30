@@ -825,7 +825,7 @@ static db_status_t locate(db_t *db, db_status_t status, size_t line, const char 
     char message[192];
     if (status == DB_NOMEM || status == DB_CANCELLED) return status;
     sprintf(message, "COPY line %lu, column %.40s: %.120s", (unsigned long)line, column, db->error.message);
-    strcpy(db->error.message, message);
+    db_error_retext(db, message);
     return status;
 }
 

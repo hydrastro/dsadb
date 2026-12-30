@@ -25,9 +25,13 @@
 static void report_error(db_t *db)
 {
     const db_error_t *error;
+    const char *detail;
     error = db_last_error(db);
     fprintf(stderr, "%s %s at byte %lu: %s\n", db_status_name(error->code),
             error->sqlstate[0] ? error->sqlstate : "XX000", (unsigned long)error->offset, error->message);
+    /* psql's second line. */
+    detail = db_last_error_field(db, 'D');
+    if (detail) fprintf(stderr, "DETAIL:  %s\n", detail);
 }
 
 static void print_text(const db_text_t *text)

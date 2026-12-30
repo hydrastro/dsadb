@@ -278,7 +278,7 @@ static db_status_t show_inserts(db_t *db, db_change_t *entry)
         if (t->primary != DB_NONE && db_primary_key(&row[t->primary], &key)) {
             ds_status_t rc;
             if (db_keymap_contains(&t->index, &key)) {
-                status = db_fail(db, DB_CONSTRAINT, 0, "duplicate primary key");
+                status = db_primary_violation(db, t, &row[t->primary]);
                 break;
             }
             rc = db_keymap_insert(&t->index, &key, position);

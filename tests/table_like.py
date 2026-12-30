@@ -72,7 +72,7 @@ def fixed(e):
         ("CREATE TABLE c2 (LIKE src INCLUDING ALL, extra INTEGER)", []),
         ("INSERT INTO c2 (id) VALUES (1)", []),
         ("SELECT * FROM c2", [(1, "x", 1.5, 7, 2, None)]),
-        ("INSERT INTO c2 (id, b) VALUES (2, -1)", "CHECK constraint failed: bpos"),
+        ("INSERT INTO c2 (id, b) VALUES (2, -1)", 'violates check constraint "bpos"'),
         ("SELECT column_default FROM information_schema.columns WHERE table_name = 'c2' AND column_name = 'c'",
          [(None,)]),
         ("ALTER DOMAIN pos SET DEFAULT 8", []),

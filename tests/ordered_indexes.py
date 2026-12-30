@@ -451,7 +451,7 @@ def expressions(dsadb):
         db.execute("CREATE UNIQUE INDEX c_u ON c((name COLLATE NOCASE))")
         check("created", "refused", "unique under the collation")
     except dsadb.Error as e:
-        check("duplicate key" in str(e), True, "unique under the collation")
+        check("could not create unique index" in str(e), True, "unique under the collation")
     db.execute("DELETE FROM c WHERE id IN (1, 4)")
     db.execute("CREATE UNIQUE INDEX c_u ON c((name COLLATE NOCASE))")
     try:

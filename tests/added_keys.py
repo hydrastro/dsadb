@@ -165,7 +165,8 @@ def fixed(dsadb, root):
     db = dsadb.connect(live=os.path.join(root, "fixed"), memory_limit=1 << 28)
     db.execute("CREATE TABLE d (id INTEGER NOT NULL, v INTEGER)")
     db.execute("INSERT INTO d VALUES (1, 1), (1, 2)")
-    check("duplicate key" in (fails(db, "ALTER TABLE d ADD PRIMARY KEY (id)") or ""), True, "a duplicate refuses it")
+    check('could not create unique index "d_pkey"' in (fails(db, "ALTER TABLE d ADD PRIMARY KEY (id)") or ""), True,
+          "a duplicate refuses it")
     db.execute("CREATE TABLE z (id INTEGER, v INTEGER)")
     db.execute("INSERT INTO z VALUES (NULL, 1)")
     check("NULL" in (fails(db, "ALTER TABLE z ADD PRIMARY KEY (id)") or ""), True, "a NULL refuses it")

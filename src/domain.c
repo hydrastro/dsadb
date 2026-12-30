@@ -207,11 +207,11 @@ db_status_t db_domain_validate(db_t *db, db_table_t *domain)
                 if (!row) continue;
                 status = db_domain_check(rules, &row[i]);
                 if (status == DB_OK) status = db_row_fault_check(db);
-                if (status == DB_CONSTRAINT) {
-                    sprintf(message, row[i].type == DB_NULL ? "column %.63s of table %.63s contains null values" :
-                            "column %.63s of table %.63s contains values that violate the new constraint",
-                            col->name, t->name);
-                    status = db_fail(db, DB_CONSTRAINT, 0, message);
+                if (status == DB_CONSTRAINT && row[i].type == DB_NULL) status = db_null_rows(db, t, col->name, 1);
+                else if (status == DB_CONSTRAINT) {
+                    sprintf(message, "column \"%.63s\" of table \"%.63s\" contains values that violate the new "
+                            "constraint", col->name, db_bare_name(t->name));
+                    status = db_violation(db, "23514", message, NULL, t, col->name, NULL);
                 }
             }
         }

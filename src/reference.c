@@ -592,18 +592,40 @@ int db_temporal_child(const db_table_t *t)
     return 0;
 }
 
-static db_status_t child_violation(db_t *db, const db_foreign_key_t *fk)
+/* PostgreSQL's 23503 for a child row without its parent: the child
+ * table's, Key (...)=(...) is not present in the parent's (key, the
+ * row's referencing values, NULL for no detail). */
+static db_status_t child_violation(db_t *db, const db_foreign_key_t *fk, const db_table_t *child,
+                                   const db_value_t *key)
 {
-    char message[160];
-    sprintf(message, "insert or update violates foreign key %.63s", fk->name);
-    return db_fail(db, DB_CONSTRAINT, 0, message);
+    char message[192], detail[192];
+    if (child) sprintf(message, "insert or update on table \"%.63s\" violates foreign key constraint \"%.63s\"",
+                       db_bare_name(child->name), fk->name);
+    else sprintf(message, "insert or update violates foreign key constraint \"%.63s\"", fk->name);
+    detail[0] = '\0';
+    if (child && key && fk->parent) {
+        db_key_detail(db, child, fk->columns, fk->count, NULL, key, detail, sizeof(detail) - 96);
+        if (detail[0])
+            sprintf(detail + strlen(detail), " is not present in table \"%.63s\".", db_bare_name(fk->parent->name));
+    }
+    return db_violation(db, "23503", message, fk->name, child, NULL, detail[0] ? detail : NULL);
 }
 
-static db_status_t parent_violation(db_t *db, const db_foreign_key_t *fk, const db_table_t *child)
+/* ... and for a parent row still referenced: Key (...)=(...) is still
+ * referenced from table "child". */
+static db_status_t parent_violation(db_t *db, const db_foreign_key_t *fk, const db_table_t *child,
+                                    const db_value_t *key)
 {
-    char message[192];
-    sprintf(message, "key is still referenced from %.63s by foreign key %.63s", child->name, fk->name);
-    return db_fail(db, DB_CONSTRAINT, 0, message);
+    char message[192], detail[192];
+    sprintf(message, "update or delete on table \"%.40s\" violates foreign key constraint \"%.63s\" on table "
+            "\"%.40s\"", fk->parent ? db_bare_name(fk->parent->name) : "", fk->name, db_bare_name(child->name));
+    detail[0] = '\0';
+    if (key && fk->parent) {
+        db_key_detail(db, fk->parent, fk->parent_columns, fk->count, NULL, key, detail, sizeof(detail) - 96);
+        if (detail[0])
+            sprintf(detail + strlen(detail), " is still referenced from table \"%.63s\".", db_bare_name(child->name));
+    }
+    return db_violation(db, "23503", message, fk->name, child, NULL, detail[0] ? detail : NULL);
 }
 
 /* Which constraints a check pass covers: at a statement's end the
@@ -651,13 +673,14 @@ static void tag_parent_keys(const db_foreign_key_t *fk, db_value_t *key);
  * parent row is locked FOR KEY SHARE, as PostgreSQL's check does: it
  * waits for a parked transaction that deleted the row or changed its key,
  * and a later deletion waits for this transaction. */
-static db_status_t check_parent(db_t *db, const db_foreign_key_t *fk, db_value_t *key, check_scope_t *scope)
+static db_status_t check_parent(db_t *db, const db_table_t *child, const db_foreign_key_t *fk, db_value_t *key,
+                                check_scope_t *scope)
 {
     const size_t *pos;
     const db_edit_t *edit;
     db_value_t latest[DB_MAX_COLUMNS];
     pos = parent_slot(fk, key);
-    if (!pos) return child_violation(db, fk);
+    if (!pos) return child_violation(db, fk, child, key);
     if (scope->lock && (scope->last_table != fk->parent || scope->last_position != *pos)) {
         db_status_t status;
         status = db_key_share(db, fk->parent, *pos, scope->lock == 2);
@@ -807,7 +830,7 @@ static db_status_t check_periods(db_t *db, const db_foreign_key_t *fk, const db_
             if (db_compare_values(&cursor, end) >= 0) { covered = 1; break; }
         }
         if (status == DB_OK && !covered)
-            status = parent_side ? parent_violation(db, fk, child) : child_violation(db, fk);
+            status = parent_side ? parent_violation(db, fk, child, NULL) : child_violation(db, fk, child, NULL);
     }
     db_free(db, first);
     ds_vec_destroy(&spans);
@@ -877,7 +900,7 @@ static db_status_t check_child_row(db_t *db, db_table_t *t, const db_value_t *ro
             if (ds_vec_push(asks, &ask) != DS_OK) return db_alloc_error(db);
         } else if (state) {
             db_status_t status;
-            status = check_parent(db, fk, key, scope);
+            status = check_parent(db, t, fk, key, scope);
             if (status != DB_OK) return status;
         }
     }
@@ -932,7 +955,7 @@ static db_status_t validate_rows(db_t *db, db_table_t *t, const db_foreign_key_t
             sprintf(message, "MATCH FULL foreign key %.63s is partly NULL", fk->name);
             return db_fail(db, DB_CONSTRAINT, 0, message);
         }
-        if (state && !parent_slot(fk, key)) return child_violation(db, fk);
+        if (state && !parent_slot(fk, key)) return child_violation(db, fk, t, key);
     }
     return DB_OK;
 }
@@ -1251,7 +1274,7 @@ static db_status_t check_new_children(db_t *db, const db_table_t *child, const d
                 if (!row || db_map_contains(&replaced, &row) || row_key(fk, row, 1, key) <= 0) continue;
                 tag_parent_keys(fk, key);
                 if (!db_map_contains(removed, key)) continue;
-                if (action == REF_NO_ACTION || action == REF_RESTRICT) status = parent_violation(db, fk, child);
+                if (action == REF_NO_ACTION || action == REF_RESTRICT) status = parent_violation(db, fk, child, key);
                 else
                     status = db_fail_state(db, "40001", DB_CONSTRAINT, 0,
                                            "could not serialize foreign key action: child changed after snapshot");
@@ -1365,7 +1388,7 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
                 status = db_key_share(db, child, pos, 0);
                 if (status != DB_OK) break;
             }
-            status = parent_violation(db, fk, child);
+            status = parent_violation(db, fk, child, key);
             break;
         }
         /* The row changes: the slot's own, back in memory (evict.c). */

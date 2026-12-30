@@ -159,14 +159,14 @@ def fixed(library):
     case(keys % "t", [("t_pkey", "b", 1), ("t_pkey", "a", 2)])
     case(nullable % "t", [("a", "NO"), ("b", "NO"), ("c", "YES")])
     case("INSERT INTO t VALUES (1, 'x', NULL), (2, 'x', NULL), (1, 'y', NULL)", [])
-    case("INSERT INTO t VALUES (1, 'x', NULL)", "duplicate key violates PRIMARY KEY constraint t_pkey")
-    case("INSERT INTO t VALUES (NULL, 'x', NULL)", "NOT NULL constraint failed")
-    case("UPDATE t SET a = 2 WHERE b = 'x' AND a = 1", "duplicate key violates PRIMARY KEY constraint t_pkey")
+    case("INSERT INTO t VALUES (1, 'x', NULL)", 'duplicate key value violates unique constraint "t_pkey"')
+    case("INSERT INTO t VALUES (NULL, 'x', NULL)", "violates not-null constraint")
+    case("UPDATE t SET a = 2 WHERE b = 'x' AND a = 1", 'duplicate key value violates unique constraint "t_pkey"')
     case("UPDATE t SET a = a + 10", [])
     case("SELECT a, b FROM t ORDER BY b, a", [(11, "x"), (12, "x"), (11, "y")])
     case("CREATE TABLE d (day DATE CONSTRAINT days PRIMARY KEY, note TEXT)", [])
     case("INSERT INTO d VALUES (DATE '2020-01-01', 'a'), (DATE '2020-01-02', 'b')", [])
-    case("INSERT INTO d VALUES (DATE '2020-01-01', 'c')", "PRIMARY KEY constraint days")
+    case("INSERT INTO d VALUES (DATE '2020-01-01', 'c')", 'unique constraint "days"')
     case(constraints % "d", [("days", "PRIMARY KEY")])
     case("CREATE TABLE n (id INTEGER CONSTRAINT n_key PRIMARY KEY, v INTEGER)", [])
     case(constraints % "n", [("n_key", "PRIMARY KEY")])
@@ -180,7 +180,7 @@ def fixed(library):
     case("CREATE TABLE wide (%s, k TEXT, PRIMARY KEY (k))" % many, "too many UNIQUE constraints")
     case("CREATE TABLE wide (%s, k INTEGER PRIMARY KEY)" % many, [])
     case("CREATE TABLE dec (k DECIMAL(6, 2) PRIMARY KEY)", [])
-    case("INSERT INTO dec VALUES (1.5), (1.50)", "PRIMARY KEY constraint dec_pkey")
+    case("INSERT INTO dec VALUES (1.5), (1.50)", 'unique constraint "dec_pkey"')
     for sql, error in [
             ("CREATE TABLE bad (a INTEGER PRIMARY KEY, b TEXT PRIMARY KEY)", "multiple primary keys"),
             ("CREATE TABLE bad (a TEXT, PRIMARY KEY (a), PRIMARY KEY (a))", "multiple primary keys"),
@@ -219,7 +219,7 @@ def fixed(library):
     case(constraints % "t", [])
     case(nullable % "t", [("a", "NO"), ("b", "NO"), ("c", "YES")])
     case("INSERT INTO t VALUES (12, 'x', NULL)", [])
-    case("ALTER TABLE t ADD PRIMARY KEY (a, b)", "PRIMARY KEY constraint t_pkey")
+    case("ALTER TABLE t ADD PRIMARY KEY (a, b)", 'could not create unique index "t_pkey"')
     case("DELETE FROM t WHERE a = 12 AND b = 'x' AND c IS NULL AND ROW_ID() = (SELECT MAX(ROW_ID()) FROM t)", [])
     case("ALTER TABLE t ALTER COLUMN c SET DEFAULT DATE '2000-01-01'", [])
     case("ALTER TABLE t ADD CONSTRAINT tk PRIMARY KEY (c)", "primary key column c contains NULL values")
@@ -266,7 +266,8 @@ def fixed(library):
     case("CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, n INTEGER, UNIQUE (a, b))", [])
     case("INSERT INTO u VALUES (1, 1, 'x', 0)", [])
     case("INSERT INTO u VALUES (2, 1, 'x', 0) ON CONFLICT (b, a) DO UPDATE SET n = u.n + 1", [])
-    case("INSERT INTO u VALUES (1, 2, 'y', 0) ON CONFLICT (a, b) DO UPDATE SET n = u.n + 1", "duplicate primary key")
+    case("INSERT INTO u VALUES (1, 2, 'y', 0) ON CONFLICT (a, b) DO UPDATE SET n = u.n + 1",
+         "duplicate key value violates unique constraint")
     case("INSERT INTO u VALUES (2, NULL, 'y', 0), (3, NULL, 'y', 0) ON CONFLICT (a, b) DO UPDATE SET n = 9", [])
     case("INSERT INTO u VALUES (1, 5, 'q', 0) ON CONFLICT (id) DO UPDATE SET n = 7", [])
     case("SELECT * FROM u ORDER BY id", [(1, 1, "x", 7), (2, None, "y", 0), (3, None, "y", 0)])
@@ -326,9 +327,9 @@ def live(library):
         for step in range(3):
             reopen()
             assert e.run(checks) == state
-            expect(e, "INSERT INTO a VALUES (1, 'p')", "PRIMARY KEY constraint a_pkey")
-            expect(e, "INSERT INTO c VALUES (NULL, 2)", "NOT NULL constraint failed")
-            expect(e, "INSERT INTO c VALUES ('k', 2)", "PRIMARY KEY constraint c_key")
+            expect(e, "INSERT INTO a VALUES (1, 'p')", 'unique constraint "a_pkey"')
+            expect(e, "INSERT INTO c VALUES (NULL, 2)", "violates not-null constraint")
+            expect(e, "INSERT INTO c VALUES ('k', 2)", 'unique constraint "c_key"')
             assert e.run("INSERT INTO c VALUES ('k', 3) ON CONFLICT (k) DO UPDATE SET v = c.v + excluded.v") == []
             if step == 1:
                 assert e.run("CHECKPOINT") == []

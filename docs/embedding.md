@@ -189,7 +189,8 @@ db.executemany("INSERT INTO t VALUES ($id, $name)", [{"id": 3, "name": "cy"}])
 try:
     db.execute("INSERT INTO t VALUES (1, 'x')")
 except dsadb.Error as error:
-    print(error.sqlstate)                               # 23505
+    print(error.sqlstate, error.constraint)             # 23505 t_pkey
+    print(error.detail)                    # Key (id)=(1) already exists.
 db.save("copy.snap")                                    # a snapshot file
 print(db.dump())                                        # SQL that makes the database again
 db.close()

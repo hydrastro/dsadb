@@ -154,7 +154,7 @@ static db_status_t rows_hold(db_t *db, const db_table_t *t, const db_check_t *ch
     db_stmt_t *s;
     const db_batch_t *batch = NULL;
     const char *condition, *bare, *c;
-    char *sql, *at, message[120];
+    char *sql, *at, message[192];
     db_scope_t scope;
     db_status_t status;
     int holds;
@@ -187,8 +187,8 @@ static db_status_t rows_hold(db_t *db, const db_table_t *t, const db_check_t *ch
     } else if (status == DB_DONE) status = DB_OK;
     db_finalize(s);
     if (status == DB_OK && !holds) {
-        sprintf(message, "CHECK constraint failed: %.63s", check->name);
-        status = db_fail(db, DB_CONSTRAINT, 0, message);
+        sprintf(message, "new row for relation \"%.63s\" violates check constraint \"%.63s\"", bare, check->name);
+        status = db_violation(db, "23514", message, check->name, t, NULL, NULL);
     }
     return status;
 }

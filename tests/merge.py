@@ -177,7 +177,7 @@ def defaults(path):
         ("INSERT INTO f VALUES (1, 2, DEFAULT, 'x', 5)", "VALUES width does not match target columns"),
         ("CREATE TABLE n (a INT, b INT NOT NULL)", []),
         ("MERGE INTO n USING src ON n.a = src.a WHEN NOT MATCHED THEN INSERT VALUES (src.a, DEFAULT)",
-         "NOT NULL constraint failed"),
+         "violates not-null constraint"),
         ("MERGE INTO n USING src ON n.a = src.a WHEN NOT MATCHED THEN INSERT VALUES (src.a, DEFAULT + 1)",
          "expected"),
     ]

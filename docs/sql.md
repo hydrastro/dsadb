@@ -858,8 +858,10 @@ expression reads, wherever the constraint is written (`stock_sku_check`),
 violates a constraint only when the expression is
 FALSE: NULL passes. INSERT checks every proposed row, including rows that
 `ON CONFLICT` then skips or turns into an update; UPDATE and `DO UPDATE`
-check the new row. The error is `DB_CONSTRAINT` with
-`CHECK constraint failed: name`. The expression must be BOOLEAN and may use
+check the new row. The error is `DB_CONSTRAINT` (23514) in
+PostgreSQL's words, `new row for relation "t" violates check constraint
+"name"`, with the failing row in its detail (see [integrity
+errors](#integrity-errors)). The expression must be BOOLEAN and may use
 the table's unqualified columns, literals and deterministic functions, but
 no subqueries, parameters, aggregates, window functions, clock functions or
 `ROW_ID()`. The source text is stored in snapshots and the WAL and is
@@ -2886,6 +2888,56 @@ RAISE_ERROR('70001', 'negative') ELSE v END`); the code must be five
 digits or capital letters, not of class 00 (428B3 otherwise). The
 module's own failures report 07001 (parameter count) and 08003 (closed
 connection).
+
+### Integrity errors
+
+```python
+try:
+    db.execute("INSERT INTO t VALUES (1, 'dup')")
+except dsadb.Error as e:
+    str(e)            # duplicate key value violates unique constraint "t_pkey"
+    e.detail          # Key (id)=(1) already exists.
+    e.constraint, e.table, e.schema    # ('t_pkey', 't', 'public')
+    e.column          # None: a NOT NULL error's column
+```
+
+Integrity errors are worded as PostgreSQL 17 words them, and they carry
+the fields its drivers read beside the message:
+
+| SQLSTATE | Message | Detail |
+|---|---|---|
+| 23505 | `duplicate key value violates unique constraint "k"` | `Key (a, b)=(1, x) already exists.` |
+| 23505 | `could not create unique index "k"` | `Key (a)=(1) is duplicated.` |
+| 23502 | `null value in column "c" of relation "t" violates not-null constraint` | `Failing row contains (1, null).` |
+| 23514 | `new row for relation "t" violates check constraint "k"` | `Failing row contains (...).` |
+| 23503 | `insert or update on table "c" violates foreign key constraint "k"` | `Key (p)=(9) is not present in table "p".` |
+| 23503 | `update or delete on table "p" violates foreign key constraint "k" on table "c"` | `Key (id)=(1) is still referenced from table "c".` |
+
+ALTER TABLE's checks of existing rows say `check constraint "k" of
+relation "t" is violated by some row` and `column "c" of relation "t"
+contains null values`, without a detail.
+
+The fields are the constraint's name, the table and its schema, and the
+column of a NOT NULL error. `db_last_error_field(db, field)` returns one
+of them for the last error: `'n'` the constraint, `'t'` the table, `'s'`
+the schema, `'c'` the column, `'D'` the detail; NULL where the error has
+none. The fields are kept in `db_error_t`'s message buffer, after the
+message's NUL, so a very long message or detail may leave no room for
+the ones after it. `dsadb.Error` has them as `detail`, `constraint`,
+`table`, `schema` and `column` (None when absent). The server sends
+them in its ErrorResponse (`D`, `n`, `t`, `s`, `c`), where psycopg's
+`diag`, pgx's `PgError` and node-postgres' error read them. The CLI
+prints the detail on a second line, as psql does (`DETAIL:  Key
+(id)=(1) already exists.`).
+
+NOT NULL is checked on the whole row, after its BEFORE triggers and
+generated columns, as PostgreSQL checks it: a BEFORE trigger may fill a
+column the statement leaves NULL or omits, and a trigger that sets one
+to NULL fails the row. An INSERT that omits a NOT NULL column without a
+default fails on its rows, so an `INSERT ... SELECT` that finds no rows
+succeeds. MERGE's INSERT still refuses such an omission when it is
+planned. The detail lists the row's visible columns, cut short when it
+would not fit.
 
 GROUP BY does not sort every input row under the sort memory target.
 Groups enter a hash map while it fits the target; once it is full, rows

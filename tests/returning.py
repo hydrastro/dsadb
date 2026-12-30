@@ -103,8 +103,9 @@ def compare(engine, oracle, sql):
         # Row order may differ when several rows violate different
         # constraints, so compare the kind of failure here and the names in
         # the single-row cases of named().
-        kind = ("CHECK constraint failed" if "CHECK" in failed else
-                "NOT NULL" if "NOT NULL" in failed else "duplicate primary key")
+        kind = ("violates check constraint" if "CHECK" in failed else
+                "violates not-null constraint" if "NOT NULL" in failed else
+                "duplicate key value violates unique constraint")
         if kind not in actual[2]:
             raise AssertionError("\n".join([sql, "dsadb: %r" % (actual,), "sqlite: " + failed]))
         return 0
@@ -147,7 +148,8 @@ def named(engine, oracle):
             assert failed is None and normal(actual) == normal(expected), (sql, actual, expected)
         else:
             assert failed == "CHECK constraint failed: " + name, (sql, failed)
-            assert isinstance(actual, tuple) and actual[2] == "CHECK constraint failed: " + name, (sql, actual)
+            assert isinstance(actual, tuple) and actual[2].endswith('violates check constraint "%s"' % name), \
+                (sql, actual)
     return len(cases)
 
 

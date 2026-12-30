@@ -70,7 +70,7 @@ def main(path):
         if failed != isinstance(actual, tuple):
             raise AssertionError("\n".join([sql, "dsadb: %r" % (actual,), "sqlite failed: %r" % failed]))
         if failed:
-            assert "UNIQUE" in actual[2] or "primary key" in actual[2], (sql, actual)
+            assert "duplicate key value violates unique constraint" in actual[2], (sql, actual)
             rejected += 1
         else:
             accepted += 1
