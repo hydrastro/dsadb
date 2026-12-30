@@ -3959,6 +3959,9 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
     /* A SMALLINT expression's column is SMALLINT, as PostgreSQL's. */
     if ((out->type == DB_INTEGER || out->type == DB_ARRAY + DB_INTEGER) && db_result_small(s, i) == DB_SMALL_YES)
         out->smallint = 1;
+    /* A uuid, json or address expression's is of that type too. */
+    if (out->type == DB_TEXT || out->type == DB_ARRAY + DB_TEXT)
+        out->pg_type = (unsigned char)db_small_pg(db_result_small(s, i));
     if (out->type == DB_DECIMAL) out->precision = DB_PRECISION;
     if (db_zoneless(out->type) == DB_TIME || db_zoneless(out->type) == DB_TIMESTAMP) out->precision = 6;
     /* A collection made by an expression keeps its elements' fractions:
@@ -4011,6 +4014,7 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
         out->fixed_char = in->fixed_char;
         out->pg_subscript = in->pg_subscript;
         out->smallint = in->smallint;
+        out->pg_type = in->pg_type;
         out->precision = in->precision;
         out->scale = in->scale;
         /* A column of a domain is of the domain, as in PostgreSQL (the
@@ -4022,6 +4026,7 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
         }
     } else if (ins->op == OP_CAST || ins->op == OP_TRY_CAST || ins->op == OP_JSON_VALUE) {
         out->smallint = ins->value.u.cast.smallint;
+        out->pg_type = ins->value.u.cast.pg_type;
         out->precision = ins->value.u.cast.precision;
         out->scale = ins->value.u.cast.scale;
         out->char_limit = ins->value.u.cast.char_limit;
@@ -5444,6 +5449,8 @@ static void retype_correlated(db_derived_t *d)
             if (db_is_temporal(type) && type != DB_DATE) column->precision = 6;
             column->smallint = (type == DB_INTEGER || type == DB_ARRAY + DB_INTEGER) &&
                                db_result_small(q, i) == DB_SMALL_YES;
+            if (type == DB_TEXT || type == DB_ARRAY + DB_TEXT)
+                column->pg_type = (unsigned char)db_small_pg(db_result_small(q, i));
         }
     }
 }
@@ -5483,6 +5490,8 @@ static void retype_compound(db_derived_t *d)
             if (db_is_temporal(type) && type != DB_DATE) column->precision = 6;
             column->smallint = (type == DB_INTEGER || type == DB_ARRAY + DB_INTEGER) &&
                                db_result_small(q, i) == DB_SMALL_YES;
+            if (type == DB_TEXT || type == DB_ARRAY + DB_TEXT)
+                column->pg_type = (unsigned char)db_small_pg(db_result_small(q, i));
         }
     }
 }
@@ -5498,8 +5507,9 @@ void db_correlate_types(db_derived_t *d, const db_value_t *types)
     for (i = 0; i < d->correlated; i++) {
         ref = (db_outer_ref_t *)ds_vec_at(&d->query->outer_refs, i);
         type = (int)types[i].u.basic.integer;
-        /* The type stack's zone: whether it is SMALLINT (db_check_program). */
-        small = types[i].zone == DB_SMALL_YES;
+        /* The type stack's zone: whether it is SMALLINT, or of which
+         * PostgreSQL type (db_check_program). */
+        small = types[i].zone == DB_SMALL_YES || db_small_pg(types[i].zone) ? types[i].zone : DB_SMALL_NO;
         if (type == DB_NULL || (type == ref->type && small == ref->small)) continue;
         ref->type = type;
         ref->small = small;

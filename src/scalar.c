@@ -1552,9 +1552,16 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         if (base < 0 || (size_t)base >= sizeof(names) / sizeof(names[0])) base = 0;
         out->type = DB_TEXT;
         out->u.basic.text.data = db_is_collection(type) ? arrays[base] : names[base];
-        /* A SMALLINT expression's, as db_check_program found it. */
+        /* A SMALLINT expression's, as db_check_program found it, and a
+         * PostgreSQL type's kept as text. */
         if (ins->value.zone == DB_SMALL_RESULT && base == DB_INTEGER)
             out->u.basic.text.data = db_is_collection(type) ? "smallint[]" : "smallint";
+        if (db_small_pg(ins->value.zone) && base == DB_TEXT) {
+            static const char *const pg_arrays[DB_PG_TYPES] = {"text[]", "uuid[]", "json[]", "inet[]", "cidr[]",
+                                                               "macaddr[]", "macaddr8[]"};
+            out->u.basic.text.data = db_is_collection(type) ? pg_arrays[db_small_pg(ins->value.zone)] :
+                                     db_pg_type_name(db_small_pg(ins->value.zone));
+        }
         out->u.basic.text.size = strlen(out->u.basic.text.data);
         return DB_OK;
     }
@@ -2072,6 +2079,19 @@ bad_boolean:
             out->u.basic.text.size = len;
         }
         out->u.basic.integer = 0;
+        if (ins->value.u.cast.pg_type) {
+            /* To a PostgreSQL type kept as text: checked and written. */
+            db_status_t status;
+            char normal[DB_PG_TEXT];
+            status = db_pg_normal(db, ins->value.u.cast.pg_type, &out->u.basic.text, ins->offset, normal, &len);
+            if (status != DB_OK || len == DB_NONE) return status;
+            copy = (char *)db_text_alloc(stmt, len + 1);
+            if (!copy) return db_alloc_error(db);
+            memcpy(copy, normal, len + 1);
+            out->u.basic.text.data = copy;
+            out->u.basic.text.size = len;
+            return DB_OK;
+        }
         return ins->value.u.cast.char_limit > 0 ? cast_characters(stmt, ins, out) : DB_OK;
     }
     if (op == OP_CAST && ins->value.type == DB_INTERVAL) {

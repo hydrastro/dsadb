@@ -283,7 +283,7 @@ def rules():
     same(db, "SELECT COUNT(DISTINCT id), MAX(LENGTH(id)) FROM uv", [(2, 36)])
     same(db, "SELECT CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID)", [("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",)])
     same(db, "SELECT data_type, character_maximum_length FROM information_schema.columns "
-             "WHERE table_name = 'uv' AND column_name = 'id'", [("character varying", 36)])
+             "WHERE table_name = 'uv' AND column_name = 'id'", [("uuid", None)])
     fails(db, "CREATE TABLE ux (k VARCHAR(10) DEFAULT GEN_RANDOM_UUID())", "42804")
     fails(db, "CREATE TABLE ux (k INTEGER DEFAULT UUID())", "42804")
     fails(db, "ALTER TABLE uu ALTER COLUMN a SET DEFAULT GEN_RANDOM_UUID()", "42804")

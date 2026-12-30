@@ -2535,7 +2535,8 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
         target.char_limit = -1;
         goto made;
     }
-    if (keyword(p, "json") && !p->quoted && expr->op == OP_CAST && !domain_named(p)) {
+    if (keyword(p, "json") && !p->quoted && expr->op == OP_CAST && !domain_named(p) &&
+        !followed_by(p, TK_LBRACKET, NULL) && !followed_by(p, TK_NAME, "array")) {
         /* PostgreSQL's json, a string here: a document's text, or the
          * string checked as JSON (jsonb_sql.c). */
         expr->op = OP_JSON_IN;
@@ -2545,7 +2546,8 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
         return;
     }
     if ((keyword(p, "inet") || keyword(p, "cidr") || keyword(p, "macaddr") || keyword(p, "macaddr8")) &&
-        !p->quoted && expr->op == OP_CAST && !domain_named(p)) {
+        !p->quoted && expr->op == OP_CAST && !domain_named(p) && !followed_by(p, TK_LBRACKET, NULL) &&
+        !followed_by(p, TK_NAME, "array")) {
         /* PostgreSQL's network addresses: their text checked and written
          * as PostgreSQL writes it (inet.c). */
         expr->op = OP_CONTRIB;
@@ -2596,7 +2598,11 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
     else if (take_keyword(p,"boolean") || take_keyword(p,"bool")) target.type = DB_BOOLEAN;
     else if (keyword(p, "varchar") || keyword(p, "character") || keyword(p, "char") || keyword(p, "nchar") ||
              keyword(p, "nvarchar") || keyword(p, "national") || keyword(p, "clob") || keyword(p, "nclob") ||
-             keyword(p, "uuid") || (keyword(p, "uniqueidentifier") && !domain_named(p)) || keyword(p, "bit"))
+             keyword(p, "uuid") || (keyword(p, "uniqueidentifier") && !domain_named(p)) || keyword(p, "bit") ||
+             ((keyword(p, "json") || keyword(p, "inet") || keyword(p, "cidr") || keyword(p, "macaddr") ||
+               keyword(p, "macaddr8")) && !p->quoted && !domain_named(p)))
+        /* A uuid, json or address array: their texts' (the PostgreSQL
+         * type, its elements' input). */
         column_type(p, &target);
     else if (!scalar_target_type(p,&target) && !(domain = domain_type(p, &target)) && p->status == DB_OK) {
         char *name;
@@ -2629,6 +2635,7 @@ made:
     expr->value.u.cast.scale = target.scale;
     expr->value.u.cast.smallint = (unsigned char)target.smallint;
     expr->value.u.cast.fixed_char = (unsigned char)target.fixed_char;
+    expr->value.u.cast.pg_type = target.pg_type;
     expr->value.u.cast.char_limit = target.char_limit;
     expr->value.u.cast.cardinality = target.cardinality;
     expr->value.u.cast.bytea = (unsigned char)(bytea && target.type == DB_BINARY);
@@ -10126,6 +10133,7 @@ static db_table_t *domain_type(parser_t *p, db_column_t *column)
     column->char_limit = def->type.char_limit;
     column->fixed_char = def->type.fixed_char;
     column->smallint = def->type.smallint;
+    column->pg_type = def->type.pg_type;
     column->precision = def->type.precision;
     column->scale = def->type.scale;
     column->cardinality = def->type.cardinality;
@@ -10380,6 +10388,7 @@ static void domain_finish(parser_t *p, db_domain_def_t *def)
     column.char_limit = def->type.char_limit;
     column.fixed_char = def->type.fixed_char;
     column.smallint = def->type.smallint;
+    column.pg_type = def->type.pg_type;
     column.precision = def->type.precision;
     column.scale = def->type.scale;
     p->status = db_make_table(p->stmt->db, p->stmt->table_name, &column, 1, &probe);
@@ -10812,15 +10821,24 @@ static void base_column_type(parser_t *p, db_column_t *column)
     }
     else if ((keyword(p, "inet") || keyword(p, "cidr") || keyword(p, "macaddr") || keyword(p, "macaddr8")) &&
              !p->quoted && !domain_named(p)) {
-        /* PostgreSQL's inet, cidr and MAC addresses: their text (inet.c). */
+        /* PostgreSQL's inet, cidr and MAC addresses: their text, as
+         * PostgreSQL writes it (inet.c). */
+        column->pg_type = (unsigned char)(keyword(p, "inet") ? DB_PG_INET : keyword(p, "cidr") ? DB_PG_CIDR :
+                                          keyword(p, "macaddr") ? DB_PG_MACADDR : DB_PG_MACADDR8);
         advance(p);
         column->type = DB_TEXT;
     }
+    else if (keyword(p, "json") && !p->quoted && !domain_named(p)) {
+        /* JSON documents kept as their text, checked (JSONB's in binary
+         * form, above). */
+        advance(p);
+        column->type = DB_TEXT;
+        column->pg_type = DB_PG_JSON;
+    }
     else if (take_keyword(p, "text") || take_keyword(p, "tsvector") || take_keyword(p, "tsquery") ||
              take_keyword(p, "regconfig") || take_keyword(p, "tinytext") || take_keyword(p, "mediumtext") ||
-             take_keyword(p, "longtext") || take_keyword(p, "json")) {
-        /* MySQL's TINYTEXT ... LONGTEXT; JSON documents kept as text (and
-         * JSONB's in binary form, above). */
+             take_keyword(p, "longtext")) {
+        /* MySQL's TINYTEXT ... LONGTEXT. */
         column->type = DB_TEXT;
         if (p->token == TK_LPAREN) display_width(p, 0);
     }
@@ -10877,9 +10895,9 @@ static void base_column_type(parser_t *p, db_column_t *column)
     else if (take_keyword(p, "uuid") || (keyword(p, "uniqueidentifier") && !domain_named(p) &&
                                          take_keyword(p, "uniqueidentifier"))) {
         /* PostgreSQL's UUID (SQL Server's UNIQUEIDENTIFIER): its 36
-         * characters, as VARCHAR(36). */
+         * characters, lower case. */
         column->type = DB_TEXT;
-        column->char_limit = 36;
+        column->pg_type = DB_PG_UUID;
     }
     else if (keyword(p, "clob") || keyword(p, "nclob")) {
         /* CLOB, NCLOB: character large objects are unbounded strings. */

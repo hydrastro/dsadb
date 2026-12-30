@@ -1555,6 +1555,7 @@ db_status_t db_collection_cast(db_stmt_t *s, const db_instruction_t *ins, const 
         column.precision = ins->value.u.cast.precision;
         column.scale = ins->value.u.cast.scale;
         column.smallint = ins->value.u.cast.smallint;
+        column.pg_type = ins->value.u.cast.pg_type;
         column.cardinality = ins->value.u.cast.cardinality;
         status = db_collection_literal(s, &column, source->u.basic.text.data, source->u.basic.text.size, out);
         if (status != DB_OK) s->db->error.offset = ins->offset;

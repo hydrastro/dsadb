@@ -32,7 +32,9 @@ static const pg_type_t types[] = {
     {22, "int2vector", "int2vector", -1, 'A', 1006, 21}, {23, "int4", "integer", 4, 'N', 1007, 0},
     {24, "regproc", "regproc", 4, 'N', 1008, 0}, {25, "text", "text", -1, 'S', 1009, 0},
     {26, "oid", "oid", 4, 'N', 1028, 0}, {30, "oidvector", "oidvector", -1, 'A', 1013, 26},
-    {114, "json", "json", -1, 'U', 199, 0}, {700, "float4", "real", 4, 'N', 1021, 0},
+    {114, "json", "json", -1, 'U', 199, 0}, {650, "cidr", "cidr", -1, 'I', 651, 0},
+    {700, "float4", "real", 4, 'N', 1021, 0}, {774, "macaddr8", "macaddr8", 8, 'U', 775, 0},
+    {829, "macaddr", "macaddr", 6, 'U', 1040, 0}, {869, "inet", "inet", -1, 'I', 1041, 0},
     {701, "float8", "double precision", 8, 'N', 1022, 0}, {705, "unknown", "unknown", -2, 'X', 0, 0},
     {1042, "bpchar", "character", -1, 'S', 1014, 0}, {1043, "varchar", "character varying", -1, 'S', 1015, 0},
     {1082, "date", "date", 4, 'D', 1182, 0}, {1083, "time", "time without time zone", 8, 'D', 1183, 0},
@@ -45,7 +47,9 @@ static const pg_type_t types[] = {
     {2950, "uuid", "uuid", 16, 'U', 2951, 0}, {3614, "tsvector", "tsvector", -1, 'U', 3643, 0},
     {3615, "tsquery", "tsquery", -1, 'U', 3645, 0}, {3802, "jsonb", "jsonb", -1, 'U', 3807, 0},
     {4089, "regnamespace", "regnamespace", 4, 'N', 4090, 0},
-    {199, "_json", NULL, -1, 'A', 0, 114}, {1000, "_bool", NULL, -1, 'A', 0, 16},
+    {199, "_json", NULL, -1, 'A', 0, 114}, {651, "_cidr", NULL, -1, 'A', 0, 650},
+    {775, "_macaddr8", NULL, -1, 'A', 0, 774}, {1040, "_macaddr", NULL, -1, 'A', 0, 829},
+    {1041, "_inet", NULL, -1, 'A', 0, 869}, {1000, "_bool", NULL, -1, 'A', 0, 16},
     {1001, "_bytea", NULL, -1, 'A', 0, 17}, {1002, "_char", NULL, -1, 'A', 0, 18},
     {1003, "_name", NULL, -1, 'A', 0, 19}, {1005, "_int2", NULL, -1, 'A', 0, 21},
     {1007, "_int4", NULL, -1, 'A', 0, 23}, {1009, "_text", NULL, -1, 'A', 0, 25},
@@ -67,7 +71,7 @@ static void type_io(const pg_type_t *t, char in[80], char out[80])
 {
     static const char *const underscored[] = {
         "json", "date", "time", "timestamp", "timestamptz", "interval", "timetz", "numeric", "record", "void",
-        "trigger", "uuid", "jsonb"
+        "trigger", "uuid", "jsonb", "inet", "cidr", "macaddr", "macaddr8"
     };
     size_t i;
     if (t->name[0] == '_') {
@@ -101,6 +105,14 @@ unsigned long db_column_pg_type(db_stmt_t *stmt, size_t column, int *size, long 
     *typmod = -1;
     *size = -1;
     type = (int)db_column_type(stmt, column);
+    if (type == DB_ARRAY + DB_TEXT || type == DB_ARRAY + DB_INTEGER) {
+        /* An array of uuids, addresses or SMALLINTs: PostgreSQL's array
+         * type of them. */
+        db_result_wire(stmt, column, &c, &bigint);
+        if ((int)c.type != type || (!c.pg_type && !c.smallint)) return 0;
+        c.domain = NULL;
+        return (unsigned long)db_pg_type_oid(&c, typmod);
+    }
     if (type != DB_INTEGER && type != DB_TEXT && type != DB_DECIMAL) return 0;
     db_result_wire(stmt, column, &c, &bigint);
     if ((int)c.type != type) return 0;
@@ -126,7 +138,10 @@ long db_pg_type_oid(const db_column_t *c, long *typmod)
     case DB_BIGINT: oid = 20; break;
     case DB_BOOLEAN: oid = 16; break;
     case DB_TEXT:
-        if (c->fixed_char) {
+        if (c->pg_type) {
+            static const long oids[DB_PG_TYPES] = {25, 2950, 114, 869, 650, 829, 774};
+            oid = c->pg_type < DB_PG_TYPES ? oids[c->pg_type] : 25;
+        } else if (c->fixed_char) {
             oid = 1042;
             if (c->char_limit > 0) *typmod = c->char_limit + 4;
         } else if (c->char_limit) {
@@ -156,6 +171,17 @@ long db_pg_type_oid(const db_column_t *c, long *typmod)
         return t && t->array ? t->array : 1009;
     }
     return oid;
+}
+
+const char *db_pg_udt_name(const db_column_t *c)
+{
+    db_column_t base;
+    const pg_type_t *t;
+    long typmod;
+    base = *c;
+    base.domain = NULL;
+    t = type_of(db_pg_type_oid(&base, &typmod));
+    return t ? t->name : "text";
 }
 
 /* format_type(oid, typmod): its name with its modifiers. A domain's or an

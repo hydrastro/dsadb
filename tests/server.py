@@ -216,6 +216,52 @@ def wire_types(psycopg, server):
     conn.close()
 
 
+def text_kept_types(psycopg, server):
+    """uuid, json, inet, cidr, macaddr and macaddr8 columns and their arrays
+    are described with PostgreSQL's types, so psycopg reads UUID, dict and
+    ipaddress objects; binary results and parameters take PostgreSQL's
+    binary forms (16 bytes for a uuid, family, mask and address for inet
+    and cidr, 6 or 8 bytes for a MAC address)."""
+    import ipaddress
+    import uuid
+    from psycopg.types.json import Json
+    conn = psycopg.connect(server.dsn(), autocommit=True)
+    conn.execute("CREATE TABLE kept_t (u uuid, j json, i inet, n cidr, m macaddr, m8 macaddr8, us uuid[], ns inet[])")
+    conn.execute("INSERT INTO kept_t VALUES ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', '{\"a\": [1, 2]}', "
+                 "'192.168.1.5/24', '10.1.0.0/16', '08-00-2B-01-02-03', '08:00:2b:01:02:03:04:05', "
+                 "'{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}', '{::1}')")
+    conn.execute("INSERT INTO kept_t (u, j, i, n) VALUES (%s, %s, %s, %s)",
+                 (uuid.UUID("b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"), Json({"b": 2}), ipaddress.ip_interface("::1/128"),
+                  ipaddress.ip_network("2001:db8::/32")))
+    first = (uuid.UUID("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"), {"a": [1, 2]},
+             ipaddress.ip_interface("192.168.1.5/24"), ipaddress.ip_network("10.1.0.0/16"))
+    second = (uuid.UUID("b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"), {"b": 2}, ipaddress.ip_address("::1"),
+              ipaddress.ip_network("2001:db8::/32"))
+    cur = conn.execute("SELECT u, j, i, n, m, m8, us, ns FROM kept_t ORDER BY u")
+    check([d.type_code for d in cur.description], [2950, 114, 869, 650, 829, 774, 2951, 1041], "text types")
+    check(cur.fetchall(), [first + ("08:00:2b:01:02:03", "08:00:2b:01:02:03:04:05",
+                                    [uuid.UUID("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")], [ipaddress.ip_address("::1")]),
+                           second + (None, None, None, None)], "their values")
+    cur = conn.cursor(binary=True)
+    cur.execute("SELECT u, j, i, n, m, m8 FROM kept_t ORDER BY u")
+    check(cur.fetchall(), [first + (b"\x08\x00\x2b\x01\x02\x03", b"\x08\x00\x2b\x01\x02\x03\x04\x05"),
+                           second + (None, None)], "binary values")
+    cur = conn.cursor(binary=True)
+    cur.execute("SELECT count(*) FROM kept_t WHERE u = %s AND i = %s",
+                (uuid.UUID("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"), ipaddress.ip_interface("192.168.1.5/24")))
+    check(cur.fetchall(), [(1,)], "binary parameters")
+    cur = conn.execute("SELECT gen_random_uuid(), '1.2.3.4'::inet, network('10.1.2.3/8'), '{}'::json")
+    check([d.type_code for d in cur.description], [2950, 869, 650, 114], "expressions of the types")
+    try:
+        conn.execute("INSERT INTO kept_t (u) VALUES ('nope')")
+        check("ran", "an error", "a uuid that is none")
+    except psycopg.Error as e:
+        check((e.sqlstate, e.diag.message_primary), ("22P02", 'invalid input syntax for type uuid: "nope"'),
+              "a uuid that is none")
+    conn.execute("DROP TABLE kept_t")
+    conn.close()
+
+
 def prepared_again(psycopg, server):
     """A statement prepared on the server (psycopg prepares one after a few
     runs; here at once) goes on after DDL elsewhere, prepared again as
@@ -3171,6 +3217,7 @@ def main():
                 null_order(psycopg, server, program)
                 timestamptz_reading(psycopg, server)
                 wire_types(psycopg, server)
+                text_kept_types(psycopg, server)
                 errors_and_blocks(psycopg, server)
                 copy(psycopg, server)
                 sessions(psycopg, server)

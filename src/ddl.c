@@ -74,7 +74,11 @@ static void put_scalar_type(db_sql_text_t *b, const db_column_t *c, int type)
         break;
     case DB_JSONB: strcpy(out, "JSONB"); break;
     default:
-        if (c->fixed_char && c->char_limit > 0) sprintf(out, "CHAR(%ld)", c->char_limit);
+        if (c->pg_type) {
+            static const char *const names[DB_PG_TYPES] = {"TEXT", "UUID", "JSON", "INET", "CIDR", "MACADDR",
+                                                           "MACADDR8"};
+            strcpy(out, names[c->pg_type < DB_PG_TYPES ? c->pg_type : 0]);
+        } else if (c->fixed_char && c->char_limit > 0) sprintf(out, "CHAR(%ld)", c->char_limit);
         else if (c->char_limit > 0) sprintf(out, "VARCHAR(%ld)", c->char_limit);
         else if (c->char_limit < 0) strcpy(out, "VARCHAR");
         else strcpy(out, "TEXT");

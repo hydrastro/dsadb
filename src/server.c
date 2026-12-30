@@ -544,7 +544,7 @@ typedef struct portal {
     const db_batch_t *batch;        /* A batch read, and the next row of it. */
     size_t row;
     unsigned long rows;             /* Rows sent so far. */
-    unsigned char *widths;          /* Binary INTEGER columns' bytes (integer_widths), or NULL. */
+    unsigned char *widths;          /* Binary columns' kinds (integer_widths), or NULL. */
 } portal_t;
 
 /* What the server measures (SHOW server_read_queue and the others): a
@@ -1888,7 +1888,7 @@ static int value_binary(buffer_t *b, int type, long integer, const db_text_t *vi
 static int text_oid(unsigned long oid)
 {
     return oid == 0 || oid == 25 || oid == 1043 || oid == 1042 || oid == 19 || oid == 705 || oid == 114 ||
-           oid == 3802 || oid == 2950;
+           oid == 3802 || oid == 2950 || oid == 869 || oid == 650 || oid == 829 || oid == 774;
 }
 
 /* The type of $n that Parse did not declare: that of its first ?, as the
@@ -2059,6 +2059,14 @@ static db_status_t bind_one(db_stmt_t *stmt, size_t index, unsigned long oid, in
                     data[2], data[3], data[4], data[5], data[6], data[7], data[8], data[9], data[10], data[11],
                     data[12], data[13], data[14], data[15]);
             return db_bind_text(stmt, index, text, 36);
+        case 869: case 650: case 829: case 774: {
+            /* An address's binary form: its text, as PostgreSQL writes it. */
+            char written[64];
+            size_t size;
+            size = db_pg_binary_text(oid, data, n, written);
+            if (!size) return DB_TYPE;
+            return db_bind_text(stmt, index, written, size);
+        }
         default:
             return DB_TYPE;
         }
@@ -2142,16 +2150,27 @@ static unsigned long describe_column(db_stmt_t *stmt, size_t i, int *size, long 
     return type_oid(type, size);
 }
 
-/* The bytes of each binary INTEGER result column: 2, 4 or 8 as described. */
+/* A binary column's kind beyond its engine type: an INTEGER's bytes (2,
+ * 4 or 8) as described, or for a uuid's or an address's text WIDTH_PG
+ * and the type's place in text_types, sent in PostgreSQL's binary form
+ * (db_pg_binary). */
+#define WIDTH_PG 16
+static const unsigned long text_types[] = {2950, 869, 650, 829, 774};
 static void integer_widths(db_stmt_t *stmt, unsigned char *widths, size_t count)
 {
-    size_t i;
-    int size;
+    size_t i, k;
+    int size, type;
     long typmod;
+    unsigned long oid;
     for (i = 0; i < count; i++) {
         widths[i] = 4;
-        if ((int)db_column_type(stmt, i) == DB_INTEGER && describe_column(stmt, i, &size, &typmod) != 23)
+        type = (int)db_column_type(stmt, i);
+        if (type == DB_INTEGER && describe_column(stmt, i, &size, &typmod) != 23)
             widths[i] = (unsigned char)size;
+        if (type != DB_TEXT) continue;
+        oid = describe_column(stmt, i, &size, &typmod);
+        for (k = 0; k < sizeof(text_types) / sizeof(text_types[0]); k++)
+            if (text_types[k] == oid) widths[i] = (unsigned char)(WIDTH_PG + k);
     }
 }
 
@@ -2224,7 +2243,7 @@ static void describe_rows(client_t *c, statement_t *st, db_stmt_t *stmt, const s
 }
 
 /* One row of batch as a DataRow; 0 when a binary format is not to be had.
- * widths: each binary INTEGER column's bytes (NULL: 4). */
+ * widths: each binary column's kind (integer_widths; NULL: 4). */
 static int data_row(client_t *c, const db_batch_t *batch, size_t r, const short *formats, int format_count,
                     const unsigned char *widths)
 {
@@ -2252,6 +2271,17 @@ static int data_row(client_t *c, const db_batch_t *batch, size_t r, const short 
                                (unsigned char)(integer < 0 ? 0xFF : 0);
             put_int32(&c->held, n);
             put_bytes(&c->held, x, (size_t)n);
+        } else if (format == 1 && v->type == DB_TEXT && widths && widths[k] >= WIDTH_PG && v->texts) {
+            /* A uuid, inet, cidr or MAC address: PostgreSQL's send. */
+            unsigned char x[20];
+            size_t n;
+            n = db_pg_binary(text_types[widths[k] - WIDTH_PG], v->texts[r].data, v->texts[r].size, x);
+            if (!n) {
+                c->held.used = start;
+                return 0;
+            }
+            put_int32(&c->held, (long)n);
+            put_bytes(&c->held, x, n);
         } else if (format == 1) {
             if (!value_binary(&c->held, (int)v->type, integer, v->texts ? &v->texts[r] : NULL)) {
                 c->held.used = start;

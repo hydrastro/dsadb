@@ -1148,9 +1148,18 @@ db_type_t db_column_type(const db_stmt_t *stmt, size_t column);
 /* An INTEGER, TEXT or DECIMAL column as PostgreSQL's RowDescription types
  * it: int2 for SMALLINT, int8 for COUNT, integer SUMs and ranks, varchar
  * or bpchar with a declared length, numeric with its precision and scale
- * when every row has them; *size is the type's (-1 when it varies) and
- * *typmod its modifier (-1 for none). 0 for other columns. */
+ * when every row has them, uuid, json, inet, cidr, macaddr and macaddr8
+ * for those types' text, and the array types of these and of SMALLINT;
+ * *size is the type's (-1 when it varies) and *typmod its modifier (-1
+ * for none). 0 for other columns. */
 unsigned long db_column_pg_type(db_stmt_t *stmt, size_t column, int *size, long *typmod);
+/* PostgreSQL's binary form of a value of a type kept as text, by its oid
+ * (uuid 2950, inet 869, cidr 650, macaddr 829, macaddr8 774): the bytes
+ * into out, their count, or 0 for another type or text that is none. */
+size_t db_pg_binary(unsigned long oid, const char *text, size_t size, unsigned char out[20]);
+/* The text of such a binary value into out (no NUL), its size, or 0 for
+ * a value that is none. */
+size_t db_pg_binary_text(unsigned long oid, const unsigned char *data, size_t size, char out[64]);
 /* 1 when the statement must be prepared again before it runs: the
  * catalog, a table's columns, the default schema or the session's
  * language changed since it was prepared (a server prepares it again

@@ -348,7 +348,7 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
             x->value.u.cast.scale != y->value.u.cast.scale ||
             x->value.u.cast.smallint != y->value.u.cast.smallint ||
             x->value.u.cast.fixed_char != y->value.u.cast.fixed_char ||
-            x->value.u.cast.style != y->value.u.cast.style ||
+            x->value.u.cast.style != y->value.u.cast.style || x->value.u.cast.pg_type != y->value.u.cast.pg_type ||
             x->value.u.cast.char_limit != y->value.u.cast.char_limit)) return 0;
         if (x->op == OP_LITERAL && (x->value.type != y->value.type ||
             (x->value.type == DB_DECIMAL && x->value.u.num.scale != y->value.u.num.scale) ||
@@ -735,6 +735,8 @@ static db_status_t routine_variable(db_stmt_t *s, db_expr_t *expr)
     db_value_clear(&expr->value);
     expr->value.u.variable.type = (int)found->type.type;
     expr->value.u.variable.scale = found->type.scale;
+    expr->value.u.variable.smallint = (unsigned char)found->type.smallint;
+    expr->value.u.variable.pg_type = found->type.pg_type;
     return DB_OK;
 }
 
@@ -2064,6 +2066,48 @@ static db_status_t match_truth(db_stmt_t *s, db_expr_t *e)
     return DB_OK;
 }
 
+/* A quoted string value compared with column, when the column is of a
+ * PostgreSQL type kept as text (uuid, an address): its normal form in the
+ * statement's tree too, where keyed lookups and ranges read it, as the
+ * program's literal has it (db_check_program). */
+static db_status_t pg_operand(db_stmt_t *s, const db_expr_t *column, db_expr_t *value)
+{
+    const db_column_t *c;
+    char normal[DB_PG_TEXT], *kept;
+    size_t n;
+    db_status_t status;
+    if (column->op != OP_COLUMN || value->op != OP_LITERAL || !value->untyped || value->value.type != DB_TEXT)
+        return DB_OK;
+    c = db_slot_column(s, column->index);
+    if (!c || c->type != DB_TEXT || !c->pg_type || c->pg_type == DB_PG_JSON) return DB_OK;
+    status = db_pg_normal(s->db, c->pg_type, &value->value.u.basic.text, value->offset, normal, &n);
+    if (status != DB_OK || n == DB_NONE) return status;
+    kept = db_arena_copy(s, normal, n);
+    if (!kept) return db_alloc_error(s->db);
+    kept[n] = '\0';
+    value->value.u.basic.text.data = kept;
+    value->value.u.basic.text.size = n;
+    return DB_OK;
+}
+
+static db_status_t pg_operands(db_stmt_t *s, db_expr_t *expr, size_t depth)
+{
+    db_expr_t *arg;
+    db_status_t status;
+    if (!expr || depth > 64 || expr->op == OP_SUBQUERY) return DB_OK;
+    status = DB_OK;
+    if (expr->op >= OP_EQ && expr->op <= OP_NOT_DISTINCT && expr->left && expr->right) {
+        status = pg_operand(s, expr->left, expr->right);
+        if (status == DB_OK) status = pg_operand(s, expr->right, expr->left);
+    } else if ((expr->op == OP_IN || expr->op == OP_ANY_VALUES || expr->op == OP_ALL_VALUES ||
+                expr->op == OP_BETWEEN || expr->op == OP_BETWEEN_SYMMETRIC) && expr->left) {
+        for (arg = expr->left->next; arg && status == DB_OK; arg = arg->next) status = pg_operand(s, expr->left, arg);
+    }
+    for (arg = expr->left; arg && status == DB_OK; arg = arg->next) status = pg_operands(s, arg, depth + 1);
+    if (status == DB_OK) status = pg_operands(s, expr->right, depth + 1);
+    return status;
+}
+
 static db_status_t bind_predicate(db_stmt_t *s, db_expr_t *expr, db_program_t **out, int aggregates, size_t depth)
 {
     db_status_t status;
@@ -2071,6 +2115,7 @@ static db_status_t bind_predicate(db_stmt_t *s, db_expr_t *expr, db_program_t **
     status = match_truth(s, expr);
     if (status != DB_OK) return status;
     status = program_new(s, expr, out, aggregates, depth);
+    if (status == DB_OK) status = pg_operands(s, expr, 0);
     if (status != DB_OK) return status;
     (*out)->condition = 1;
     if ((*out)->type != DB_BOOLEAN && (*out)->type != DB_NULL && (*out)->type != DB_UNKNOWN)
@@ -4105,6 +4150,7 @@ static int same_tree(const db_stmt_t *s, const db_expr_t *a, const db_expr_t *b,
         if (a->value.u.cast.precision != b->value.u.cast.precision || a->value.u.cast.scale != b->value.u.cast.scale ||
             a->value.u.cast.smallint != b->value.u.cast.smallint ||
             a->value.u.cast.fixed_char != b->value.u.cast.fixed_char ||
+            a->value.u.cast.pg_type != b->value.u.cast.pg_type ||
             a->value.u.cast.char_limit != b->value.u.cast.char_limit ||
             a->value.u.cast.cardinality != b->value.u.cast.cardinality) return 0;
     } else if (a->value.u.basic.integer != b->value.u.basic.integer) return 0;

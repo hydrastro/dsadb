@@ -20,7 +20,8 @@ static const info_field_t columns[] = {
     {"identity_generation", DB_TEXT}, {"is_generated", DB_TEXT}, {"generation_expression", DB_TEXT},
     {"maximum_cardinality", DB_INTEGER}, {"dtd_identifier", DB_TEXT},
     {"collation_catalog", DB_TEXT}, {"collation_schema", DB_TEXT}, {"collation_name", DB_TEXT},
-    {"interval_type", DB_TEXT}, {"interval_precision", DB_INTEGER}
+    {"interval_type", DB_TEXT}, {"interval_precision", DB_INTEGER}, {"udt_catalog", DB_TEXT},
+    {"udt_schema", DB_TEXT}, {"udt_name", DB_TEXT}
 };
 static const info_field_t collations[] = {
     {"collation_catalog", DB_TEXT}, {"collation_schema", DB_TEXT}, {"collation_name", DB_TEXT},
@@ -428,7 +429,9 @@ static const char *data_type(const db_column_t *col)
     switch (col->type) {
     case DB_INTEGER: return col->smallint ? "smallint" : "integer";
     case DB_BOOLEAN: return "boolean";
-    case DB_TEXT: return col->fixed_char ? "character" : col->char_limit ? "character varying" : "text";
+    case DB_TEXT:
+        if (col->pg_type) return db_pg_type_name(col->pg_type);
+        return col->fixed_char ? "character" : col->char_limit ? "character varying" : "text";
     case DB_DECIMAL: return "decimal";
     case DB_BIGINT: return "bigint";
     case DB_DOUBLE: return "double precision";
@@ -631,7 +634,7 @@ static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *value
     db_status_t status;
     size_t g;
     owned = NULL;
-    memset(values+3, 0, 24*sizeof(*values));
+    memset(values+3, 0, 27*sizeof(*values));
     if (col->collation) {
         /* The column's collation, when not the default (F690). */
         values[22] = values[0];
@@ -649,7 +652,17 @@ static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *value
         values[18] = text_value("ALWAYS");
         if (strcmp(gen->text, "ROW START") && strcmp(gen->text, "ROW END")) values[19] = text_value(gen->text);
     }
-    if (col->domain) {
+    /* The type PostgreSQL's catalog names (udt_name): a domain's base
+     * type's, an enumerated type's own, which is no domain there. */
+    values[27] = values[0];
+    values[28] = text_value("pg_catalog");
+    values[29] = text_value(db_pg_udt_name(col));
+    values[7] = text_value(data_type(col));
+    if (col->domain && db_enum_labels(db, col->domain)) {
+        values[7] = text_value("USER-DEFINED");
+        values[28] = schema_value(col->domain, domain_schema);
+        values[29] = text_value(db_bare_name(col->domain));
+    } else if (col->domain) {
         values[13] = values[0];
         values[14] = schema_value(col->domain, domain_schema);
         values[15] = text_value(db_bare_name(col->domain));
@@ -657,7 +670,6 @@ static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *value
     values[3] = text_value(col->name);
     values[4] = integer_value((long)visible_ordinal(table, index) + 1);
     values[6] = text_value(col->not_null ? "NO" : "YES");
-    values[7] = text_value(data_type(col));
     if (col->char_limit > 0 && !db_is_collection(col->type)) values[8] = integer_value(col->char_limit);
     if (db_is_numeric(col->type)) {
         /* Unconstrained NUMERIC: no precision or scale, as PostgreSQL. */

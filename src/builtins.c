@@ -1121,7 +1121,7 @@ static int hex_value(char c)
 
 /* A UUID's 16 bytes, as PostgreSQL's input reads it: braces around it or
  * not, a hyphen after any group of four digits. */
-static int uuid_read(const db_text_t *text, unsigned char *b)
+int db_uuid_read(const db_text_t *text, unsigned char *b)
 {
     size_t i, at, end;
     int high, low;
@@ -1144,7 +1144,7 @@ static int uuid_read(const db_text_t *text, unsigned char *b)
     return at == end;
 }
 
-static void uuid_write(const unsigned char *b, char *out)
+void db_uuid_write(const unsigned char *b, char *out)
 {
     static const char hex[] = "0123456789abcdef";
     size_t i, n;
@@ -1213,7 +1213,7 @@ static db_status_t uuid_v7(db_stmt_t *s, db_value_t *out)
         b[i] = (unsigned char)r;
     }
     b[8] = (unsigned char)(0x80 | (b[8] & 0x3F));
-    uuid_write(b, text);
+    db_uuid_write(b, text);
     return text_result(s, text, out);
 }
 
@@ -1471,12 +1471,12 @@ db_status_t db_builtin_call(db_stmt_t *s, const db_instruction_t *ins, const db_
     case BUILTIN_GET_BYTE: case BUILTIN_SET_BYTE: case BUILTIN_GET_BIT: case BUILTIN_SET_BIT:
         return byte_or_bit(s, code, args, ins->offset, out);
     case BUILTIN_UUID_VERSION: case BUILTIN_UUID_TIMESTAMP: case BUILTIN_UUID_IN: case BUILTIN_UUID_SEND:
-        if (!uuid_read(&args[0].u.basic.text, b)) return bad_uuid(db, &args[0].u.basic.text, ins->offset);
+        if (!db_uuid_read(&args[0].u.basic.text, b)) return bad_uuid(db, &args[0].u.basic.text, ins->offset);
         if (code == BUILTIN_UUID_TIMESTAMP) return uuid_time(s, b, out);
         if (code == BUILTIN_UUID_SEND) return bytes_result(s, DB_BINARY, (const char *)b, 16, out);
         if (code == BUILTIN_UUID_IN) {
             char text[37];
-            uuid_write(b, text);
+            db_uuid_write(b, text);
             return text_result(s, text, out);
         }
         if ((b[8] & 0xC0) != 0x80) return DB_OK;

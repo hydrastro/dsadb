@@ -9,6 +9,7 @@
  * JSON text, the parts it keeps copied as they are, and encoded once. */
 #include "jsonb.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1153,25 +1154,165 @@ db_status_t db_jsonb_builder_finish(db_jsonb_builder_t *b, db_value_t *out)
     return status;
 }
 
+static int json_space(int c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+/* A string at *at (its quote): escapes of one character or \u and four
+ * hexadecimal digits, no control characters. */
+static int json_string(const char *s, size_t n, size_t *at)
+{
+    size_t i, k;
+    unsigned char c;
+    i = *at + 1;
+    for (;;) {
+        if (i >= n) return 0;
+        c = (unsigned char)s[i];
+        if (c == '"') break;
+        if (c < 0x20) return 0;
+        if (c == '\\') {
+            if (++i >= n) return 0;
+            c = (unsigned char)s[i];
+            if (c == 'u') {
+                for (k = 1; k <= 4; k++)
+                    if (i + k >= n || !isxdigit((unsigned char)s[i + k])) return 0;
+                i += 4;
+            } else if (!strchr("\"\\/bfnrt", c) || !c) return 0;
+        }
+        i++;
+    }
+    *at = i + 1;
+    return 1;
+}
+
+/* A number at *at: -, an integer without leading zeros, a fraction and
+ * an exponent. */
+static int json_number(const char *s, size_t n, size_t *at)
+{
+    size_t i, start;
+    i = *at;
+    if (i < n && s[i] == '-') i++;
+    if (i < n && s[i] == '0') i++;
+    else {
+        start = i;
+        while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+        if (i == start) return 0;
+    }
+    if (i < n && s[i] == '.') {
+        start = ++i;
+        while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+        if (i == start) return 0;
+    }
+    if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        if (i < n && (s[i] == '+' || s[i] == '-')) i++;
+        start = i;
+        while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+        if (i == start) return 0;
+    }
+    *at = i;
+    return 1;
+}
+
+/* An object member's name and colon at *at, spaces before and after. */
+static int json_name(const char *s, size_t n, size_t *at)
+{
+    size_t i;
+    i = *at;
+    while (i < n && json_space((unsigned char)s[i])) i++;
+    if (i >= n || s[i] != '"' || !json_string(s, n, &i)) return 0;
+    while (i < n && json_space((unsigned char)s[i])) i++;
+    if (i >= n || s[i] != ':') return 0;
+    *at = i + 1;
+    return 1;
+}
+
+int db_json_valid(db_t *db, const char *s, size_t n)
+{
+    unsigned char small[64], *stack, *grown;
+    size_t i, depth, room;
+    db_text_t text;
+    int c, valid;
+    text.data = s;
+    text.size = n;
+    if (!db_utf8_length(&text, &i)) return 0;
+    stack = small;
+    room = sizeof(small);
+    depth = i = 0;
+    valid = 0;
+    for (;;) {
+        /* A value. */
+        while (i < n && json_space((unsigned char)s[i])) i++;
+        if (i >= n) goto done;
+        c = (unsigned char)s[i];
+        if (c == '{' || c == '[') {
+            if (depth == room) {
+                grown = (unsigned char *)db_alloc(db, room * 2);
+                if (!grown) { valid = -1; goto done; }
+                memcpy(grown, stack, room);
+                if (stack != small) db_free(db, stack);
+                stack = grown;
+                room *= 2;
+            }
+            stack[depth++] = (unsigned char)c;
+            i++;
+            while (i < n && json_space((unsigned char)s[i])) i++;
+            if (i < n && s[i] == (c == '{' ? '}' : ']')) {
+                depth--;
+                i++;
+            } else {
+                if (c == '{' && !json_name(s, n, &i)) goto done;
+                continue;
+            }
+        } else if (c == '"') {
+            if (!json_string(s, n, &i)) goto done;
+        } else if (c == '-' || (c >= '0' && c <= '9')) {
+            if (!json_number(s, n, &i)) goto done;
+        } else if (n - i >= 4 && !memcmp(s + i, "true", 4)) i += 4;
+        else if (n - i >= 5 && !memcmp(s + i, "false", 5)) i += 5;
+        else if (n - i >= 4 && !memcmp(s + i, "null", 4)) i += 4;
+        else goto done;
+        /* After it: a comma and the next, the end of its container, or the
+         * end of the text. */
+        for (;;) {
+            while (i < n && json_space((unsigned char)s[i])) i++;
+            if (!depth) {
+                valid = i == n;
+                goto done;
+            }
+            if (i >= n) goto done;
+            if (s[i] == ',') {
+                i++;
+                if (stack[depth - 1] == '{' && !json_name(s, n, &i)) goto done;
+                break;
+            }
+            if (s[i] != (stack[depth - 1] == '{' ? '}' : ']')) goto done;
+            depth--;
+            i++;
+        }
+    }
+done:
+    if (stack != small) db_free(db, stack);
+    return valid;
+}
+
 /* CAST(x AS json): json values are strings here, a document as its text and
  * a string as written, once it reads as JSON (22P02 otherwise). */
 static db_status_t json_in(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *arg, db_value_t *out)
 {
-    unsigned char *doc;
     char *copy;
-    size_t size, n;
-    db_status_t status;
+    size_t n;
+    int valid;
     if (arg->type == DB_JSONB) {
         n = db_jsonb_value_text(arg, DB_JSONB_TEXT_SQL, NULL, 0);
         copy = (char *)db_text_alloc(s, n + 1);
         if (!copy) return db_alloc_error(s->db);
         (void)db_jsonb_value_text(arg, DB_JSONB_TEXT_SQL, copy, n + 1);
     } else {
-        status = db_jsonb_encode(s->db, arg->u.basic.text.data, arg->u.basic.text.size, &doc, &size, NULL);
-        if (status == DB_FORMAT)
-            return db_fail_state(s->db, "22P02", DB_TYPE, ins->offset, "invalid input syntax for type json");
-        if (status != DB_OK) return status;
-        db_free(s->db, doc);
+        valid = db_json_valid(s->db, arg->u.basic.text.data, arg->u.basic.text.size);
+        if (valid < 0) return db_alloc_error(s->db);
+        if (!valid) return db_fail_state(s->db, "22P02", DB_TYPE, ins->offset, "invalid input syntax for type json");
         n = arg->u.basic.text.size;
         copy = (char *)db_text_alloc(s, n + 1);
         if (!copy) return db_alloc_error(s->db);

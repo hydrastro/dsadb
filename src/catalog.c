@@ -458,6 +458,7 @@ static db_status_t change_type(db_t *db, db_table_t *t, db_column_change_t *c, c
         probe.precision = definition->precision;
         probe.scale = definition->scale;
         probe.smallint = definition->smallint;
+        probe.pg_type = definition->pg_type;
         probe.cardinality = definition->cardinality;
         status = db_default_check(db, &probe);
         if (status != DB_OK) return status;
@@ -469,6 +470,7 @@ static db_status_t change_type(db_t *db, db_table_t *t, db_column_change_t *c, c
     next.precision = definition->precision;
     next.scale = definition->scale;
     next.smallint = definition->smallint;
+    next.pg_type = definition->pg_type;
     next.cardinality = definition->cardinality;
     /* The new type's collation: the one given, else the default. */
     next.collation = db_base_type(definition->type) == DB_TEXT ? definition->collation : 0;

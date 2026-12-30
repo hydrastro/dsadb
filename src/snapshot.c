@@ -52,6 +52,7 @@ typedef char payload_is_crc_page_payload[PAYLOAD_BYTES == CRC_PAGE_PAYLOAD ? 1 :
 enum column_flags {
     COLUMN_VARCHAR = 4,
     COLUMN_CHAR = 8,
+    COLUMN_PG_TYPE = 12,           /* Both on TEXT: a PostgreSQL type's byte (DB_PG_*) follows. */
     COLUMN_SMALLINT = 16,
     COLUMN_DEFAULT = 32,
     COLUMN_CLOCK_DEFAULT = 64,
@@ -621,6 +622,14 @@ static size_t collated_columns(const db_table_t *table)
     for (i = n = 0; i < ds_vec_size(&table->columns); i++)
         n += ((db_column_t *)ds_vec_at((ds_vec_t *)&table->columns, i))->collation != 0;
     return n;
+}
+
+/* A character column's bits: CHAR or VARCHAR, whose length follows, or
+ * a PostgreSQL type's, whose byte follows. */
+static int character_flags(const db_column_t *col)
+{
+    if (col->pg_type) return COLUMN_PG_TYPE;
+    return col->fixed_char ? COLUMN_CHAR : col->char_limit ? COLUMN_VARCHAR : 0;
 }
 
 /* A column's default bits: a stored value, the clock's (or a UUID), or
@@ -1897,15 +1906,15 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
         write_name(s, original_names && i < ds_vec_size(&creation->items) ?
                    *(char **)ds_vec_at(&creation->items, i) : col->name);
         write_byte(s, col->type | (col->domain ? COLUMN_DOMAIN : 0));
-        write_byte(s, col->not_null | (col->primary << 1) |
-                   (col->fixed_char ? COLUMN_CHAR : col->char_limit ? COLUMN_VARCHAR : 0) |
+        write_byte(s, col->not_null | (col->primary << 1) | character_flags(col) |
                    (col->smallint ? COLUMN_SMALLINT : 0) | default_flags(col) |
                    (!i && extras ? COLUMN_CHECKS : 0));
         if (db_base_type(col->type) == DB_DECIMAL || db_is_any_interval(db_base_type(col->type))) {
             write_byte(s,col->precision); write_byte(s,col->scale);
         } else if (db_zoneless(db_base_type(col->type)) == DB_TIME ||
                    db_zoneless(db_base_type(col->type)) == DB_TIMESTAMP) write_byte(s,col->precision);
-        if (col->char_limit)
+        if (col->pg_type) write_byte(s, col->pg_type);
+        else if (col->char_limit)
             write_u32(s, col->char_limit > 0 ? (size_t)col->char_limit : 0);
         if (db_is_collection(col->type)) write_u32(s, (size_t)col->cardinality);
         if (col->domain) { write_name(s, col->domain); write_byte(s, col->domain_default); }
@@ -7015,6 +7024,15 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
         if (cols[i].smallint && db_base_type(type) != DB_INTEGER) { corrupt(s); return; }
         flags &= ~COLUMN_SMALLINT;
         cols[i].char_limit = 0;
+        cols[i].pg_type = 0;
+        if ((flags & COLUMN_PG_TYPE) == COLUMN_PG_TYPE) {
+            /* The PostgreSQL type's byte comes where a length would. */
+            cols[i].pg_type = (unsigned char)read_byte(s);
+            if (db_base_type(type) != DB_TEXT || !cols[i].pg_type || cols[i].pg_type >= DB_PG_TYPES) {
+                corrupt(s); return;
+            }
+            flags &= ~COLUMN_PG_TYPE;
+        }
         cols[i].fixed_char = (flags & COLUMN_CHAR) != 0;
         if (flags & (COLUMN_CHAR | COLUMN_VARCHAR)) {
             unsigned long limit;
@@ -7314,8 +7332,7 @@ static void write_column_def(snapshot_stream_t *s, const db_column_t *col, const
 {
     write_name(s, name);
     write_byte(s, col->type | (col->domain ? COLUMN_DOMAIN : 0));
-    write_byte(s, col->not_null | (col->primary << 1) |
-               (col->fixed_char ? COLUMN_CHAR : col->char_limit ? COLUMN_VARCHAR : 0) |
+    write_byte(s, col->not_null | (col->primary << 1) | character_flags(col) |
                (col->smallint ? COLUMN_SMALLINT : 0) | default_flags(col) |
                (col->collation ? COLUMN_COLLATED : 0));
     if (col->collation) write_byte(s, col->collation);
@@ -7323,7 +7340,8 @@ static void write_column_def(snapshot_stream_t *s, const db_column_t *col, const
         write_byte(s, col->precision); write_byte(s, col->scale);
     } else if (db_zoneless(db_base_type(col->type)) == DB_TIME ||
                db_zoneless(db_base_type(col->type)) == DB_TIMESTAMP) write_byte(s, col->precision);
-    if (col->char_limit) write_u32(s, col->char_limit > 0 ? (size_t)col->char_limit : 0);
+    if (col->pg_type) write_byte(s, col->pg_type);
+    else if (col->char_limit) write_u32(s, col->char_limit > 0 ? (size_t)col->char_limit : 0);
     if (db_is_collection(col->type)) write_u32(s, (size_t)col->cardinality);
     if (col->domain) { write_name(s, col->domain); write_byte(s, col->domain_default); }
     if (db_sequence_default(col)) write_name(s, col->sequence);
@@ -7376,7 +7394,11 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
         col->precision = (unsigned char)read_byte(s);
         if (col->precision > 6) corrupt(s);
     }
-    if (flags & (COLUMN_CHAR | COLUMN_VARCHAR)) {
+    if ((flags & COLUMN_PG_TYPE) == COLUMN_PG_TYPE) {
+        col->fixed_char = 0;
+        col->pg_type = (unsigned char)read_byte(s);
+        if (type != DB_TEXT || !col->pg_type || col->pg_type >= DB_PG_TYPES) { corrupt(s); return; }
+    } else if (flags & (COLUMN_CHAR | COLUMN_VARCHAR)) {
         if (type != DB_TEXT && type != DB_BINARY) { corrupt(s); return; }
         limit = read_u32(s);
         if (limit > DB_INTEGER_MAX || (col->fixed_char && !limit)) { corrupt(s); return; }

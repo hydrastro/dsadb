@@ -399,6 +399,31 @@ static db_status_t coerce_at(db_stmt_t *stmt, db_program_t *program, size_t root
     return DB_OK;
 }
 
+/* An untyped string beside a value of a PostgreSQL type kept as text (a
+ * mark of db_small_pg): read as that type, as PostgreSQL's unknown
+ * literal is, so it compares as one (22P02 if it is none). json has no
+ * comparisons and stays as it is. */
+static db_status_t pg_literal(db_stmt_t *stmt, db_program_t *program, size_t root, int pg)
+{
+    db_instruction_t *ins;
+    char normal[DB_PG_TEXT], *kept;
+    size_t n;
+    db_status_t status;
+    if (!pg || pg == DB_PG_JSON || !untyped_at(program, root)) return DB_OK;
+    ins = (db_instruction_t *)ds_vec_at(&program->code, root);
+    status = db_pg_normal(stmt->db, pg, &ins->value.u.basic.text, ins->offset, normal, &n);
+    if (status != DB_OK) return status;
+    if (n != DB_NONE) {
+        kept = db_arena_copy(stmt, normal, n);
+        if (!kept) return db_alloc_error(stmt->db);
+        kept[n] = '\0';
+        ins->value.u.basic.text.data = kept;
+        ins->value.u.basic.text.size = n;
+    }
+    ins->index = DB_COERCED_LITERAL;
+    return DB_OK;
+}
+
 /* A CASE's operand i of n that is one of its results (THEN or ELSE). */
 static int case_result(db_op_t op, size_t i, size_t n)
 {
@@ -646,7 +671,17 @@ static db_status_t coerce_operands(db_stmt_t *stmt, db_program_t *program, const
     for (k = 0; k < n && anchor == DB_NULL; k++) {
         type = (int)stmt->stack[first + k].u.basic.integer;
         if (coercible(type) && !untyped_at(program, stmt->stack[first + k].u.basic.text.size)) anchor = type;
-        else if (type == DB_TEXT && !untyped_at(program, stmt->stack[first + k].u.basic.text.size)) return DB_OK;
+        else if (type == DB_TEXT && !untyped_at(program, stmt->stack[first + k].u.basic.text.size)) {
+            /* Strings beside a uuid or an address read as one. */
+            int pg;
+            pg = db_small_pg(stmt->stack[first + k].zone);
+            for (k = 0; pg && k < n; k++)
+                if ((int)stmt->stack[first + k].u.basic.integer == DB_TEXT) {
+                    status = pg_literal(stmt, program, stmt->stack[first + k].u.basic.text.size, pg);
+                    if (status != DB_OK) return status;
+                }
+            return DB_OK;
+        }
     }
     if (anchor == DB_NULL) return DB_OK;
     for (k = 0; k < n; k++)
@@ -668,7 +703,7 @@ int db_small_meet(int a, int b)
 {
     if (a == DB_SMALL_ANY) return b;
     if (b == DB_SMALL_ANY) return a;
-    return a == DB_SMALL_YES && b == DB_SMALL_YES ? DB_SMALL_YES : DB_SMALL_NO;
+    return a == b ? a : DB_SMALL_NO;
 }
 
 /* Aggregates of SMALLINTs that are SMALLINT, as PostgreSQL's. */
@@ -678,16 +713,33 @@ static int small_aggregate(db_aggregate_kind_t kind)
            kind == AGG_PERCENTILE_DISC || kind == AGG_MODE || kind == AGG_ARRAY_AGG;
 }
 
+/* A column's mark (DB_SMALL_*) for a result of the type: SMALLINT for an
+ * INTEGER column of it, a PostgreSQL type for a TEXT column of one. */
+static int column_small(const db_column_t *c, int result)
+{
+    if (!c || (int)c->type != result) return DB_SMALL_NO;
+    if (c->pg_type) return DB_SMALL_PG + c->pg_type;
+    return c->smallint ? DB_SMALL_YES : DB_SMALL_NO;
+}
+
+/* What a program's or a derived column's mark gives an operand: what it
+ * adapts to is not known here. */
+static int known_small(int small)
+{
+    return small == DB_SMALL_ANY ? DB_SMALL_NO : small;
+}
+
 /* Whether ins, whose operands are on the type stack from first, gives a
  * SMALLINT (DB_SMALL_*) of its INTEGER type result. PostgreSQL's int2
  * operators and functions keep SMALLINT; a column, cast, parameter,
  * subquery or function call of the type is one; aggregates and windows
  * that return their argument keep it; and CASE, COALESCE, GREATEST,
- * LEAST and ARRAY are SMALLINT when all their results are or adapt. */
+ * LEAST and ARRAY are SMALLINT when all their results are or adapt. A
+ * TEXT result of a PostgreSQL type (uuid, json, an address) is followed
+ * the same way, from its columns, casts and functions. */
 static int result_small(db_stmt_t *s, const db_instruction_t *ins, size_t first, size_t arity, int result)
 {
     const db_value_t *x;
-    const db_column_t *c;
     size_t k;
     int small;
     x = s->stack + first;
@@ -695,47 +747,59 @@ static int result_small(db_stmt_t *s, const db_instruction_t *ins, size_t first,
         return ins->value.type == DB_NULL || ins->index == DB_UNTYPED_LITERAL || ins->index == DB_COERCED_LITERAL ?
                DB_SMALL_ANY : DB_SMALL_NO;
     if (result == DB_NULL) return DB_SMALL_ANY;
-    if (result != DB_INTEGER && result != DB_ARRAY + DB_INTEGER) return DB_SMALL_NO;
+    if (result != DB_INTEGER && result != DB_ARRAY + DB_INTEGER && result != DB_TEXT && result != DB_ARRAY + DB_TEXT)
+        return DB_SMALL_NO;
     switch (ins->op) {
     case OP_COLUMN:
-        c = db_slot_column(s, ins->index);
-        return c && c->smallint && (int)c->type == result;
+        return column_small(db_slot_column(s, ins->index), result);
     case OP_CAST: case OP_TRY_CAST: case OP_JSON_VALUE:
+        if (ins->value.u.cast.pg_type) return DB_SMALL_PG + ins->value.u.cast.pg_type;
         return ins->value.u.cast.smallint != 0;
+    case OP_JSON_IN:
+        return result == DB_TEXT ? DB_SMALL_PG + DB_PG_JSON : DB_SMALL_NO;
+    case OP_UUID:
+        return result == DB_TEXT ? DB_SMALL_PG + DB_PG_UUID : DB_SMALL_NO;
+    case OP_CONTRIB:
+        return result == DB_TEXT ? db_contrib_small((int)ins->value.u.basic.integer, x, arity) : DB_SMALL_NO;
     case OP_PARAM:
         if (!s->function_count) return DB_SMALL_NO;
-        c = &s->function_types[ins->index];
-        return c->smallint && (int)c->type == result;
+        return column_small(&s->function_types[ins->index], result);
+    case OP_VARIABLE:
+        /* A routine's variable of the type. */
+        if (ins->value.u.variable.type != result) return DB_SMALL_NO;
+        if (ins->value.u.variable.pg_type) return DB_SMALL_PG + ins->value.u.variable.pg_type;
+        return ins->value.u.variable.smallint ? DB_SMALL_YES : DB_SMALL_NO;
     case OP_GROUP:
-        return ((db_group_key_t *)ds_vec_at(&s->groups, ins->index))->program->small == DB_SMALL_YES;
+        return known_small(((db_group_key_t *)ds_vec_at(&s->groups, ins->index))->program->small);
     case OP_SLOT: case OP_OUTPUT:
-        return ins->value.u.program->small == DB_SMALL_YES;
+        return known_small(ins->value.u.program->small);
     case OP_OUTER:
         return ((const db_outer_ref_t *)ds_vec_at(&s->outer_refs, ins->index))->small;
     case OP_SET_FIELD:
-        return s->compound && ins->index < s->compound->width &&
-               s->compound->smallints[ins->index] == DB_SMALL_YES;
+        return s->compound && ins->index < s->compound->width ? known_small(s->compound->smallints[ins->index]) :
+               DB_SMALL_NO;
     case OP_AGG: {
         const db_aggregate_t *a;
         a = (const db_aggregate_t *)ds_vec_at(&s->aggregates, ins->index);
-        return small_aggregate(a->kind) && a->argument && a->argument->small == DB_SMALL_YES;
+        return small_aggregate(a->kind) && a->argument ? known_small(a->argument->small) : DB_SMALL_NO;
     }
     case OP_WINDOW: {
         const db_window_t *w;
         w = ins->value.u.window;
-        if (!w || !w->arg_count || !w->args[0] || w->args[0]->small != DB_SMALL_YES) return DB_SMALL_NO;
+        if (!w || !w->arg_count || !w->args[0]) return DB_SMALL_NO;
+        small = known_small(w->args[0]->small);
+        if (small == DB_SMALL_NO) return DB_SMALL_NO;
         if (w->fn == WIN_LAG || w->fn == WIN_LEAD)
-            return w->arg_count < 3 || db_small_meet(DB_SMALL_YES, w->args[2]->small) == DB_SMALL_YES;
+            return w->arg_count < 3 || db_small_meet(small, w->args[2]->small) == small ? small : DB_SMALL_NO;
         return w->fn == WIN_FIRST_VALUE || w->fn == WIN_LAST_VALUE || w->fn == WIN_NTH_VALUE ||
-               w->fn == WIN_LOCF || (w->fn == WIN_AGGREGATE && small_aggregate(w->aggregate));
+               w->fn == WIN_LOCF || (w->fn == WIN_AGGREGATE && small_aggregate(w->aggregate)) ? small : DB_SMALL_NO;
     }
     case OP_SUBQUERY:
         if (ins->value.u.query->kind != SOURCE_SCALAR || ins->value.u.query->row_width) return DB_SMALL_NO;
-        c = (const db_column_t *)ds_vec_at(&ins->value.u.query->table->columns, ins->value.u.query->field);
-        return c->smallint && (int)c->type == result;
+        return column_small((const db_column_t *)ds_vec_at(&ins->value.u.query->table->columns,
+                                                           ins->value.u.query->field), result);
     case OP_CALL:
-        c = &ins->value.u.call->result;
-        return c->smallint && (int)c->type == result;
+        return column_small(&ins->value.u.call->result, result);
     case OP_NULLIF:
         /* The first operand's, a NULL's the other's. */
         return arity == 2 && x[0].zone == DB_SMALL_ANY ? x[1].zone : arity ? x[0].zone : DB_SMALL_NO;
@@ -743,8 +807,11 @@ static int result_small(db_stmt_t *s, const db_instruction_t *ins, size_t first,
         /* What it shifts: its count is any INTEGER, and a quoted string or
          * NULL shifted is an INTEGER, as PostgreSQL resolves it. */
         return arity && x[0].zone == DB_SMALL_YES;
-    case OP_NEG: case OP_POS: case OP_ABS: case OP_BITNOT: case OP_ELEMENT_AT: case OP_ELEMENT_OR_NULL:
+    case OP_NEG: case OP_POS: case OP_ABS: case OP_BITNOT:
         return arity ? x[0].zone : DB_SMALL_NO;
+    case OP_ELEMENT_AT: case OP_ELEMENT_OR_NULL:
+        /* An array's element is of the array's type. */
+        return arity && db_is_collection((int)x[0].u.basic.integer) ? x[0].zone : DB_SMALL_NO;
     case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_REM:
     case OP_MOD: case OP_BITAND: case OP_BITOR: case OP_BITXOR:
     case OP_COALESCE: case OP_GREATEST: case OP_LEAST: case OP_ARRAY:
@@ -832,13 +899,22 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
             top -= arity;
             status = coerce_operands(stmt, program, ins, top);
             if (status != DB_OK) return status;
+            if (ins->op == OP_CAST && arity == 1 && ins->value.type == DB_TEXT && !ins->value.u.cast.pg_type &&
+                ins->value.u.cast.char_limit <= 0 && !ins->value.u.cast.fixed_char && !ins->value.u.cast.bytea &&
+                stmt->stack[top].zone == DB_SMALL_PG + DB_PG_INET) {
+                /* An inet as text: with its mask, as PostgreSQL's text(inet). */
+                db_value_clear(&ins->value);
+                ins->op = OP_CONTRIB;
+                ins->value.u.basic.integer = CONTRIB_INET_TEXT;
+            }
             status = db_scalar_type(stmt, ins, &stmt->stack[top], &result);
             if (status != DB_OK) return status;
             /* pg_typeof names its argument's declared type, a NULL's too,
-             * SMALLINT's as well. */
+             * SMALLINT's and the PostgreSQL types' kept as text as well. */
             if (ins->op == OP_PG_TYPEOF) {
                 ins->value.u.basic.integer = stmt->stack[top].u.basic.integer;
-                ins->value.zone = (short)(stmt->stack[top].zone == DB_SMALL_YES ? DB_SMALL_RESULT : 0);
+                ins->value.zone = (short)(stmt->stack[top].zone == DB_SMALL_YES ? DB_SMALL_RESULT :
+                                          db_small_pg(stmt->stack[top].zone) ? stmt->stack[top].zone : 0);
             }
         } else if (ins->op == OP_LITERAL || ins->op == OP_CLOCK || ins->op == OP_ROW_START) result = ins->value.type;
         else if (ins->op == OP_SET_FIELD) result = stmt->compound->types[ins->index];
@@ -908,6 +984,14 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                 else if (!compare && a == DB_TEXT && untyped_at(program, left_root) &&
                          untyped_beside(stmt, ins->op, b, 0) != DB_NULL)
                     status = coerce_at(stmt, program, left_root, untyped_beside(stmt, ins->op, b, 0), &a);
+                if (status != DB_OK) return status;
+            }
+            if (ins->op >= OP_EQ && ins->op <= OP_NOT_DISTINCT && a == DB_TEXT && b == DB_TEXT) {
+                /* A quoted string compared with a uuid or an address. */
+                db_status_t status;
+                status = pg_literal(stmt, program, left_root, db_small_pg(stmt->stack[top + 1].zone));
+                if (status == DB_OK)
+                    status = pg_literal(stmt, program, right_root, db_small_pg(stmt->stack[top].zone));
                 if (status != DB_OK) return status;
             }
             if (ins->op == OP_IS_NULL || ins->op == OP_IS_NOT_NULL) result = DB_BOOLEAN;

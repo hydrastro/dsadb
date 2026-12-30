@@ -166,6 +166,7 @@ db_status_t db_domain_load(db_t *db, db_table_t *domain)
         value->char_limit = def->type.char_limit;
         value->fixed_char = def->type.fixed_char;
         value->smallint = def->type.smallint;
+        value->pg_type = def->type.pg_type;
         value->precision = def->type.precision;
         value->scale = def->type.scale;
         value->has_default = def->type.has_default;

@@ -46,6 +46,8 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {"inet", CONTRIB_INET_IN, 1, 1, DB_TEXT}, {"cidr", CONTRIB_CIDR_IN, 1, 1, DB_TEXT},
     {"macaddr", CONTRIB_MACADDR_IN, 1, 1, DB_TEXT}, {"macaddr8", CONTRIB_MACADDR8_IN, 1, 1, DB_TEXT},
     {"host", CONTRIB_INET_HOST, 1, 1, DB_TEXT}, {"abbrev", CONTRIB_INET_ABBREV, 1, 1, DB_TEXT},
+    /* An inet cast to text (db_check_program), its mask always; no name to call. */
+    {" inet text", CONTRIB_INET_TEXT, 1, 1, DB_TEXT},
     {"masklen", CONTRIB_INET_MASKLEN, 1, 1, DB_INTEGER}, {"family", CONTRIB_INET_FAMILY, 1, 1, DB_INTEGER},
     {"network", CONTRIB_INET_NETWORK, 1, 1, DB_TEXT}, {"broadcast", CONTRIB_INET_BROADCAST, 1, 1, DB_TEXT},
     {"netmask", CONTRIB_INET_NETMASK, 1, 1, DB_TEXT}, {"hostmask", CONTRIB_INET_HOSTMASK, 1, 1, DB_TEXT},
@@ -88,6 +90,30 @@ int db_contrib_volatile(int code)
     return code == CONTRIB_RANDOM_BYTES || code == CONTRIB_UUID_V1 || code == CONTRIB_UUID_V1MC ||
            code == CONTRIB_SET_LIMIT || code == CONTRIB_SHOW_LIMIT || code == CONTRIB_TRGM_MATCH ||
            code == CONTRIB_GEN_SALT;
+}
+
+int db_contrib_small(int code, const db_value_t *args, size_t count)
+{
+    int pg;
+    switch (code) {
+    case CONTRIB_UUID_V1: case CONTRIB_UUID_V1MC: case CONTRIB_UUID_V3: case CONTRIB_UUID_V5: case CONTRIB_UUID_NIL:
+    case CONTRIB_UUID_NS_DNS: case CONTRIB_UUID_NS_URL: case CONTRIB_UUID_NS_OID: case CONTRIB_UUID_NS_X500:
+    case BUILTIN_UUIDV7: case BUILTIN_UUID_IN:
+        pg = DB_PG_UUID;
+        break;
+    case CONTRIB_INET_IN: case CONTRIB_INET_BROADCAST: case CONTRIB_INET_NETMASK: case CONTRIB_INET_HOSTMASK:
+        pg = DB_PG_INET;
+        break;
+    case CONTRIB_INET_SET_MASKLEN:
+        /* set_masklen(cidr, n) is a cidr, of an inet an inet. */
+        pg = count && args[0].zone == DB_SMALL_PG + DB_PG_CIDR ? DB_PG_CIDR : DB_PG_INET;
+        break;
+    case CONTRIB_CIDR_IN: case CONTRIB_INET_NETWORK: case CONTRIB_INET_MERGE: pg = DB_PG_CIDR; break;
+    case CONTRIB_MACADDR_IN: pg = DB_PG_MACADDR; break;
+    case CONTRIB_MACADDR8_IN: pg = DB_PG_MACADDR8; break;
+    default: return DB_SMALL_NO;
+    }
+    return DB_SMALL_PG + pg;
 }
 
 /* The result's type; arguments of other types fail (42883). */

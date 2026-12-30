@@ -135,6 +135,35 @@ inside the engine, but the type stays with them:
   made by `CREATE TABLE AS` and a view's column take it, and the server
   describes such a result column as `int2`.
 
+### uuid, json and network address columns
+
+PostgreSQL's `uuid`, `json`, `inet`, `cidr`, `macaddr` and `macaddr8`
+are columns of their own types, whose values are text inside the
+engine, in the form PostgreSQL's output writes:
+
+- INSERT, UPDATE, COPY, defaults and parameters read each value as the
+  type's input does and store its normal form: a uuid in lower case
+  with its hyphens (`{A0EEBC99-...}` and `a0eebc999c0b...` are read
+  too), an address as PostgreSQL writes it (`10.0.0.1` for a /32,
+  `10.0.0.0/8` for the cidr `10/8`, `08:00:2b:01:02:03` for
+  `0800.2b01.0203`). A json value is kept as written, once it reads as
+  a document. A value that is none fails with 22P02 (`invalid input
+  syntax for type uuid: "..."`, `invalid cidr value: "..."` for bits
+  past a cidr's mask), as PostgreSQL's input does.
+- A quoted string compared with such a value (`=`, `<`, `IN`,
+  `BETWEEN`, `COALESCE`, ...) reads as the type, so `u =
+  'A0EEBC99-9C0B-...'` finds the row, through keys and indexes too.
+- `pg_typeof`, `format_type`, `information_schema.columns` (`data_type`
+  and `udt_name`) and `\d` name the types; casts, arrays (`uuid[]`),
+  `gen_random_uuid()`, `network()`, `broadcast()`, function parameters,
+  PL/pgSQL variables, views and `CREATE TABLE AS` keep them. An `inet`
+  cast to text keeps its mask (`1.2.3.4/32`), as PostgreSQL's
+  `text(inet)`.
+- The server describes them with PostgreSQL's types (`uuid`, `json`,
+  `inet`, `cidr`, `macaddr`, `macaddr8` and their arrays), so drivers
+  read UUID, document and address objects, and it sends and reads
+  their binary forms.
+
 `SUBSTRING(text FROM start FOR count)` uses one-based character positions.
 Omit FOR to take the suffix or omit FROM to take the prefix. Positions before
 one consume part of the requested count. A negative count reports DB_RANGE.
@@ -3720,12 +3749,13 @@ CREATE TABLE accounts (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), name VARCH
 INSERT INTO accounts (name) VALUES ('ada'), ('grace');   -- each row its own id
 ```
 
-`UUID` is PostgreSQL's type name for VARCHAR(36). `DEFAULT
-GEN_RANDOM_UUID()` (or `UUID()`, `UUID_GENERATE_V4()`) on any character
-column of 36 or more gives each row a version 4 UUID of its own, whether
-the INSERT leaves the column out, writes DEFAULT, or comes through
-INSERT ... SELECT, MERGE or an upsert; ADD COLUMN gives every existing
-row its own. information_schema shows the default as
+`UUID` is PostgreSQL's uuid ([uuid, json and network address
+columns](#uuid-json-and-network-address-columns)). `DEFAULT
+GEN_RANDOM_UUID()` (or `UUID()`, `UUID_GENERATE_V4()`) on a uuid column
+or a character column of 36 or more gives each row a version 4 UUID of
+its own, whether the INSERT leaves the column out, writes DEFAULT, or
+comes through INSERT ... SELECT, MERGE or an upsert; ADD COLUMN gives
+every existing row its own. information_schema shows the default as
 `GEN_RANDOM_UUID()`.
 
 ## Collations

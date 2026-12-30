@@ -1822,6 +1822,8 @@ db_status_t db_call_prepare(db_stmt_t *s)
         expr->index = i;
         expr->value.u.variable.type = (int)r.types[i].type;
         expr->value.u.variable.scale = r.types[i].scale;
+        expr->value.u.variable.smallint = (unsigned char)r.types[i].smallint;
+        expr->value.u.variable.pg_type = r.types[i].pg_type;
         status = db_program_new(s, expr, &program, 0, 0);
         if (status != DB_OK) break;
         memset(&projection, 0, sizeof(projection));

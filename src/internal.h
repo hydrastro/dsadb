@@ -301,9 +301,11 @@ typedef struct db_value {
          * style: SQL Server's CONVERT style plus one (0 for none). */
         struct {
             unsigned char precision, scale, smallint, fixed_char, bytea, style;
+            unsigned char pg_type;        /* A PostgreSQL type's (DB_PG_*), its elements' for an array. */
             long char_limit, cardinality;
         } cast;
-        struct { int type; unsigned char scale; } variable; /* OP_VARIABLE: the declared type. */
+        /* OP_VARIABLE: the declared type, SMALLINT's or a PostgreSQL type's (DB_PG_*) too. */
+        struct { int type; unsigned char scale, smallint, pg_type; } variable;
         struct db_window_def *window_def; /* Parsed OVER clause. */
         struct db_window *window;         /* Bound window call (OP_WINDOW). */
         struct db_program *program;       /* Phase-one input (OP_SLOT). */
@@ -321,6 +323,10 @@ typedef struct db_column {
     int fixed_char;
     int smallint;
     unsigned char precision, scale;
+    /* A TEXT column of a PostgreSQL type (DB_PG_*), 0 for none: its input
+     * checks and writes each value (db_pg_normal), and the catalogs and
+     * the server name the type. */
+    unsigned char pg_type;
     db_value_t default_value;
     int has_default, clock_default;
     int not_null;
@@ -346,6 +352,34 @@ typedef struct db_column {
      * domain, db_enum_labels). Not owned. */
     const char *labels;
 } db_column_t;
+
+/* PostgreSQL types kept as TEXT, in their normal form: uuid's lower case
+ * hexadecimal with hyphens, json's text as given, the network and MAC
+ * addresses as PostgreSQL writes them (inet.c). */
+enum { DB_PG_NONE, DB_PG_UUID, DB_PG_JSON, DB_PG_INET, DB_PG_CIDR, DB_PG_MACADDR, DB_PG_MACADDR8, DB_PG_TYPES };
+/* The longest normal form: an IPv6 address with its mask. */
+#define DB_PG_TEXT 64
+/* Checks text as the type's input does (22P02, at offset) and writes its
+ * normal form to out, *size its bytes; when the text is its own normal
+ * form (json's always is), out is left and *size is DB_NONE. */
+db_status_t db_pg_normal(db_t *db, int pg_type, const db_text_t *in, size_t offset, char out[DB_PG_TEXT],
+                         size_t *size);
+/* The type's name, as pg_typeof writes it. */
+const char *db_pg_type_name(int pg_type);
+/* Whether text is one JSON value as PostgreSQL's json input reads it:
+ * RFC 8259's grammar in valid UTF-8, any four hexadecimal digits after
+ * \u, nesting as deep as memory allows (1, 0 if not, -1 out of memory;
+ * jsonb_sql.c). */
+int db_json_valid(db_t *db, const char *text, size_t n);
+/* A normal form's binary form for the server (PostgreSQL's send), its
+ * bytes or 0 for none (json's is its text); and back (receive), the
+ * normal form's bytes or 0 for bad input. */
+size_t db_pg_send(int pg_type, const db_text_t *in, unsigned char out[20]);
+size_t db_pg_receive(int pg_type, const unsigned char *in, size_t n, char out[DB_PG_TEXT]);
+/* A uuid's 16 bytes from any of PostgreSQL's input forms (1, else 0),
+ * and its normal form (36 characters and a NUL). */
+int db_uuid_read(const db_text_t *text, unsigned char *b);
+void db_uuid_write(const unsigned char *b, char *out);
 
 /* Enumerated types (CREATE TYPE ... AS ENUM): a label read from a column of
  * the type carries its position in zone (DB_ENUM_TAG | position), so
@@ -1211,10 +1245,15 @@ typedef struct db_expr {
 #define DB_SMALL_RESULT 0x7a11
 /* What db_check_program knows of an INTEGER (or INTEGER array) result:
  * not SMALLINT, SMALLINT, or a NULL or a quoted literal, which takes the
- * type it meets, as PostgreSQL's unknown literals do. */
+ * type it meets, as PostgreSQL's unknown literals do. A TEXT (or TEXT
+ * array) result of a PostgreSQL type (DB_PG_*) is DB_SMALL_PG + the type
+ * the same way. */
 enum { DB_SMALL_NO, DB_SMALL_YES, DB_SMALL_ANY };
-/* Two operands' common answer: SMALLINT when one is and the other is or
- * adapts. */
+#define DB_SMALL_PG 16
+/* The PostgreSQL type of such a mark, 0 for none. */
+#define db_small_pg(small) ((small) > DB_SMALL_PG && (small) < DB_SMALL_PG + DB_PG_TYPES ? (small) - DB_SMALL_PG : 0)
+/* Two operands' common answer: SMALLINT (or a PostgreSQL type) when one
+ * is and the other is or adapts. */
 int db_small_meet(int a, int b);
 #define db_variadic_op(op) ((op) == OP_FORMAT || (op) == OP_CONCAT || (op) == OP_CONCAT_WS || \
                             (op) == OP_JSONB_BUILD_OBJECT || (op) == OP_JSONB_BUILD_ARRAY)
@@ -1929,7 +1968,7 @@ typedef struct db_outer_ref {
     char *qualifier;
     size_t offset;
     int type;
-    int small;                     /* Its type is SMALLINT (db_correlate_types). */
+    int small;                     /* SMALLINT or a PostgreSQL type: DB_SMALL_* (db_correlate_types). */
     int period_part;               /* A period's start or end, as in db_expr_t. */
     db_value_t value;              /* Owned copy of the current outer value. */
 } db_outer_ref_t;
@@ -4283,6 +4322,10 @@ int db_contrib_function(const char *name, size_t args);
 int db_contrib_named(const char *name);
 int db_contrib_volatile(int code);
 db_status_t db_contrib_type(db_t *db, int code, const db_value_t *args, size_t count, size_t offset, int *out);
+/* The mark (DB_SMALL_PG + DB_PG_*) of a function's TEXT result of a
+ * PostgreSQL type, from its arguments on the type stack; DB_SMALL_NO for
+ * text. */
+int db_contrib_small(int code, const db_value_t *args, size_t count);
 db_status_t db_contrib_call(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 /* builtins.c: PostgreSQL's built-in functions beside contrib.c's, OP_CONTRIB
  * codes from BUILTIN_FIRST (to_regclass, clock_timestamp, convert_from,
@@ -4699,6 +4742,9 @@ char *db_matview_text(db_t *db, const char *key);
 db_status_t db_info_append(db_t *db, struct db_table *view, const db_value_t *values);
 db_status_t db_info_default(db_t *db, const db_column_t *col, db_value_t *out, char *buffer, char **owned);
 long db_pg_type_oid(const db_column_t *c, long *typmod);
+/* information_schema's udt_name: the name in pg_type of a column's type,
+ * a domain's base type's. */
+const char *db_pg_udt_name(const db_column_t *c);
 extern const size_t db_case_lower_runs, db_case_upper_runs;
 int db_unicode_category(unsigned long cp);
 /* Intervals (src/interval.c): u.num holds months or seconds with six places. */

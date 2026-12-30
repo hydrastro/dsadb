@@ -2374,6 +2374,112 @@ def integer_input(dsadb):
     case(db, "INSERT INTO z (i) VALUES ('0x80000000')", "out of range")
     db.close()
 
+def text_kept_types(dsadb):
+    """uuid, json, inet, cidr, macaddr and macaddr8 columns hold their
+    text as PostgreSQL's input reads and its output writes it: a value
+    that is none fails (22P02) on INSERT and UPDATE, pg_typeof, the
+    catalogs and CREATE TABLE AS name the types, a quoted string compared
+    with such a column reads as the type (keyed lookups too), and an inet
+    cast to text keeps its mask."""
+    db = dsadb.connect()
+    q = db.execute
+    q("CREATE TABLE pt (id integer PRIMARY KEY, u uuid, j json, i inet, c cidr, m macaddr, m8 macaddr8)")
+    q("INSERT INTO pt VALUES (1, 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', '{\"a\": 1,  \"b\": [1, 2]}', "
+      "'192.168.1.5/24', '10.1.0.0/16', '08-00-2B-01-02-03', '08:00:2b:01:02:03:04:05'), "
+      "(2, '{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12}', '[1, \"x\"]', '::ffff:1.2.3.4', '2001:db8::/32', "
+      "'0800.2b01.0204', '0800-2b01-0204'), (3, 'a0eebc999c0b4ef8bb6d6bb9bd380a13', '\"s\"', '10.0.0.1/32', "
+      "'192.168/16', '08002b:010205', '08002b0102030406')")
+    case(db, "SELECT id, u, j, i, c, m, m8 FROM pt ORDER BY id", [
+        (1, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", '{"a": 1,  "b": [1, 2]}', "192.168.1.5/24", "10.1.0.0/16",
+         "08:00:2b:01:02:03", "08:00:2b:01:02:03:04:05"),
+        (2, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12", '[1, "x"]', "::ffff:1.2.3.4", "2001:db8::/32",
+         "08:00:2b:01:02:04", "08:00:2b:ff:fe:01:02:04"),
+        (3, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a13", '"s"', "10.0.0.1", "192.168.0.0/16", "08:00:2b:01:02:05",
+         "08:00:2b:01:02:03:04:06")])
+    case(db, "SELECT pg_typeof(u), pg_typeof(j), pg_typeof(i), pg_typeof(c), pg_typeof(m), pg_typeof(m8) "
+             "FROM pt WHERE id = 1", [("uuid", "json", "inet", "cidr", "macaddr", "macaddr8")])
+    case(db, "SELECT column_name, data_type, udt_name, character_maximum_length FROM information_schema.columns "
+             "WHERE table_name = 'pt' ORDER BY ordinal_position",
+         [("id", "integer", "int4", None), ("u", "uuid", "uuid", None), ("j", "json", "json", None),
+          ("i", "inet", "inet", None), ("c", "cidr", "cidr", None), ("m", "macaddr", "macaddr", None),
+          ("m8", "macaddr8", "macaddr8", None)])
+    case(db, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'pt'::regclass "
+             "AND attnum > 0 ORDER BY attnum",
+         [("integer",), ("uuid",), ("json",), ("inet",), ("cidr",), ("macaddr",), ("macaddr8",)])
+    for sql, want in (
+            ("INSERT INTO pt (id, u) VALUES (4, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1')",
+             'invalid input syntax for type uuid: "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1"'),
+            ("INSERT INTO pt (id, u) VALUES (4, ' a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
+             'invalid input syntax for type uuid'),
+            ("INSERT INTO pt (id, j) VALUES (4, '{\"a\": }')", "invalid input syntax for type json"),
+            ("INSERT INTO pt (id, i) VALUES (4, '300.1.1.1')", 'invalid input syntax for type inet: "300.1.1.1"'),
+            ("INSERT INTO pt (id, i) VALUES (4, ' 1.2.3.4')", 'invalid input syntax for type inet: " 1.2.3.4"'),
+            ("INSERT INTO pt (id, c) VALUES (4, '10.1.0.1/16')", 'invalid cidr value: "10.1.0.1/16"'),
+            ("INSERT INTO pt (id, m) VALUES (4, '0800:2b01:0203')",
+             'invalid input syntax for type macaddr: "0800:2b01:0203"'),
+            ("INSERT INTO pt (id, m8) VALUES (4, '08:00:2b-01:02:03:04:05')",
+             'invalid input syntax for type macaddr8: "08:00:2b-01:02:03:04:05"'),
+            ("UPDATE pt SET u = 'bad' WHERE id = 1", 'invalid input syntax for type uuid: "bad"'),
+            ("SELECT id FROM pt WHERE u = 'nope'", 'invalid input syntax for type uuid: "nope"'),
+            ("SELECT '{bad}'::inet[]", 'invalid input syntax for type inet: "bad"'),
+            ("SELECT ' 1.2.3.4'::inet", 'invalid input syntax for type inet: " 1.2.3.4"'),
+            ("SELECT '08:00:2b:01:02:03:04'::macaddr8", "invalid input syntax for type macaddr8")):
+        case(db, sql, want)
+    q("UPDATE pt SET u = 'B0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', m = ' 8:0:2b:1:2:7 ' WHERE id = 3")
+    case(db, "SELECT u, m FROM pt WHERE id = 3", [("b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "08:00:2b:01:02:07")])
+    case(db, "SELECT id FROM pt WHERE u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'", [(1,)])
+    case(db, "SELECT id FROM pt WHERE u IN ('{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A12}', "
+             "'b0eebc999c0b4ef8bb6d6bb9bd380a11') ORDER BY id", [(2,), (3,)])
+    case(db, "SELECT id FROM pt WHERE u > 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' ORDER BY id", [(2,), (3,)])
+    case(db, "SELECT id FROM pt WHERE i = '::FFFF:1.2.3.4' OR c = '192.168/16' OR m = '0800.2b01.0203' "
+             "ORDER BY id", [(1,), (2,), (3,)])
+    case(db, "SELECT id, i::text, CAST(i AS varchar), host(i), c::text FROM pt ORDER BY id",
+         [(1, "192.168.1.5/24", "192.168.1.5/24", "192.168.1.5", "10.1.0.0/16"),
+          (2, "::ffff:1.2.3.4/128", "::ffff:1.2.3.4/128", "::ffff:1.2.3.4", "2001:db8::/32"),
+          (3, "10.0.0.1/32", "10.0.0.1/32", "10.0.0.1", "192.168.0.0/16")])
+    case(db, "SELECT pg_typeof(COALESCE(u, 'C0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')), pg_typeof(u::text), "
+             "pg_typeof(ARRAY[u]), pg_typeof(CASE WHEN id = 1 THEN i END) FROM pt WHERE id = 1",
+         [("uuid", "text", "uuid[]", "inet")])
+    q("CREATE TABLE pt2 AS SELECT u, j, c FROM pt WHERE id = 1")
+    case(db, "SELECT column_name, data_type, udt_name FROM information_schema.columns WHERE table_name = 'pt2' "
+             "ORDER BY ordinal_position", [("u", "uuid", "uuid"), ("j", "json", "json"), ("c", "cidr", "cidr")])
+    case(db, "INSERT INTO pt2 (u) VALUES ('bad')", 'invalid input syntax for type uuid: "bad"')
+    q("CREATE VIEW pv AS SELECT id, u, i FROM pt")
+    case(db, "SELECT pg_typeof(u), pg_typeof(i) FROM pv WHERE id = 1", [("uuid", "inet")])
+    case(db, "SELECT '{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11,a0eebc999c0b4ef8bb6d6bb9bd380a12}'::uuid[], "
+             "pg_typeof('{}'::uuid[]), '{1.2.3.4/32,::1}'::inet[], '{08-00-2b-01-02-03}'::macaddr[], "
+             "pg_typeof('{}'::json[])",
+         [(["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12"], "uuid[]",
+           ["1.2.3.4", "::1"], ["08:00:2b:01:02:03"], "json[]")])
+    q("CREATE TABLE pa (us uuid[], ns inet[])")
+    q("INSERT INTO pa VALUES ('{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11,NULL}', '{1.2.3.4/32,::1}')")
+    case(db, "INSERT INTO pa VALUES ('{bad}', NULL)", 'invalid input syntax for type uuid: "bad"')
+    case(db, "SELECT us, ns, pg_typeof(us), pg_typeof(us[1]) FROM pa",
+         [(["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", None], ["1.2.3.4", "::1"], "uuid[]", "uuid")])
+    case(db, "SELECT column_name, data_type, udt_name FROM information_schema.columns WHERE table_name = 'pa' "
+             "ORDER BY ordinal_position", [("us", "ARRAY", "_uuid"), ("ns", "ARRAY", "_inet")])
+    case(db, "SELECT pg_typeof(gen_random_uuid()), pg_typeof(network('10.1.2.3/8')), "
+             "pg_typeof(set_masklen('10.1.0.0/16'::cidr, 8)), pg_typeof(set_masklen('10.1.2.3/16'::inet, 8)), "
+             "pg_typeof(broadcast('10.1.2.3/8')), pg_typeof(host('10.1.2.3/8'))",
+         [("uuid", "cidr", "cidr", "inet", "inet", "text")])
+    case(db, "SELECT '1.2.3.4'::inet::text, '1.2.3.4'::inet, '08:00:2b:01:02:03'::macaddr8, "
+             "' 08:00:2b:01:02:03 '::macaddr, '0800.2b01.0203.0405'::macaddr8",
+         [("1.2.3.4/32", "1.2.3.4", "08:00:2b:ff:fe:01:02:03", "08:00:2b:01:02:03", "08:00:2b:01:02:03:04:05")])
+    q("CREATE TABLE pk (u uuid PRIMARY KEY, n integer)")
+    q("INSERT INTO pk VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1), ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12', 2)")
+    case(db, "SELECT n FROM pk WHERE u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'", [(1,)])
+    case(db, "SELECT n FROM pk WHERE u >= 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A12'", [(2,)])
+    q("INSERT INTO pk VALUES ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', 3) ON CONFLICT (u) DO UPDATE SET n = 4")
+    q("DELETE FROM pk WHERE u = '{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A12}'")
+    case(db, "SELECT u, n FROM pk", [("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", 4)])
+    q("CREATE FUNCTION fu(x uuid) RETURNS text LANGUAGE sql AS $$ SELECT pg_typeof(x)::text || ':' || x::text $$")
+    case(db, "SELECT fu('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')", [("uuid:a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",)])
+    q("CREATE FUNCTION fp() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v uuid; i inet; BEGIN "
+      "v := 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'; i := '1.2.3.4/32'; "
+      "RETURN pg_typeof(v)::text || ' ' || v::text || ' ' || i::text; END $$")
+    case(db, "SELECT fp()", [("uuid a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 1.2.3.4/32",)])
+    db.close()
+
 def statement_trigger_events(dsadb):
     """A statement trigger for several events fires once for each event a
     MERGE's clauses or an upsert can cause, in PostgreSQL 17's order
@@ -3359,6 +3465,7 @@ def main():
         smallint_types(dsadb)
         numeric_statistics(dsadb)
         integer_input(dsadb)
+        text_kept_types(dsadb)
         type_names(dsadb)
         recursive_reads(dsadb)
         computed_defaults(dsadb, work)

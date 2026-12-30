@@ -385,8 +385,13 @@ refuses (22P02). `host`, `masklen`, `family`, `network`, `broadcast`,
 `netmask`, `hostmask`, `set_masklen`, `abbrev`, `inet_same_family` and
 `inet_merge` take such text, and between two texts `<<`, `<<=`, `>>`,
 `>>=` and `&&` test containment as PostgreSQL's do (between integers
-`<<` and `>>` stay shifts). Text written without a cast is kept as
-written, and addresses compare and sort as text.
+`<<` and `>>` stay shifts). Columns of the types, as `uuid` and `json`
+ones, check and write what is stored in them, and a quoted string
+compared with one reads as the type ([uuid, json and network address
+columns](sql.md#uuid-json-and-network-address-columns)). Addresses
+sort as their text, where PostgreSQL sorts by family, network and
+mask, and `inet || text` takes the address as written, without the
+`/32` PostgreSQL's `text(inet)` adds there.
 
 More of PostgreSQL's built-in functions give what PostgreSQL's give,
 their errors and SQLSTATEs too (`src/builtins.c`):

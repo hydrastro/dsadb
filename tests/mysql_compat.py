@@ -58,7 +58,7 @@ def types_and_defaults(dsadb):
                       "ORDER BY ordinal_position")
     expected = {
         "a": "timestamp without time zone", "b": "timestamp without time zone", "c": "text", "d": "text",
-        "e": "text", "f": "binary large object", "g": "text", "h": "smallint", "i": "bigint", "j": "text",
+        "e": "text", "f": "binary large object", "g": "json", "h": "smallint", "i": "bigint", "j": "text",
         "k": "decimal", "l": "smallint", "m": "bigint", "n": "bigint", "o": "integer",
         "p": "double precision", "q": "double precision", "r": "integer", "s": "character", "t": "bigint",
         "u": "integer", "v": "character varying", "w": "binary large object", "x": "integer",

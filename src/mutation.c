@@ -46,7 +46,8 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
                          const db_value_t *source, db_value_t *target)
 {
     size_t bytes, length, padding, excess, i;
-    char *data;
+    char *data, normal[DB_PG_TEXT];
+    db_value_t written;
     if (source->type == DB_INTEGER && column->type == DB_INTEGER && !column->smallint) {
         /* The common case, as the general path below takes it. */
         *target = *source;
@@ -177,6 +178,18 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
         return DB_OK;
     }
     if (source->type != DB_TEXT) { *target = *source; return DB_OK; }
+    if (column->pg_type) {
+        /* A PostgreSQL type's value: checked, and in its normal form. */
+        db_status_t status;
+        status = db_pg_normal(db, column->pg_type, &source->u.basic.text, 0, normal, &bytes);
+        if (status != DB_OK) return status;
+        if (bytes != DB_NONE) {
+            written = *source;
+            written.u.basic.text.data = normal;
+            written.u.basic.text.size = bytes;
+            source = &written;
+        }
+    }
     bytes = source->u.basic.text.size;
     padding = 0;
     if (column->char_limit) {

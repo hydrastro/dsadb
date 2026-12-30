@@ -119,8 +119,6 @@ static int parse(const db_text_t *text, int cidr, inet_t *out)
     int parts;
     s = text->data;
     n = text->size;
-    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
-    while (n && (*s == ' ' || *s == '\t')) { s++; n--; }
     memset(out, 0, sizeof(*out));
     parts = 4;
     if (memchr(s, ':', n)) {
@@ -284,43 +282,104 @@ db_status_t db_inet_compare_op(db_t *db, int which, const db_value_t *a, const d
     return DB_OK;
 }
 
-/* MAC addresses: six (or eight) bytes in any of PostgreSQL's input forms
- * (xx:xx:..., xx-xx-..., xxxx.xxxx.xxxx, xxxxxx:xxxxxx, xxxxxxxxxxxx). */
-static int parse_mac(const db_text_t *text, unsigned char *out, size_t *count)
+static int space_char(int c)
 {
-    size_t i, nibbles, n;
-    int d;
-    nibbles = 0;
-    n = text->size;
-    while (n && text->data[n - 1] == ' ') n--;
-    for (i = 0; i < n; i++) {
-        char c;
-        c = text->data[i];
-        if (c == ':' || c == '-' || c == '.') continue;
-        d = digit_value((unsigned char)c);
-        if (d < 0 || nibbles >= 16) return 0;
-        if (nibbles % 2 == 0) out[nibbles / 2] = (unsigned char)(d << 4);
-        else out[nibbles / 2] |= (unsigned char)d;
-        nibbles++;
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+/* One byte of a macaddr: spaces, then one or two hexadecimal digits (a
+ * plus sign may take the first's place). */
+static int mac_field(const db_text_t *text, size_t *at, unsigned char *out)
+{
+    size_t i, start;
+    int d, v, digits;
+    i = *at;
+    while (i < text->size && space_char((unsigned char)text->data[i])) i++;
+    start = i;
+    if (i < text->size && text->data[i] == '+') i++;
+    v = digits = 0;
+    while (i < text->size && i - start < 2 && (d = digit_value((unsigned char)text->data[i])) >= 0) {
+        v = v * 16 + d;
+        digits++;
+        i++;
     }
-    if (nibbles != 12 && nibbles != 16) return 0;
-    *count = nibbles / 2;
+    if (!digits) return 0;
+    *out = (unsigned char)v;
+    *at = i;
     return 1;
 }
 
-/* CAST(x AS inet), AS cidr, AS macaddr, AS macaddr8: the text checked and
- * written as PostgreSQL writes it. */
-db_status_t db_inet_cast(db_stmt_t *s, int kind, const db_value_t *in, size_t offset, db_value_t *out)
+/* A macaddr in one of PostgreSQL's seven forms: xx:xx:xx:xx:xx:xx,
+ * xx-xx-..., xxxxxx:xxxxxx, xxxxxx-xxxxxx, xxxx.xxxx.xxxx,
+ * xxxx-xxxx-xxxx and xxxxxxxxxxxx, spaces before a byte or at the end. */
+static int parse_mac6(const db_text_t *text, unsigned char out[6])
 {
-    char text[64];
-    db_value_clear(out);
-    if (in->type == DB_NULL) return DB_OK;
-    if (in->type != DB_TEXT) return db_fail_state(s->db, "42846", DB_TYPE, offset, "cannot cast to a network address");
+    /* Each form's separator after its bytes 1 to 5, 0 for none. */
+    static const char forms[7][6] = {
+        {':', ':', ':', ':', ':', 0}, {'-', '-', '-', '-', '-', 0}, {0, 0, ':', 0, 0, 0},
+        {0, 0, '-', 0, 0, 0}, {0, '.', 0, '.', 0, 0}, {0, '-', 0, '-', 0, 0}, {0, 0, 0, 0, 0, 0}
+    };
+    size_t f, k, at;
+    for (f = 0; f < 7; f++) {
+        at = 0;
+        for (k = 0; k < 6; k++) {
+            if (!mac_field(text, &at, &out[k])) break;
+            if (k < 5 && forms[f][k]) {
+                if (at >= text->size || text->data[at] != forms[f][k]) break;
+                at++;
+            }
+        }
+        if (k < 6) continue;
+        while (at < text->size && space_char((unsigned char)text->data[at])) at++;
+        if (at == text->size) return 1;
+    }
+    return 0;
+}
+
+/* A macaddr8: spaces, then six or eight bytes of two digits each, with
+ * one separator (:, - or .) used throughout between any of them and
+ * maybe after the last, then spaces. */
+static int parse_mac8(const db_text_t *text, unsigned char out[8], size_t *count)
+{
+    size_t i, n;
+    int high, low, separator;
+    i = n = 0;
+    separator = 0;
+    while (i < text->size && space_char((unsigned char)text->data[i])) i++;
+    while (i < text->size && !space_char((unsigned char)text->data[i])) {
+        if (n == 8 || i + 1 >= text->size) return 0;
+        high = digit_value((unsigned char)text->data[i]);
+        low = digit_value((unsigned char)text->data[i + 1]);
+        if (high < 0 || low < 0) return 0;
+        out[n++] = (unsigned char)(high * 16 + low);
+        i += 2;
+        if (i < text->size && (text->data[i] == ':' || text->data[i] == '-' || text->data[i] == '.')) {
+            if (separator && text->data[i] != separator) return 0;
+            separator = text->data[i++];
+        }
+    }
+    while (i < text->size && space_char((unsigned char)text->data[i])) i++;
+    if (i != text->size || (n != 6 && n != 8)) return 0;
+    *count = n;
+    return 1;
+}
+
+/* MAC addresses: a macaddr's six bytes, or a macaddr8's six or eight. */
+static int parse_mac(const db_text_t *text, int eight, unsigned char *out, size_t *count)
+{
+    if (eight) return parse_mac8(text, out, count);
+    *count = 6;
+    return parse_mac6(text, out);
+}
+
+/* An address's normal form (a DB_INET_* kind): 1, 0 for bad input, -1
+ * for a cidr with bits past its mask. */
+static int address_normal(int kind, const db_text_t *in, char out[DB_PG_TEXT])
+{
     if (kind == DB_INET_MACADDR || kind == DB_INET_MACADDR8) {
         unsigned char b[8];
         size_t count, i, n;
-        if (!parse_mac(&in->u.basic.text, b, &count) || (kind == DB_INET_MACADDR && count != 6))
-            return invalid(s->db, kind == DB_INET_MACADDR ? "macaddr" : "macaddr8", &in->u.basic.text, offset);
+        if (!parse_mac(in, kind == DB_INET_MACADDR8, b, &count)) return 0;
         if (kind == DB_INET_MACADDR8 && count == 6) {
             /* A 6-byte address as an EUI-64: FF:FE in its middle. */
             memmove(b + 5, b + 3, 3);
@@ -328,23 +387,185 @@ db_status_t db_inet_cast(db_stmt_t *s, int kind, const db_value_t *in, size_t of
             b[4] = 0xFE;
             count = 8;
         }
-        for (i = n = 0; i < count; i++) n += (size_t)sprintf(text + n, i ? ":%02x" : "%02x", b[i]);
-        return text_out(s, text, out);
-    }
-    {
+        for (i = n = 0; i < count; i++) n += (size_t)sprintf(out + n, i ? ":%02x" : "%02x", b[i]);
+        return 1;
+    } else {
         inet_t x;
         int r;
-        r = parse(&in->u.basic.text, kind == DB_INET_CIDR, &x);
-        if (r < 0) {
-            char message[160];
-            sprintf(message, "invalid cidr value: \"%.*s\"",
-                    (int)(in->u.basic.text.size <= 80 ? in->u.basic.text.size : 80), in->u.basic.text.data);
-            return db_fail_state(s->db, "22P02", DB_TYPE, offset, message);
-        }
-        if (!r) return invalid(s->db, kind == DB_INET_CIDR ? "cidr" : "inet", &in->u.basic.text, offset);
-        format(&x, kind == DB_INET_CIDR || !full_bits(&x), text);
-        return text_out(s, text, out);
+        r = parse(in, kind == DB_INET_CIDR, &x);
+        if (r == 1) format(&x, kind == DB_INET_CIDR || !full_bits(&x), out);
+        return r;
     }
+}
+
+static db_status_t address_error(db_t *db, int kind, int r, const db_text_t *in, size_t offset)
+{
+    static const char *const names[] = {"inet", "cidr", "macaddr", "macaddr8"};
+    if (r < 0) {
+        char message[160];
+        sprintf(message, "invalid cidr value: \"%.*s\"", (int)(in->size <= 80 ? in->size : 80), in->data);
+        return db_fail_state(db, "22P02", DB_TYPE, offset, message);
+    }
+    return invalid(db, names[kind - DB_INET_INET], in, offset);
+}
+
+/* CAST(x AS inet), AS cidr, AS macaddr, AS macaddr8: the text checked and
+ * written as PostgreSQL writes it. */
+db_status_t db_inet_cast(db_stmt_t *s, int kind, const db_value_t *in, size_t offset, db_value_t *out)
+{
+    char text[DB_PG_TEXT];
+    int r;
+    db_value_clear(out);
+    if (in->type == DB_NULL) return DB_OK;
+    if (in->type != DB_TEXT) return db_fail_state(s->db, "42846", DB_TYPE, offset, "cannot cast to a network address");
+    r = address_normal(kind, &in->u.basic.text, text);
+    if (r != 1) return address_error(s->db, kind, r, &in->u.basic.text, offset);
+    return text_out(s, text, out);
+}
+
+const char *db_pg_type_name(int pg_type)
+{
+    static const char *const names[DB_PG_TYPES] = {"text", "uuid", "json", "inet", "cidr", "macaddr", "macaddr8"};
+    return pg_type > 0 && pg_type < DB_PG_TYPES ? names[pg_type] : names[0];
+}
+
+/* Whether n characters are lower case hexadecimal digits. */
+static int lower_hex(const char *p, size_t n)
+{
+    size_t i;
+    unsigned c;
+    for (i = 0; i < n; i++) {
+        c = (unsigned char)p[i];
+        if (c - '0' > 9u && c - 'a' > 5u) return 0;
+    }
+    return 1;
+}
+
+db_status_t db_pg_normal(db_t *db, int pg_type, const db_text_t *in, size_t offset, char out[DB_PG_TEXT],
+                         size_t *size)
+{
+    *size = DB_NONE;
+    if (pg_type == DB_PG_UUID) {
+        unsigned char b[16];
+        char message[120];
+        const char *d;
+        d = in->data;
+        if (in->size == 36 && d[8] == '-' && d[13] == '-' && d[18] == '-' && d[23] == '-' && lower_hex(d, 8) &&
+            lower_hex(d + 9, 4) && lower_hex(d + 14, 4) && lower_hex(d + 19, 4) && lower_hex(d + 24, 12))
+            return DB_OK;          /* Already in its normal form, as most are: kept. */
+        if (db_uuid_read(in, b)) {
+            db_uuid_write(b, out);
+            *size = 36;
+            return DB_OK;
+        }
+        sprintf(message, "invalid input syntax for type uuid: \"%.*s\"", (int)(in->size < 60 ? in->size : 60),
+                in->data);
+        return db_fail_state(db, "22P02", DB_TYPE, offset, message);
+    }
+    if (pg_type == DB_PG_JSON) {
+        /* Its text, once it reads as JSON. */
+        int valid;
+        valid = db_json_valid(db, in->data, in->size);
+        if (valid < 0) return db_alloc_error(db);
+        return valid ? DB_OK : db_fail_state(db, "22P02", DB_TYPE, offset, "invalid input syntax for type json");
+    }
+    if (pg_type >= DB_PG_INET && pg_type <= DB_PG_MACADDR8) {
+        int kind, r;
+        kind = DB_INET_INET + (pg_type - DB_PG_INET);
+        r = address_normal(kind, in, out);
+        if (r != 1) return address_error(db, kind, r, in, offset);
+        *size = strlen(out);
+        return DB_OK;
+    }
+    return db_fail(db, DB_ERROR, offset, "unknown PostgreSQL type");
+}
+
+/* PostgreSQL's send and receive: uuid's sixteen bytes; inet's and cidr's
+ * family (2 for IPv4, 3 for IPv6), mask length, cidr flag, address size
+ * and address; a MAC address's six or eight bytes. */
+size_t db_pg_send(int pg_type, const db_text_t *in, unsigned char out[20])
+{
+    if (pg_type == DB_PG_UUID) return db_uuid_read(in, out) ? 16 : 0;
+    if (pg_type == DB_PG_INET || pg_type == DB_PG_CIDR) {
+        inet_t x;
+        size_t n;
+        if (parse(in, 0, &x) != 1) return 0;
+        n = x.family == 4 ? 4 : 16;
+        out[0] = (unsigned char)(x.family == 4 ? 2 : 3);
+        out[1] = (unsigned char)x.bits;
+        out[2] = (unsigned char)(pg_type == DB_PG_CIDR);
+        out[3] = (unsigned char)n;
+        memcpy(out + 4, x.a, n);
+        return 4 + n;
+    }
+    if (pg_type == DB_PG_MACADDR || pg_type == DB_PG_MACADDR8) {
+        size_t count;
+        if (!parse_mac(in, pg_type == DB_PG_MACADDR8, out, &count) || count != (pg_type == DB_PG_MACADDR ? 6u : 8u))
+            return 0;
+        return count;
+    }
+    return 0;
+}
+
+/* A type kept as text by its PostgreSQL oid, 0 for another. */
+static int oid_type(unsigned long oid)
+{
+    switch (oid) {
+    case 2950: return DB_PG_UUID;
+    case 869: return DB_PG_INET;
+    case 650: return DB_PG_CIDR;
+    case 829: return DB_PG_MACADDR;
+    case 774: return DB_PG_MACADDR8;
+    default: return 0;
+    }
+}
+
+size_t db_pg_binary(unsigned long oid, const char *text, size_t size, unsigned char out[20])
+{
+    db_text_t t;
+    t.data = text;
+    t.size = size;
+    return oid_type(oid) ? db_pg_send(oid_type(oid), &t, out) : 0;
+}
+
+size_t db_pg_binary_text(unsigned long oid, const unsigned char *data, size_t size, char out[64])
+{
+    char written[DB_PG_TEXT];
+    size_t n;
+    n = oid_type(oid) ? db_pg_receive(oid_type(oid), data, size, written) : 0;
+    if (n) memcpy(out, written, n);
+    return n;
+}
+
+size_t db_pg_receive(int pg_type, const unsigned char *in, size_t n, char out[DB_PG_TEXT])
+{
+    size_t i, k;
+    if (pg_type == DB_PG_UUID) {
+        if (n != 16) return 0;
+        db_uuid_write(in, out);
+        return 36;
+    }
+    if (pg_type == DB_PG_INET || pg_type == DB_PG_CIDR) {
+        inet_t x;
+        int bit;
+        if (n < 4 || (in[0] != 2 && in[0] != 3) || in[3] != (in[0] == 2 ? 4 : 16) || n != 4u + in[3] ||
+            in[1] > (in[0] == 2 ? 32 : 128))
+            return 0;
+        memset(&x, 0, sizeof(x));
+        x.family = in[0] == 2 ? 4 : 6;
+        x.bits = in[1];
+        memcpy(x.a, in + 4, in[3]);
+        if (pg_type == DB_PG_CIDR)
+            for (bit = x.bits; bit < (x.family == 4 ? 32 : 128); bit++)
+                if (x.a[bit / 8] & (0x80 >> (bit % 8))) return 0;
+        format(&x, pg_type == DB_PG_CIDR || !full_bits(&x), out);
+        return strlen(out);
+    }
+    if ((pg_type == DB_PG_MACADDR && n == 6) || (pg_type == DB_PG_MACADDR8 && n == 8)) {
+        for (i = k = 0; i < n; i++) k += (size_t)sprintf(out + k, i ? ":%02x" : "%02x", in[i]);
+        return k;
+    }
+    return 0;
 }
 
 /* host, masklen, family, network, broadcast, netmask, hostmask,
