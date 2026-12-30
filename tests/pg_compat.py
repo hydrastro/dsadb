@@ -3265,6 +3265,24 @@ def json_populate(dsadb):
     db.close()
 
 
+def group_keys(dsadb):
+    """GROUP BY a unique key under a WHERE that rejects the last rows (a
+    group for each row it keeps, none of a rejected one), as PostgreSQL 17
+    groups them."""
+    db = dsadb.connect()
+    case(db, "CREATE TABLE gk (id int PRIMARY KEY, b int)", [])
+    case(db, "INSERT INTO gk VALUES (1, NULL), (2, 5), (3, 6)", [])
+    case(db, "SELECT id, count(*) FROM gk WHERE b IS NULL GROUP BY id", [(1, 1)])
+    case(db, "SELECT id, count(*) FROM gk WHERE b = 5 GROUP BY id", [(2, 1)])
+    case(db, "SELECT id FROM gk WHERE b < 6 GROUP BY id", [(2,)])
+    case(db, "SELECT id, max(b) FROM gk WHERE b IS NULL GROUP BY id", [(1, None)])
+    case(db, "INSERT INTO gk SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE i END FROM generate_series(4, 300) AS g (i)",
+         [])
+    case(db, "SELECT id, count(*) FROM gk WHERE b IS NULL AND id > 290 GROUP BY id", [(294, 1)])
+    case(db, "SELECT count(*), sum(id) FROM (SELECT id FROM gk WHERE b IS NULL GROUP BY id) AS s", [(43, 6322)])
+    db.close()
+
+
 def special_datetimes(dsadb):
     """PostgreSQL's special date and time input: epoch, allballs, and now,
     today, tomorrow and yesterday from the clock in the session's zone."""
@@ -4957,6 +4975,7 @@ def main():
         operators(dsadb)
         json_records(dsadb)
         json_populate(dsadb)
+        group_keys(dsadb)
         special_datetimes(dsadb)
         custom_settings(dsadb)
         trigger_names(dsadb, cli, work)

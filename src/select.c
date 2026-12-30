@@ -3216,8 +3216,13 @@ static db_status_t fold_input_group(db_stmt_t *s, db_group_cursor_t *g)
     db_group_key_t *keys;
     db_status_t status;
     if (!g->pending) {
+        /* A read that finds no row may still point at the last row it
+         * read and rejected: no group of it. */
         status = source_next(s, &g->pending);
-        if (status != DB_ROW) return status;
+        if (status != DB_ROW) {
+            g->pending = NULL;
+            return status;
+        }
     }
     id = s->left_id;
     keys = (db_group_key_t *)ds_vec_data(&s->groups);
@@ -3235,7 +3240,10 @@ static db_status_t fold_input_group(db_stmt_t *s, db_group_cursor_t *g)
         if (s->group_input == DB_GROUP_SINGLE_ROW) break;
         status = source_next(s, &g->pending);
         if (status == DB_DONE) { g->pending = NULL; break; }
-        if (status != DB_ROW) return status;
+        if (status != DB_ROW) {
+            g->pending = NULL;
+            return status;
+        }
     } while (s->left_id == id);
     return DB_OK;
 }
