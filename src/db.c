@@ -12296,7 +12296,11 @@ static db_status_t execute_delta(db_stmt_t *stmt, const db_temporal_t *clock)
     stmt->delta_running = 1;
     status = db_execute_at(stmt, clock);
     stmt->delta_running = 0;
-    while (status == DB_OK && (status = fetch_batch(stmt, &batch)) == DB_ROW) status = db_buffer_batch(stmt, batch);
+    /* A query's rows are kept here; a change's RETURNING rows are kept as
+     * it makes them, and reading them while adding to them would never
+     * end. */
+    if (!stmt->returning)
+        while (status == DB_OK && (status = fetch_batch(stmt, &batch)) == DB_ROW) status = db_buffer_batch(stmt, batch);
     if (status == DB_DONE) status = DB_OK;
     /* A data-modifying WITH query nothing read runs now, as PostgreSQL
      * runs each once. */

@@ -673,7 +673,8 @@ def replica_identity(dsadb, cli, work):
 
 def changing_with(dsadb):
     """WITH x AS (INSERT | UPDATE | DELETE ... RETURNING ...): each runs
-    once, read or not, with the statement that holds it."""
+    once, read or not, with the statement that holds it, a change that
+    reads it returning its own rows once."""
     db = dsadb.connect()
     case(db, "CREATE TABLE jobs (id INTEGER PRIMARY KEY, state TEXT, n INTEGER)", [])
     case(db, "CREATE TABLE done (id INTEGER PRIMARY KEY, state TEXT, n INTEGER)", [])
@@ -703,6 +704,17 @@ def changing_with(dsadb):
     case(db, "ROLLBACK", [])
     case(db, "SELECT count(*) FROM jobs", [(1,)])
     case(db, "SELECT * FROM (WITH d AS (DELETE FROM jobs RETURNING *) SELECT * FROM d) AS s", "outermost")
+    # A change that reads one and returns rows itself: each row once.
+    case(db, "INSERT INTO jobs VALUES (2, 'new', 2), (3, 'new', 3)", [])
+    case(db, "WITH moved AS (DELETE FROM jobs WHERE id = 2 RETURNING *) INSERT INTO done SELECT * FROM moved "
+             "RETURNING id, state", [(2, "new")])
+    case(db, "WITH u AS (UPDATE jobs SET n = n + 1 WHERE id = 3 RETURNING id) UPDATE done SET n = 7 FROM u "
+             "WHERE done.id = 2 RETURNING done.id, done.n", [(2, 7)])
+    case(db, "WITH i AS (INSERT INTO jobs SELECT g, 'bulk', g FROM generate_series(10, 2009) AS s (g) RETURNING id) "
+             "INSERT INTO done SELECT id, 'copied', 0 FROM i RETURNING id", [(g,) for g in range(10, 2010)])
+    case(db, "WITH d AS (DELETE FROM jobs WHERE state = 'bulk' RETURNING id) DELETE FROM done USING d "
+             "WHERE done.id = d.id AND d.id < 13 RETURNING done.id", [(10,), (11,), (12,)])
+    case(db, "SELECT count(*), count(*) FILTER (WHERE state = 'copied') FROM done", [(1998, 1997)])
     db.close()
 
 
