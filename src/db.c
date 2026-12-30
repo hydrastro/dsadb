@@ -7828,11 +7828,10 @@ static db_status_t written_changes(db_stmt_t *stmt)
             const char *owner_key;
             owner_key = user;
             owner = (db_table_t **)ds_rh_map_get(&db->catalog, &owner_key);
-            sprintf(message, "cannot drop type %.63s because other objects depend on it",
-                    db_bare_name((*found)->name));
+            /* Names as PostgreSQL gives them: outside public, with the schema. */
+            sprintf(message, "cannot drop type %.63s because other objects depend on it", (*found)->name);
             sprintf(detail, "column %.63s of %s %.63s depends on type %.63s", column,
-                    owner && db_is_composite(*owner) ? "composite type" : "table", db_bare_name(user),
-                    db_bare_name((*found)->name));
+                    owner && db_is_composite(*owner) ? "composite type" : "table", user, (*found)->name);
             if (record != &entry) ds_vec_pop(&db->journal, NULL);
             return db_fail_detail(db, "2BP01", DB_CONSTRAINT, 0, message, detail);
         } else if (found && (*found)->sequence && (stmt->kind == ST_DROP || stmt->kind == ST_RENAME_TABLE) &&

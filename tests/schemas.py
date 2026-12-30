@@ -465,7 +465,8 @@ def rules(folder):
     db.execute("CREATE DOMAIN keyed.code AS INTEGER")
     db.execute("CREATE TABLE coded (c keyed.code)")
     # A column of another schema still has the domain: nothing is dropped.
-    expect_error(db, "DROP SCHEMA keyed CASCADE", "CONSTRAINT", "2BP01", "domain keyed.code is used by")
+    expect_error(db, "DROP SCHEMA keyed CASCADE", "CONSTRAINT", "2BP01",
+                 "cannot drop type keyed.code because other objects depend on it")
     assert db.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'keyed'") == [(2,)]
     assert db.execute("SELECT COUNT(*) FROM information_schema.referential_constraints") == [(2,)]
     db.execute("DROP TABLE coded")
