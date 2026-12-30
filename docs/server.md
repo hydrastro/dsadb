@@ -755,7 +755,9 @@ the namespace `pg_temp_<n>`, which unqualified names search first and
 `pg_temp.name` names; two connections each have their own `t`, beside a
 permanent `t` they hide, and the tables (with their sequences) go when
 their connection does. Before, the server's connections shared one
-namespace and kept them.
+namespace and kept them. A function made as `pg_temp.f` is the
+connection's too, called as `pg_temp.f(...)`, as PostgreSQL calls its
+temporary functions.
 
 ## Cassandra's drivers (`--cql-port`)
 

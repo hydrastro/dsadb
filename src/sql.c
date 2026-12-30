@@ -1486,8 +1486,13 @@ static int schema_reference(parser_t *p, db_expr_t *expr)
     if (p->token == TK_LPAREN) {
         char *key;
         if (n > 3) { parse_fail(p, DB_SYNTAX, "a function name has at most three parts"); return 1; }
-        if (!known_schema(p, n == 3 ? parts[0] : NULL, parts[n - 2], &bare)) return 1;
-        key = bare ? parts[n - 1] : schema_key(p, parts[n - 2], strlen(parts[n - 2]), parts[n - 1]);
+        if (n == 2 && !strcmp(parts[0], "pg_temp")) {
+            /* A temporary function, which PostgreSQL calls by pg_temp's
+             * name only: the session's own. */
+            key = temp_key(p, parts[1]);
+            bare = 0;
+        } else if (!known_schema(p, n == 3 ? parts[0] : NULL, parts[n - 2], &bare)) return 1;
+        else key = bare ? parts[n - 1] : schema_key(p, parts[n - 2], strlen(parts[n - 2]), parts[n - 1]);
         if (!key) return 1;
         expr->name = key;
         expr->qualifier = NULL;

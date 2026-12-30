@@ -22,17 +22,28 @@ int db_can_assign_type(int source, int target)
            (db_is_interval(source) && target == DB_INTERVAL);
 }
 
+/* PostgreSQL's assignment casts that narrow a datetime: a timestamp into
+ * a DATE or TIME column (its date or time of day, in the session's zone
+ * when it has one), and a timestamp with a time zone into a TIME WITH
+ * TIME ZONE column. */
+static int narrows_datetime(int source, int target)
+{
+    return db_zoneless(source) == DB_TIMESTAMP && db_is_temporal(source) &&
+           (target == DB_DATE || target == DB_TIME || (target == DB_TIME_TZ && source == DB_TIMESTAMP_TZ));
+}
+
 /* Store assignment (INSERT, UPDATE, SET, RETURN) also takes a document
  * into a string column, as its text, and a string into a JSONB column, as
  * the document it reads as: PostgreSQL's assignment casts between jsonb
  * and its json and text, json columns being strings here. A string and a
- * record go into each other's columns likewise (record_in, record_out).
+ * record go into each other's columns likewise (record_in, record_out),
+ * and a timestamp into a DATE or TIME column (narrows_datetime).
  * Comparisons and calls do not. */
 int db_can_store_type(int source, int target)
 {
     return db_can_assign_type(source, target) || (source == DB_JSONB && target == DB_TEXT) ||
            (source == DB_TEXT && target == DB_JSONB) || (source == DB_TEXT && target == DB_RECORD) ||
-           (source == DB_RECORD && target == DB_TEXT);
+           (source == DB_RECORD && target == DB_TEXT) || narrows_datetime(source, target);
 }
 
 /* Comparable or unifiable types: assignable one way or the other, and not
@@ -66,7 +77,8 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
     if (db_is_numeric(source->type) && db_is_numeric(column->type) &&
         (db_is_wide(source->type) || db_is_wide(column->type) || source->type != column->type))
         return db_numeric_assign(db,column,source,target);
-    if (db_is_temporal(source->type) && db_can_assign_type(source->type,column->type)) {
+    if (db_is_temporal(source->type) &&
+        (db_can_assign_type(source->type, column->type) || narrows_datetime(source->type, column->type))) {
         db_value_t moved;
         db_status_t status;
         moved = *source;
@@ -74,11 +86,21 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
             /* A local datetime is read in the session's time zone. */
             status = db_zone_from_local(db, source, db_session_minutes_for(db, source), 0, &moved);
             if (status != DB_OK) return status;
+        } else if (!db_has_zone(column->type) && source->type == DB_TIME_TZ &&
+                   db->settings[DB_SETTING_TIMESTAMPTZ_MODEL]) {
+            moved = db_zone_local(source);  /* PostgreSQL's timetz_time: the time as written. */
         } else if (!db_has_zone(column->type) && db_has_zone(source->type)) {
             /* An instant becomes the session's local datetime. */
             status = db_zone_shift(db, source, db_session_minutes_at(db, source), 0, &moved);
             if (status != DB_OK) return status;
             moved = db_zone_local(&moved);
+        } else if (column->type == DB_TIME_TZ && source->type == DB_TIMESTAMP_TZ)
+            moved = db_zone_reading(db, source);    /* PostgreSQL's: the session's time and offset. */
+        if (db_infinite(&moved) && db_zoneless(column->type) == DB_TIME) {
+            /* Infinity has no time of day: NULL, as PostgreSQL's cast. */
+            db_value_t none;
+            db_value_clear(&none);
+            return db_copy_cell(db, column, &none, target);
         }
         *target = db_temporal_part(column->type,moved.u.temporal);
         if (db_has_zone(column->type)) target->zone = moved.zone;

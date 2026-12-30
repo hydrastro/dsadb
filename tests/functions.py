@@ -338,7 +338,11 @@ def fixed_cases(engine, counter):
     error("CREATE FUNCTION bad(a INTEGER) RETURNS DATE RETURN a", -5)
     error("CREATE FUNCTION bad(a INTEGER) RETURNS TEXT RETURN UPPER(a)", -5)
     error("CREATE FUNCTION bad(a TEXT) RETURNS BOOLEAN RETURN a AND TRUE", -5)
-    error("CREATE FUNCTION bad(a INTEGER) RETURNS DATE RETURN TIMESTAMP '2020-01-01 00:00:00'", -5)
+    error("CREATE FUNCTION bad(a INTEGER) RETURNS TIME RETURN DATE '2020-01-01'", -5)
+    # A timestamp is stored in a DATE as PostgreSQL's assignment cast does.
+    ok("CREATE FUNCTION day_of(a INTEGER) RETURNS DATE RETURN TIMESTAMP '2020-01-01 10:00:00' + a * INTERVAL '1' DAY",
+       [])
+    ok("SELECT day_of(2)", [("2020-01-03",)])
     error("CREATE FUNCTION bad(a INTEGER) RETURNS INTEGER RETURN SUM(a)", -5, "aggregate")
     error("CREATE FUNCTION bad(a INTEGER) RETURNS INTEGER RETURN RANK() OVER ()", -5)
     error("CREATE FUNCTION bad(a INTEGER) RETURNS INTEGER RETURN ?", -5)

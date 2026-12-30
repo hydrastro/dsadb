@@ -2330,10 +2330,13 @@ bad_boolean:
             status = DB_OK;
             if (db_has_zone(target) && !db_has_zone(args->type))
                 status = db_zone_from_local(db, args, db_session_minutes_for(db, args), ins->offset, &moved);
+            else if (!db_has_zone(target) && args->type == DB_TIME_TZ && db->settings[DB_SETTING_TIMESTAMPTZ_MODEL])
+                moved = db_zone_local(args);        /* PostgreSQL's timetz_time: the time as written. */
             else if (!db_has_zone(target) && db_has_zone(args->type)) {
                 status = db_zone_shift(db, args, db_session_minutes_at(db, args), ins->offset, &moved);
                 moved = db_zone_local(&moved);
-            }
+            } else if (target == DB_TIME_TZ && args->type == DB_TIMESTAMP_TZ)
+                moved = db_zone_reading(db, args);  /* PostgreSQL's: the session's time and offset. */
             if (status != DB_OK) return status;
             if (db_infinite(&moved) && db_zoneless(target) == DB_TIME) {
                 /* Infinity has no time of day: NULL, as in PostgreSQL. */

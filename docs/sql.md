@@ -347,7 +347,12 @@ expressions use UTC. On NixOS, run the event-duration report with
 - Add an INTEGER day count to a DATE, subtract days, or subtract two dates
   to obtain an INTEGER day count. Adding a DATE and a TIME makes a TIMESTAMP.
   DATE compares with TIMESTAMP at midnight, including in hash joins and
-  named joins. A DATE can also be stored in a TIMESTAMP column.
+  named joins. A DATE can also be stored in a TIMESTAMP column, and a
+  TIMESTAMP in a DATE or TIME column, as PostgreSQL's assignment casts
+  store it: its date or its time of day, in the session's zone when it
+  has one (`INSERT INTO t (day) VALUES (now())` stores today), NULL for
+  the time of an infinite one. A TIMESTAMP WITH TIME ZONE goes into a
+  TIME WITH TIME ZONE column too.
 - `EXTRACT(field FROM value)` supports YEAR, QUARTER, MONTH, DAY, DOY, WEEK,
   ISOYEAR, ISODOW, DOW, DECADE, CENTURY, MILLENNIUM, HOUR, MINUTE, SECOND,
   MILLISECONDS, MICROSECOND, EPOCH, JULIAN and the TIMEZONE fields, named
@@ -4516,6 +4521,10 @@ a whole hour), EXTRACTed (`TIMEZONE`, `TIMEZONE_HOUR` and
 and moved by months and whole days in the session's zone, a day being 23
 or 25 hours across its daylight saving change. A day-time interval keeps
 hours below 24 here, so `INTERVAL '24' HOUR` moves by a calendar day.
+Cast or stored as a `TIME WITH TIME ZONE` it is the session's time of
+day and displacement, and a `TIME WITH TIME ZONE` cast to a `TIME` keeps
+the time as written, as in PostgreSQL; `standard` reads both through the
+session's zone, as SQL does.
 
 `at_time_zone` chooses what `AT TIME ZONE` means. `standard` (the
 library's default) is SQL's: the same instant shown in the zone, with a

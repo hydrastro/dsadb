@@ -3869,6 +3869,56 @@ def infinite_datetimes(dsadb, work=None):
     db.close()
 
 
+def datetime_assignments(dsadb):
+    """PostgreSQL's assignment casts that narrow a datetime: a timestamp
+    stored into a DATE or TIME column (its date or time of day, in the
+    session's zone when it has one, now() into a date), a timestamptz into
+    a TIME WITH TIME ZONE column (the session's time and offset), and the
+    time of an infinite one NULL; a time with a zone cast to a time keeps
+    the time as written. Temporary functions are called by pg_temp's
+    name."""
+    db = dsadb.connect()
+    for sql in ("SET timestamptz_model = postgresql", "SET at_time_zone = postgresql",
+                "SET interval_model = postgresql"):
+        run(db, sql)
+    case(db, "SET TIME ZONE 'Asia/Tokyo'", [])
+    case(db, "CREATE TEMPORARY TABLE da (id int, d date, t time, tz timetz, ts timestamp)", [])
+    case(db, "INSERT INTO da (id, d, t, ts) VALUES (1, TIMESTAMP '2020-01-02 10:30:15.5', TIMESTAMP '2020-01-02 "
+             "10:30:15.5', TIMESTAMP '2020-01-02 10:30:15.5')", [])
+    case(db, "INSERT INTO da (id, d, t, tz) VALUES (2, TIMESTAMPTZ '2020-01-02 23:30:00+00', TIMESTAMPTZ "
+             "'2020-01-02 23:30:00+00', TIMESTAMPTZ '2020-01-02 23:30:00+00')", [])
+    case(db, "SELECT id, CAST(d AS TEXT), CAST(t AS TEXT), CAST(tz AS TEXT) FROM da ORDER BY id",
+         [(1, "2020-01-02", "10:30:15.5", None), (2, "2020-01-03", "08:30:00", "08:30:00+09")])
+    case(db, "UPDATE da SET d = ts + INTERVAL '14 hours', t = ts + INTERVAL '1 hour' WHERE id = 1", [])
+    case(db, "INSERT INTO da (id, d) VALUES (3, now()), (4, CURRENT_TIMESTAMP), (5, LOCALTIMESTAMP)", [])
+    case(db, "INSERT INTO da (id, t, d) VALUES (6, 'infinity'::timestamp, '-infinity'::timestamptz)", [])
+    case(db, "INSERT INTO da (id, d) SELECT 7, ts FROM da WHERE id = 1", [])
+    case(db, "SELECT id, CAST(d AS TEXT), CAST(t AS TEXT) FROM da WHERE id IN (1, 6, 7) ORDER BY id",
+         [(1, "2020-01-03", "11:30:15.5"), (6, "-infinity", None), (7, "2020-01-02", None)])
+    case(db, "SELECT count(*) FROM da WHERE id IN (3, 4, 5) AND d = CURRENT_DATE", [(3,)])
+    case(db, "CREATE TEMPORARY TABLE dp (t time(0), d date NOT NULL)", [])
+    case(db, "INSERT INTO dp VALUES (TIMESTAMP '2020-01-01 10:00:00.6', TIMESTAMP '2020-01-01 23:59:59.9')", [])
+    case(db, "SELECT CAST(t AS TEXT), CAST(d AS TEXT) FROM dp", [("10:00:01", "2020-01-01")])
+    case(db, "SELECT CAST(CAST(TIMESTAMPTZ '2020-01-02 23:30:00+00' AS TIMETZ) AS TEXT), CAST(CAST(TIMETZ "
+             "'10:00+02' AS TIME) AS TEXT)", [("08:30:00+09", "10:00:00")])
+    case(db, "DO $$ DECLARE d date; BEGIN d := TIMESTAMP '2020-05-05 12:00'; INSERT INTO da (id, d) VALUES (8, d); "
+             "END $$", [])
+    case(db, "SELECT CAST(d AS TEXT) FROM da WHERE id = 8", [("2020-05-05",)])
+    case(db, "CREATE FUNCTION pg_temp.day_of() RETURNS date LANGUAGE plpgsql AS $$ BEGIN RETURN TIMESTAMP "
+             "'2021-06-07 08:00'; END $$", [])
+    case(db, "SELECT CAST(pg_temp.day_of() AS TEXT)", [("2021-06-07",)])
+    case(db, "DROP FUNCTION pg_temp.day_of()", [])
+    for sql in ("INSERT INTO da (id, tz) VALUES (9, TIMESTAMP '2020-01-01 10:00')",
+                "INSERT INTO da (id, t) VALUES (9, DATE '2020-01-01')",
+                "INSERT INTO dp (d) VALUES ('infinity'::timestamp - INTERVAL '1 day'), (TIME '10:00')"):
+        try:
+            db.execute(sql)
+            raise AssertionError(sql)
+        except dsadb.Error as e:
+            check(e.sqlstate, "42804", sql)
+    db.close()
+
+
 def special_datetimes(dsadb):
     """PostgreSQL's special date and time input: epoch, allballs, and now,
     today, tomorrow and yesterday from the clock in the session's zone."""
@@ -5569,6 +5619,7 @@ def main():
         json_records(dsadb)
         json_populate(dsadb)
         group_keys(dsadb)
+        datetime_assignments(dsadb)
         special_datetimes(dsadb)
         infinite_datetimes(dsadb, work)
         custom_settings(dsadb)
