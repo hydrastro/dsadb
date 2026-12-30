@@ -404,10 +404,12 @@ def rules(folder):
     assert db.execute("SELECT CAST(7 AS app.small)") == [(7,)]
     expect_error(db, "SELECT CAST(70 AS app.small)", "CONSTRAINT", "23514", "small_check")
     expect_error(db, "SELECT CAST(7 AS nowhere.small)", "NOT_FOUND", "3F000")
-    expect_error(db, "SELECT CAST(7 AS app.t)", "NOT_FOUND", "42704", "unknown domain")
+    # A table's row type, as PostgreSQL's (pg_compat.py's composite_routines).
+    expect_error(db, "SELECT CAST(7 AS app.t)", "TYPE", "42846", "cannot cast type integer to app.t")
+    expect_error(db, "SELECT CAST(7 AS app.nosuch)", "NOT_FOUND", "42704", 'type "app.nosuch" does not exist')
     db.execute("CREATE TABLE app.typed (x app.small)")
     expect_error(db, "INSERT INTO app.typed VALUES (99)", "CONSTRAINT", "23514")
-    checks += 13
+    checks += 14
 
     # Columns and stars with their schema: s.t.c, catalog.s.t.c, s.t.*.
     assert db.execute("SELECT app.t.a, dsadb.app.t.a, t.a FROM app.t ORDER BY 1") == \

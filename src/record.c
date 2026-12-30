@@ -406,6 +406,13 @@ size_t db_record_pg_text(const db_text_t *view, char *out, size_t room)
 
 /* ---- assignment and casts --------------------------------------------- */
 
+/* A row type's name as PostgreSQL writes it: with its schema outside
+ * public (a temporary table's without). */
+static const char *type_name(const char *key)
+{
+    return strncmp(key, "pg_temp_", 8) ? key : db_bare_name(key);
+}
+
 const db_column_t *db_field_next(const db_table_t *shape, size_t *at)
 {
     const db_column_t *c;
@@ -465,7 +472,7 @@ static db_status_t coerce(db_t *db, db_stmt_t *arena, const db_table_t *shape, c
     count = db_record_count(source);
     if (count != width) {
         char message[120];
-        sprintf(message, "cannot cast type record to %.63s", db_bare_name(name));
+        sprintf(message, "cannot cast type record to %.80s", type_name(name));
         return db_fail_detail(db, "42846", DB_TYPE, 0, message,
                               count > width ? "Input has too many columns." : "Input has too few columns.");
     }
@@ -598,7 +605,7 @@ db_status_t db_record_cast(db_stmt_t *s, const db_instruction_t *ins, const db_v
     else {
         char message[120];
         sprintf(message, "cannot cast type %.20s to %.63s", db_pg_type_text((int)source->type),
-                db_bare_name(type->name));
+                type_name(type->name));
         status = db_fail_state(s->db, "42846", DB_TYPE, ins->offset, message);
     }
     if (status != DB_OK && !s->db->error.offset) s->db->error.offset = ins->offset;

@@ -10396,7 +10396,13 @@ static db_table_t *domain_type(parser_t *p, db_column_t *column)
     key = name;
     found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
     if (!found || !db_is_domain(*found)) {
-        if (qualified) { *p = look; parse_fail(p, DB_NOT_FOUND, "unknown domain"); }
+        if (qualified) {
+            /* PostgreSQL's error: the type as named. */
+            char message[160];
+            *p = look;
+            sprintf(message, "type \"%.120s\" does not exist", name);
+            p->status = db_fail_state(p->stmt->db, "42704", DB_NOT_FOUND, p->start, message);
+        }
         return NULL;
     }
     *p = look;
