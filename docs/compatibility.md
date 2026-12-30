@@ -305,7 +305,10 @@ PostgreSQL writes it, and the reads (`->`, `->>`, `#>`, `#>>`,
 `json_strip_nulls`, `json_each[_text]`, `json_array_elements[_text]`,
 `json_object_keys`) work on a json value's text as written (see [json
 results](sql-json.md#json-results)), a FROM item's name in `to_json(t)`
-or `json_agg(t)` its rows as objects; its json type as a string:
+or `json_agg(t)` its rows as objects, and `json[b]_populate_record`,
+`json[b]_populate_recordset` and `json[b]_to_record[set]` read each
+member as PostgreSQL reads it into a field of its type; its json type
+as a string:
 `CAST(x AS json)`, `x::json` and `json
 '...'` check a string as JSON and keep it as written (22P02 otherwise)
 and give a document's text, a document stored into a json or text column

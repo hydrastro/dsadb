@@ -1204,9 +1204,19 @@ typedef enum db_op {
      * as a string: value.zone 1 when the one operand of to_json,
      * row_to_json, array_to_json or to_jsonb is json, else bit k of
      * value.u.basic.integer for operand k (db_check_program sets them). */
-    OP_TO_JSON, OP_ROW_TO_JSON, OP_JSON_BUILD_OBJECT, OP_JSON_BUILD_ARRAY, OP_JSON_OBJECT_ARRAYS, OP_JSON_PAIR
+    OP_TO_JSON, OP_ROW_TO_JSON, OP_JSON_BUILD_OBJECT, OP_JSON_BUILD_ARRAY, OP_JSON_OBJECT_ARRAYS, OP_JSON_PAIR,
+    /* PostgreSQL's json[b]_populate_record (base, j): a record of base's
+     * composite type (value.u.relation, as OP_RECORD_CAST's; value.zone 1
+     * for the jsonb spelling), its fields j's members of their names,
+     * each read as its type reads it, base's where there is none; and,
+     * for json[b]_to_record's columns, dsadb_populate_field (j, name,
+     * CAST(NULL AS type)), the one member as that type (value.type and
+     * value.u.cast, or value.u.relation for a composite type, its type;
+     * DB_NULL for one read as its text). jsonb_sql.c. */
+    OP_POPULATE, OP_POPULATE_FIELD
 } db_op_t;
 #define DB_JSON_BUILD_OP(op) ((op) >= OP_TO_JSON && (op) <= OP_JSON_PAIR)
+#define DB_POPULATE_OP(op) ((op) == OP_POPULATE || (op) == OP_POPULATE_FIELD)
 
 #define DB_JSON_ERROR 1
 #define DB_JSON_EMPTY 2
@@ -3014,6 +3024,9 @@ typedef struct db_stmt_rare {
     /* Row types the plan made of record variables' fields (plan.c), each
      * the next one's ->shape: finalizing destroys them. */
     struct db_table *shapes;
+    /* json[b]_populate_record's conversions: a statement of their own and
+     * the domains' rules (jsonb_sql.c), in the arena. */
+    struct db_populate *populate;
 } db_stmt_rare_t;
 
 #define DB_PERIOD_INDEX(s) ((s)->rare ? (s)->rare->period_index : (db_index_t *)NULL)
@@ -5423,6 +5436,10 @@ db_status_t db_record_function(db_stmt_t *s, const db_instruction_t *ins, const 
 db_status_t db_record_literal(db_t *db, db_stmt_t *arena, const db_column_t *col, const char *text, size_t size,
                               db_value_t *out);
 db_status_t db_text_input(db_t *db, const db_column_t *col, const char *text, size_t size, db_value_t *out);
+/* The same, its conversions in scratch, a statement of their own whose
+ * text memory they clear. */
+db_status_t db_text_input_with(db_stmt_t *scratch, const db_column_t *col, const char *text, size_t size,
+                               db_value_t *out);
 /* collection.c: arrays and multisets. */
 size_t db_element_size(int type, const db_value_t *v);
 unsigned char *db_element_put(unsigned char *p, int type, const db_value_t *v);

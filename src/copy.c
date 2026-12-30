@@ -826,17 +826,25 @@ db_status_t db_record_literal(db_t *db, db_stmt_t *arena, const db_column_t *col
 db_status_t db_text_input(db_t *db, const db_column_t *col, const char *text, size_t size, db_value_t *out)
 {
     db_stmt_t *scratch;
+    db_status_t status;
+    db_value_clear(out);
+    status = db_statement_new(db, &scratch);
+    if (status != DB_OK) return status;
+    status = db_text_input_with(scratch, col, text, size, out);
+    db_finalize(scratch);
+    return status;
+}
+
+db_status_t db_text_input_with(db_stmt_t *scratch, const db_column_t *col, const char *text, size_t size,
+                               db_value_t *out)
+{
     char *copy;
     db_status_t status;
     db_value_clear(out);
-    copy = db_copy(db, text, size);
-    if (!copy) return db_alloc_error(db);
-    status = db_statement_new(db, &scratch);
-    if (status == DB_OK) {
-        status = convert_field(scratch, col, copy, size, out);
-        db_finalize(scratch);
-    }
-    db_free(db, copy);
+    copy = db_copy(scratch->db, text, size);
+    if (!copy) return db_alloc_error(scratch->db);
+    status = convert_field(scratch, col, copy, size, out);
+    db_free(scratch->db, copy);
     return status;
 }
 

@@ -2218,3 +2218,485 @@ db_status_t db_jsonb_function(db_stmt_t *s, const db_instruction_t *ins, const d
         return db_fail(s->db, DB_ERROR, ins->offset, "unknown jsonb operation");
     }
 }
+
+/* ---- json[b]_populate_record ----------------------------------------------------- */
+
+/* A statement's conversions for them: a statement of their own, whose
+ * text memory a conversion may clear, and the rules of the last domains
+ * met. Both are finalized with the statement (its domain_rules). */
+#define POPULATE_DOMAINS 8
+
+typedef struct db_populate {
+    db_stmt_t *scratch;
+    struct {
+        const db_table_t *domain;
+        db_stmt_t *rules;
+        unsigned long serial;
+    } domains[POPULATE_DOMAINS];
+    size_t next;
+} db_populate_t;
+
+static db_populate_t *populate_cache(db_stmt_t *s)
+{
+    db_populate_t *c;
+    db_stmt_t *scratch;
+    if (!s->rare) s->rare = (db_stmt_rare_t *)db_arena_alloc(s, sizeof(db_stmt_rare_t));
+    if (!s->rare) return NULL;
+    c = s->rare->populate;
+    if (!c) {
+        c = (db_populate_t *)db_arena_alloc(s, sizeof(*c));
+        if (!c) return NULL;
+        s->rare->populate = c;
+    }
+    if (!c->scratch) {
+        if (db_statement_new(s->db, &scratch) != DB_OK) return NULL;
+        if (ds_vec_push(&s->domain_rules, &scratch) != DS_OK) {
+            db_finalize(scratch);
+            return NULL;
+        }
+        c->scratch = scratch;
+    }
+    return c;
+}
+
+/* A field's value, against its domain's rules when it is of a domain
+ * (not of a composite type). */
+static db_status_t populate_domain(db_stmt_t *s, db_populate_t *pc, const db_column_t *c, const db_value_t *v)
+{
+    db_table_t **entry;
+    db_stmt_t *rules;
+    const char *key;
+    size_t i;
+    db_status_t status;
+    if (!c->domain) return DB_OK;
+    key = c->domain;
+    entry = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+    if (!entry || !db_is_domain(*entry) || db_is_composite(*entry)) return DB_OK;
+    for (i = 0; i < POPULATE_DOMAINS; i++)
+        if (pc->domains[i].domain == *entry && pc->domains[i].serial == s->db->ddl_serial) break;
+    if (i < POPULATE_DOMAINS) rules = pc->domains[i].rules;
+    else {
+        status = db_domain_rules(s->db, *entry, &rules);
+        if (status != DB_OK) return status;
+        if (ds_vec_push(&s->domain_rules, &rules) != DS_OK) {
+            db_finalize(rules);
+            return db_alloc_error(s->db);
+        }
+        i = pc->next++ % POPULATE_DOMAINS;
+        pc->domains[i].domain = *entry;
+        pc->domains[i].rules = rules;
+        pc->domains[i].serial = s->db->ddl_serial;
+    }
+    return db_domain_check(rules, v);
+}
+
+/* A JSON value to read: a json value's text as written, or a part of a
+ * JSONB document. */
+typedef struct pv {
+    int json;
+    jt_t t;
+    db_jsonb_t j;
+} pv_t;
+
+static int pv_kind(const pv_t *v)
+{
+    return v->json ? jt_kind(&v->t) : (int)db_jsonb_kind(&v->j);
+}
+
+/* Its text: as written, or as jsonb writes it; a string's own text unless
+ * raw. In the statement's text memory when made; 0 when memory is short. */
+static int pv_text(db_stmt_t *s, const pv_t *v, int raw, const char **out, size_t *size)
+{
+    db_text_t text;
+    char *copy;
+    size_t n;
+    if (v->json) {
+        if (!raw && jt_kind(&v->t) == DB_JSONB_STRING)
+            return jt_unquote(s, v->t.s + v->t.start, v->t.end - v->t.start, out, size);
+        *out = v->t.s + v->t.start;
+        *size = v->t.end - v->t.start;
+        return 1;
+    }
+    if (!raw && db_jsonb_kind(&v->j) == DB_JSONB_STRING) {
+        (void)db_jsonb_scalar(&v->j, &text);
+        *out = text.data;
+        *size = text.size;
+        return 1;
+    }
+    n = db_jsonb_text(&v->j, DB_JSONB_TEXT_SQL, NULL, 0);
+    copy = (char *)db_text_alloc(s, n + 1);
+    if (!copy) return 0;
+    (void)db_jsonb_text(&v->j, DB_JSONB_TEXT_SQL, copy, n);
+    copy[n] = '\0';
+    *out = copy;
+    *size = n;
+    return 1;
+}
+
+/* Its n-th element (an array's), 0 past the last; *at walks json text. */
+static int pv_element(const pv_t *v, size_t i, size_t *at, pv_t *out)
+{
+    jt_item_t it;
+    *out = *v;
+    if (!v->json) return db_jsonb_element(&v->j, i, &out->j);
+    if (!i) *at = v->t.start + 1;
+    if (!jt_next(v->t.s, v->t.end, 0, at, &it)) return 0;
+    out->t.start = it.value;
+    out->t.end = it.value_end;
+    return 1;
+}
+
+/* PostgreSQL's int2in, int4in and int8in: spaces around a sign and digits
+ * (22P02 for any other text, 22003 past the type's range). */
+static db_status_t integer_input(db_stmt_t *s, db_populate_t *pc, const db_column_t *c, const char *text,
+                                 size_t n, db_value_t *out)
+{
+    static const char *const limits[][2] = {{"32767", "32768"}, {"2147483647", "2147483648"},
+                                            {"9223372036854775807", "9223372036854775808"}};
+    const char *name, *limit, *digits;
+    char message[200];
+    size_t start, end, i, count;
+    int kind, negative;
+    kind = c->type == DB_BIGINT ? 2 : c->smallint ? 0 : 1;
+    name = kind == 2 ? "bigint" : kind ? "integer" : "smallint";
+    start = 0;
+    end = n;
+    while (start < end && isspace((unsigned char)text[start])) start++;
+    while (end > start && isspace((unsigned char)text[end - 1])) end--;
+    i = start;
+    negative = i < end && text[i] == '-';
+    if (i < end && (text[i] == '+' || text[i] == '-')) i++;
+    if (i == end) goto invalid;
+    for (count = i; count < end; count++)
+        if (!isdigit((unsigned char)text[count])) goto invalid;
+    while (i + 1 < end && text[i] == '0') i++;
+    digits = text + i;
+    count = end - i;
+    limit = limits[kind][negative];
+    if (count > strlen(limit) || (count == strlen(limit) && memcmp(digits, limit, count) > 0)) {
+        sprintf(message, "value \"%.*s\" is out of range for type %s", (int)(n > 120 ? 120 : n), text, name);
+        return db_fail_state(s->db, "22003", DB_RANGE, 0, message);
+    }
+    return db_text_input_with(pc->scratch, c, text + start, end - start, out);
+invalid:
+    sprintf(message, "invalid input syntax for type %s: \"%.*s\"", name, (int)(n > 120 ? 120 : n), text);
+    return db_fail_state(s->db, "22P02", DB_TYPE, 0, message);
+}
+
+static db_status_t populate_value(db_stmt_t *s, db_populate_t *pc, const db_column_t *column, const pv_t *v,
+                                  const db_value_t *def, size_t depth, db_value_t *out);
+
+/* A record of shape from an object's members, PostgreSQL's
+ * populate_record: each field the member of its name (json text's last
+ * of it), read as populate_value reads it; base's field where there is
+ * none and base is a record (a member that is an object reads base's
+ * field of a composite type as its own base), else what JSON null is.
+ * In arena's text memory, owned without one. */
+static db_status_t populate_record(db_stmt_t *s, db_populate_t *pc, const db_table_t *shape, const pv_t *object,
+                                   const db_value_t *base, db_stmt_t *arena, size_t depth, db_value_t *out)
+{
+    typedef struct pfield {
+        const db_column_t *column;
+        size_t length;
+        int found, owned;
+        pv_t value;
+        db_value_t def;
+    } pfield_t;
+    pfield_t *f;
+    db_value_t *stored;
+    size_t width, i, at, offset;
+    db_status_t status;
+    db_value_clear(out);
+    width = db_field_count(shape);
+    f = (pfield_t *)db_calloc(s->db, width + 1, sizeof(*f));
+    stored = (db_value_t *)db_calloc(s->db, width + 1, sizeof(*stored));
+    if (!f || !stored) {
+        db_free(s->db, f);
+        db_free(s->db, stored);
+        return db_alloc_error(s->db);
+    }
+    status = DB_OK;
+    offset = at = 0;
+    for (i = 0; i < width; i++) {
+        f[i].column = db_field_next(shape, &at);
+        f[i].length = strlen(f[i].column->name);
+        if (base && base->type == DB_RECORD && !db_record_field(base, &offset, &f[i].def)) db_value_clear(&f[i].def);
+    }
+    if (object->json) {
+        /* Each member in turn: a later one of a key replaces an earlier. */
+        jt_item_t it;
+        const char *name;
+        size_t n;
+        at = object->t.start + 1;
+        while (status == DB_OK && jt_next(object->t.s, object->t.end, 1, &at, &it)) {
+            if (!jt_unquote(s, object->t.s + it.key, it.key_end - it.key, &name, &n)) {
+                status = db_alloc_error(s->db);
+                break;
+            }
+            for (i = 0; i < width; i++)
+                if (f[i].length == n && !memcmp(f[i].column->name, name, n)) {
+                    f[i].found = 1;
+                    f[i].value = *object;
+                    f[i].value.t.start = it.value;
+                    f[i].value.t.end = it.value_end;
+                    break;
+                }
+        }
+    } else
+        for (i = 0; i < width; i++) {
+            f[i].value = *object;
+            f[i].found = db_jsonb_member(&object->j, f[i].column->name, f[i].length, &f[i].value.j);
+        }
+    for (i = 0; status == DB_OK && i < width; i++) {
+        if (!f[i].found && base && base->type == DB_RECORD) {
+            stored[i] = f[i].def;
+            continue;
+        }
+        status = populate_value(s, pc, f[i].column, f[i].found ? &f[i].value : NULL,
+                                f[i].def.type == DB_RECORD ? &f[i].def : NULL, depth + 1, &stored[i]);
+        f[i].owned = 1;
+    }
+    if (status == DB_OK) status = db_record_pack(s->db, arena, stored, width, out);
+    for (i = 0; i < width; i++)
+        if (f[i].owned) db_value_release(s->db, &stored[i]);
+    db_free(s->db, f);
+    db_free(s->db, stored);
+    return status;
+}
+
+/* A JSON array as an array column reads it, PostgreSQL's populate_array:
+ * each element as populate_value reads a field of the element type. An
+ * array of arrays would be one of two dimensions (QL73). Owned. */
+static db_status_t populate_array(db_stmt_t *s, db_populate_t *pc, const db_column_t *c, const pv_t *v,
+                                  size_t depth, db_value_t *out)
+{
+    db_column_t element;
+    db_value_t *items;
+    pv_t e;
+    size_t i, at, count, room;
+    int nested, flat;
+    db_status_t status;
+    element = *c;
+    element.type = (db_type_t)db_element_type(c->type);
+    element.cardinality = 0;
+    nested = flat = 0;
+    at = 0;
+    for (count = 0; pv_element(v, count, &at, &e); count++) {
+        if (pv_kind(&e) == DB_JSONB_ARRAY) nested = 1;
+        else flat = 1;
+    }
+    if (nested && flat) return db_fail_state(s->db, "22P02", DB_TYPE, 0, "expected JSON array");
+    if (nested) return db_fail_state(s->db, "0A000", DB_UNSUPPORTED, 0, "multidimensional arrays are not supported");
+    if (c->cardinality > 0 && count > (size_t)c->cardinality)
+        return db_fail_state(s->db, "2202F", DB_RANGE, 0, "array data, right truncation");
+    room = count ? count : 1;
+    items = (db_value_t *)db_calloc(s->db, room, sizeof(*items));
+    if (!items) return db_alloc_error(s->db);
+    status = DB_OK;
+    at = 0;
+    for (i = 0; status == DB_OK && i < count && pv_element(v, i, &at, &e); i++)
+        status = populate_value(s, pc, &element, &e, NULL, depth + 1, &items[i]);
+    if (status == DB_OK) status = db_collection_pack(s->db, NULL, (int)c->type, items, count, out);
+    for (i = 0; i < count; i++) db_value_release(s->db, &items[i]);
+    db_free(s->db, items);
+    return status;
+}
+
+/* A member's value as a field of its column's type reads it, PostgreSQL's
+ * populate_record_field: NULL for JSON null or none (v NULL); for json
+ * and jsonb the JSON itself; for a composite type an object's members
+ * (def, a record, the base of its fields) or a string's record literal;
+ * for an array a JSON array's elements or a string's array literal; for
+ * any other type the text (a string's own) as the type's input reads it.
+ * A domain's rules checked. Owned. */
+static db_status_t populate_value(db_stmt_t *s, db_populate_t *pc, const db_column_t *column, const pv_t *v,
+                                  const db_value_t *def, size_t depth, db_value_t *out)
+{
+    db_column_t c;
+    const char *text;
+    size_t n;
+    int kind;
+    db_status_t status;
+    db_value_clear(out);
+    if (depth > DB_JSONB_MAX_DEPTH) return db_fail_state(s->db, "54001", DB_LIMIT, 0, "stack depth limit exceeded");
+    c = *column;
+    c.not_null = c.primary = c.has_default = c.clock_default = 0;
+    kind = v ? pv_kind(v) : DB_JSONB_NULL;
+    if (kind == DB_JSONB_NULL) return populate_domain(s, pc, &c, out);
+    if (c.type == DB_JSONB) {
+        if (v->json) status = db_jsonb_value(s->db, v->t.s + v->t.start, v->t.end - v->t.start, 0, out);
+        else {
+            char *copy;
+            copy = (char *)db_alloc(s->db, v->j.size + 2);
+            if (!copy) return db_alloc_error(s->db);
+            copy[0] = DB_JSONB_VERSION;
+            memcpy(copy + 1, v->j.at, v->j.size);
+            out->type = DB_JSONB;
+            out->u.basic.text.data = copy;
+            out->u.basic.text.size = v->j.size + 1;
+            status = DB_OK;
+        }
+    } else if (c.type == DB_RECORD && kind == DB_JSONB_OBJECT) {
+        db_table_t *shape;
+        shape = c.domain ? db_composite_shape(s->db, c.domain) : NULL;
+        if (!shape) return db_fail(s->db, DB_CORRUPT, 0, "unknown composite type of a field");
+        status = populate_record(s, pc, shape, v, def, NULL, depth, out);
+    } else if (c.type == DB_RECORD && kind != DB_JSONB_STRING) {
+        return db_fail_state(s->db, "22023", DB_RANGE, 0, kind == DB_JSONB_ARRAY ?
+                             "cannot call populate_composite on an array" :
+                             "cannot call populate_composite on a scalar");
+    } else if (db_is_array(c.type) && kind != DB_JSONB_STRING) {
+        if (kind != DB_JSONB_ARRAY) return db_fail_state(s->db, "22P02", DB_TYPE, 0, "expected JSON array");
+        status = populate_array(s, pc, &c, v, depth, out);
+    } else {
+        if (!pv_text(s, v, c.type == DB_TEXT && c.pg_type == DB_PG_JSON, &text, &n)) return db_alloc_error(s->db);
+        if (c.type == DB_INTEGER || c.type == DB_BIGINT) status = integer_input(s, pc, &c, text, n, out);
+        else status = db_text_input_with(pc->scratch, &c, text, n, out);
+    }
+    if (status == DB_OK) status = populate_domain(s, pc, &c, out);
+    if (status != DB_OK) db_value_release(s->db, out);
+    return status;
+}
+
+/* The document a populate function reads: a json value's text (22P02 if
+ * it is no JSON), or a JSONB document (a string for jsonb_populate_record
+ * read as one). */
+static db_status_t populate_root(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *doc, pv_t *out)
+{
+    db_value_t document;
+    db_status_t status;
+    int valid;
+    memset(out, 0, sizeof(*out));
+    if (doc->type == DB_TEXT && !(ins->op == OP_POPULATE && ins->value.zone == 1)) {
+        valid = db_json_valid(s->db, doc->u.basic.text.data, doc->u.basic.text.size);
+        if (valid < 0) return db_alloc_error(s->db);
+        if (!valid) return db_fail_state(s->db, "22P02", DB_TYPE, ins->offset, "invalid input syntax for type json");
+        out->json = 1;
+        out->t.s = doc->u.basic.text.data;
+        out->t.n = doc->u.basic.text.size;
+        out->t.start = 0;
+        out->t.end = jt_end(out->t.s, out->t.n, &out->t.start);
+        return DB_OK;
+    }
+    if (doc->type == DB_TEXT) {
+        status = text_document(s, ins, doc, &document);
+        if (status != DB_OK) return status;
+        db_jsonb_of(&document, &out->j);
+        return DB_OK;
+    }
+    if (doc->type != DB_JSONB)
+        return db_fail_state(s->db, "42883", DB_TYPE, ins->offset, "a populate function reads json or jsonb");
+    db_jsonb_of(doc, &out->j);
+    return DB_OK;
+}
+
+/* An owned value as a result, its bytes in the statement's text memory. */
+static db_status_t adopt(db_stmt_t *s, db_value_t *owned, db_value_t *out)
+{
+    char *copy;
+    size_t n;
+    *out = *owned;
+    if (!db_is_string(owned->type)) return DB_OK;
+    n = owned->u.basic.text.size;
+    copy = (char *)db_text_alloc(s, n + 1);
+    if (copy) {
+        if (n) memcpy(copy, owned->u.basic.text.data, n);
+        copy[n] = '\0';
+    }
+    db_value_release(s->db, owned);
+    if (!copy) {
+        db_value_clear(out);
+        return db_alloc_error(s->db);
+    }
+    out->u.basic.text.data = copy;
+    return DB_OK;
+}
+
+db_status_t db_json_populate_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out)
+{
+    char message[120];
+    int doc;
+    if (ins->op == OP_POPULATE_FIELD) {
+        *out = ins->value.type == DB_NULL ? DB_TEXT : (int)ins->value.type;
+        return DB_OK;
+    }
+    if (!ins->value.u.relation) {
+        sprintf(message, "first argument of %s must be a row type",
+                ins->value.zone == 1 ? "jsonb_populate_record" : "json_populate_record");
+        return db_fail_state(s->db, "42804", DB_TYPE, ins->offset, message);
+    }
+    doc = ins->index > 1 ? (int)args[1].u.basic.integer : DB_NULL;
+    if (doc != DB_TEXT && doc != DB_JSONB && doc != DB_NULL && doc != DB_UNKNOWN)
+        return db_fail_state(s->db, "42883", DB_TYPE, ins->offset, "a populate function reads json or jsonb");
+    *out = DB_RECORD;
+    return DB_OK;
+}
+
+db_status_t db_json_populate(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_populate_t *pc;
+    db_table_t *shape;
+    pv_t root, v;
+    db_status_t status;
+    int kind;
+    db_value_clear(out);
+    if (ins->op == OP_POPULATE_FIELD) {
+        /* json[b]_to_record's column: its member as its type reads it. */
+        db_column_t c;
+        db_value_t made;
+        int found, failed;
+        if (args[0].type == DB_NULL || args[1].type != DB_TEXT) return DB_OK;
+        status = populate_root(s, ins, &args[0], &root);
+        if (status != DB_OK) return status;
+        kind = pv_kind(&root);
+        if (kind != DB_JSONB_OBJECT)
+            return refuse(s, ins, kind == DB_JSONB_ARRAY ? "cannot call populate_composite on an array" :
+                          "cannot call populate_composite on a scalar");
+        v = root;
+        failed = 0;
+        if (root.json)
+            found = jt_member(s, &root.t, args[1].u.basic.text.data, args[1].u.basic.text.size, &v.t, &failed);
+        else found = db_jsonb_member(&root.j, args[1].u.basic.text.data, args[1].u.basic.text.size, &v.j);
+        if (failed) return db_alloc_error(s->db);
+        memset(&c, 0, sizeof(c));
+        c.type = ins->value.type == DB_NULL ? DB_TEXT : ins->value.type;
+        if (c.type == DB_RECORD) c.domain = ins->value.u.relation ? ins->value.u.relation->name : NULL;
+        else {
+            c.precision = ins->value.u.cast.precision;
+            c.scale = ins->value.u.cast.scale;
+            c.smallint = ins->value.u.cast.smallint;
+            c.fixed_char = ins->value.u.cast.fixed_char;
+            c.pg_type = ins->value.u.cast.pg_type;
+            c.char_limit = ins->value.u.cast.char_limit;
+            c.cardinality = ins->value.u.cast.cardinality;
+        }
+        pc = populate_cache(s);
+        if (!pc) return db_alloc_error(s->db);
+        status = populate_value(s, pc, &c, found ? &v : NULL, NULL, 0, &made);
+        if (status != DB_OK) {
+            if (!s->db->error.offset) s->db->error.offset = ins->offset;
+            return status;
+        }
+        return adopt(s, &made, out);
+    }
+    shape = ins->value.u.relation ? db_row_shape(s->db, ins->value.u.relation) : NULL;
+    if (!shape) return db_fail(s->db, DB_CORRUPT, ins->offset, "unknown composite type");
+    if (args[1].type == DB_NULL) {
+        /* No document: the base as it is. */
+        if (args[0].type != DB_RECORD) return DB_OK;
+        status = text_result(s, args[0].u.basic.text.data, args[0].u.basic.text.size, out);
+        out->type = DB_RECORD;
+        return status;
+    }
+    status = populate_root(s, ins, &args[1], &root);
+    if (status != DB_OK) return status;
+    kind = pv_kind(&root);
+    if (kind != DB_JSONB_OBJECT)
+        return refuse(s, ins, kind == DB_JSONB_ARRAY ? "cannot call populate_composite on an array" :
+                      "cannot call populate_composite on a scalar");
+    pc = populate_cache(s);
+    if (!pc) return db_alloc_error(s->db);
+    status = populate_record(s, pc, shape, &root, &args[0], s, 0, out);
+    if (status != DB_OK && !s->db->error.offset) s->db->error.offset = ins->offset;
+    return status;
+}

@@ -74,6 +74,10 @@ int db_jsonb_contains(const db_jsonb_t *a, const db_jsonb_t *b);
 db_status_t db_jsonb_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out);
 db_status_t db_jsonb_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
                               db_value_t *out);
+/* json[b]_populate_record and dsadb_populate_field (OP_POPULATE and
+ * OP_POPULATE_FIELD): their types and values. */
+db_status_t db_json_populate_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out);
+db_status_t db_json_populate(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 /* What argument k of op takes: DB_JSONB, DB_ARRAY + DB_TEXT (a path), or
  * DB_NULL (anything else, left as it is). */
 int db_jsonb_argument(int op, size_t k);

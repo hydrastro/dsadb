@@ -1153,7 +1153,7 @@ static const db_column_t *pg_subscript_column(const db_stmt_t *s, size_t slot)
 static const char *instruction_composite(db_stmt_t *s, const db_instruction_t *ins)
 {
     const db_column_t *c;
-    if (ins->op == OP_RECORD_CAST || (ins->op == OP_RECORD && ins->value.u.relation))
+    if (ins->op == OP_RECORD_CAST || ((ins->op == OP_RECORD || ins->op == OP_POPULATE) && ins->value.u.relation))
         return db_named_row_type(s->db, ins->value.u.relation) ? ins->value.u.relation->name : NULL;
     c = NULL;
     if (ins->op == OP_RECORD_FIELD && ins->value.u.relation)
@@ -1182,7 +1182,7 @@ static const char *instruction_composite(db_stmt_t *s, const db_instruction_t *i
 static db_table_t *instruction_shape(db_stmt_t *s, const db_instruction_t *ins)
 {
     const char *key;
-    if ((ins->op == OP_RECORD_CAST || ins->op == OP_RECORD) && ins->value.u.relation)
+    if ((ins->op == OP_RECORD_CAST || ins->op == OP_RECORD || ins->op == OP_POPULATE) && ins->value.u.relation)
         return db_row_shape(s->db, ins->value.u.relation);
     key = instruction_composite(s, ins);
     return key ? db_composite_shape(s->db, key) : NULL;
@@ -1206,6 +1206,7 @@ static const char *expr_composite(db_stmt_t *s, const db_expr_t *expr, size_t de
     if (!expr || depth > 32) return NULL;
     if (expr->op == OP_RECORD_CAST || (expr->op == OP_RECORD && expr->value.u.relation))
         return db_named_row_type(s->db, expr->value.u.relation) ? expr->value.u.relation->name : NULL;
+    if (expr->op == OP_POPULATE) return expr_composite(s, expr->left, depth + 1);
     if (expr->op == OP_RECORD_FIELD && strcmp(expr->name, "*")) {
         shape = expr_shape(s, expr->left, depth + 1);
         for (i = 0; shape && (c = db_field_next(shape, &i)) != NULL;)
@@ -1235,6 +1236,7 @@ static db_table_t *expr_shape(db_stmt_t *s, const db_expr_t *expr, size_t depth)
     const char *key;
     if (expr && (expr->op == OP_RECORD_CAST || expr->op == OP_RECORD) && expr->value.u.relation)
         return db_row_shape(s->db, expr->value.u.relation);
+    if (expr && expr->op == OP_POPULATE && depth <= 32) return expr_shape(s, expr->left, depth + 1);
     key = expr_composite(s, expr, depth);
     return key ? db_composite_shape(s->db, key) : NULL;
 }
@@ -1468,8 +1470,8 @@ static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *exp
 {
     db_instruction_t ins;
     db_status_t status;
-    size_t first_root;
-    first_root = DB_NONE;
+    size_t first_root, last_root;
+    first_root = last_root = DB_NONE;
     if (expr->op == OP_RECORD_FIELD) return emit_field(s, program, expr, depth, allow_aggregates);
     if ((((expr->op >= OP_EQ && expr->op <= OP_GE) || expr->op == OP_DISTINCT || expr->op == OP_NOT_DISTINCT) &&
          expr->left && expr->right && !expr->left->next) || (expr->op == OP_IN && expr->left && !expr->right)) {
@@ -1572,6 +1574,7 @@ static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *exp
             if (status != DB_OK) return status;
             if (expr->op == OP_EXTENDED_CASE && arg == expr->left) s->case_operand = ds_vec_size(&program->code) - 1;
             if (arg == expr->left) first_root = ds_vec_size(&program->code) - 1;
+            last_root = ds_vec_size(&program->code) - 1;
             if (expr->op == OP_JSON_BUILD_OBJECT || expr->op == OP_JSON_BUILD_ARRAY ||
                 expr->op == OP_JSONB_BUILD_OBJECT || expr->op == OP_JSONB_BUILD_ARRAY || expr->op == OP_JSON_PAIR ||
                 expr->op == OP_JSONB_PAIR) {
@@ -1654,6 +1657,43 @@ static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *exp
         key = instruction_composite(s, root);
         ins.value.u.relation = instruction_shape(s, root);
         if (key && (status = hold_composite(s, key)) != DB_OK) return status;
+    }
+    if (expr->op == OP_POPULATE && first_root < ds_vec_size(&program->code)) {
+        /* json[b]_populate_record: of base's composite type, as a cast to
+         * it or a record of a FROM item's row names it, else the type a
+         * column, a variable or a field of one has (none: the type check
+         * refuses it). */
+        const char *key;
+        const db_instruction_t *root;
+        db_table_t **entry;
+        root = (const db_instruction_t *)ds_vec_at(&program->code, first_root);
+        ins.value.u.relation = NULL;
+        if ((root->op == OP_RECORD_CAST || root->op == OP_RECORD || root->op == OP_POPULATE) && root->value.u.relation)
+            ins.value.u.relation = root->value.u.relation;
+        else if ((key = instruction_composite(s, root)) != NULL &&
+                 (entry = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key)) != NULL)
+            ins.value.u.relation = *entry;
+        key = ins.value.u.relation && db_named_row_type(s->db, ins.value.u.relation) ? ins.value.u.relation->name :
+              NULL;
+        if (key && (status = hold_composite(s, key)) != DB_OK) return status;
+    }
+    if (expr->op == OP_POPULATE_FIELD && last_root < ds_vec_size(&program->code)) {
+        /* dsadb_populate_field's type: its last operand's, CAST (NULL AS
+         * type) (a domain's cast under its check), else read as text. */
+        const db_instruction_t *root;
+        root = (const db_instruction_t *)ds_vec_at(&program->code, last_root);
+        if (root->op == OP_DOMAIN && last_root) root--;
+        memset(&ins.value, 0, sizeof(ins.value));
+        if (root->op == OP_RECORD_CAST && root->value.u.relation) {
+            ins.value.type = DB_RECORD;
+            ins.value.u.relation = root->value.u.relation;
+        } else if (root->op == OP_CAST) {
+            ins.value.type = root->value.type;
+            ins.value.u.cast = root->value.u.cast;
+        } else if (root->op == OP_JSON_IN) {
+            ins.value.type = DB_TEXT;
+            ins.value.u.cast.pg_type = DB_PG_JSON;
+        }
     }
     if (expr->op == OP_PG_TYPEOF && ds_vec_size(&program->code)) {
         /* A value of a composite type: the type's name. */

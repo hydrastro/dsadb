@@ -2125,7 +2125,15 @@ db_status_t db_domain_check(db_stmt_t *rules, const db_value_t *value)
     for (i = 0; status == DB_OK && i < ds_vec_size(&rules->checks); i++) {
         check = (db_check_program_t *)ds_vec_at(&rules->checks, i);
         status = db_eval(rules, check->program, value, &result);
-        if (status == DB_OK && result.type != DB_NULL && !result.u.basic.integer) {
+        if (status == DB_OK && result.type != DB_NULL && !result.u.basic.integer && value->type == DB_TEXT &&
+            !strcmp(check->name, "enum_label") && db_enum_labels(rules->db, rules->domain_name)) {
+            /* No label of an enumerated type: PostgreSQL's enum_in error. */
+            sprintf(message, "invalid input value for enum %.63s: \"%.*s\"",
+                    strncmp(rules->domain_name, "pg_temp_", 8) ? rules->domain_name : db_bare_name(rules->domain_name),
+                    (int)(value->u.basic.text.size > 100 ? 100 : value->u.basic.text.size),
+                    value->u.basic.text.data);
+            status = db_fail_state(rules->db, "22P02", DB_TYPE, 0, message);
+        } else if (status == DB_OK && result.type != DB_NULL && !result.u.basic.integer) {
             sprintf(message, "value for domain %.63s violates check constraint %.63s", rules->domain_name,
                     check->name);
             status = db_fail(rules->db, DB_CONSTRAINT, 0, message);
@@ -4055,7 +4063,7 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
             ((ins - 1)->op == OP_COLUMN || (ins - 1)->op == OP_CAST || (ins - 1)->op == OP_JSON_VALUE)) ins--;
     }
     in = NULL;
-    if (ins->op == OP_RECORD_CAST || (ins->op == OP_RECORD && ins->value.u.relation)) {
+    if (ins->op == OP_RECORD_CAST || ((ins->op == OP_RECORD || ins->op == OP_POPULATE) && ins->value.u.relation)) {
         /* A value of the composite type, or of a table's row type. */
         out->domain = db_named_row_type(s->db, ins->value.u.relation) ? ins->value.u.relation->name : NULL;
         return 0;

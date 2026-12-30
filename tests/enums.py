@@ -2,9 +2,9 @@
 Random types and rows are compared with a Python model through
 comparisons with literals, parameters and columns, ORDER BY, MIN and
 MAX, GROUP BY, BETWEEN, IN, GREATEST, derived tables and windows; then
-the rules: invalid labels (22P02, 23514), ALTER TYPE ... ADD VALUE,
-DROP TYPE, MySQL's inline ENUM, and the live store, a snapshot and the
-paged reader."""
+the rules: invalid labels (22P02, a MySQL ENUM's 23514), ALTER TYPE
+... ADD VALUE, DROP TYPE, MySQL's inline ENUM, and the live store, a
+snapshot and the paged reader."""
 import glob
 import importlib.util
 import os
@@ -100,7 +100,7 @@ def modeled(seed):
         same(db, "SELECT id, GREATEST(a, %s) FROM t ORDER BY id" % quoted(x),
              [(r[0], x if r[1] is None or rank[x] >= rank[r[1]] else r[1]) for r in rows])
     fails(db, "SELECT id FROM t WHERE a = 'no such label'", "22P02")
-    fails(db, "INSERT INTO t VALUES (1000, 'no such label', NULL)", "23514")
+    fails(db, "INSERT INTO t VALUES (1000, 'no such label', NULL)", "22P02")
     db.close()
     return len(rows)
 

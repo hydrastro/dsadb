@@ -345,7 +345,8 @@ SELECT body || '{"seen": true}', jsonb_typeof(body -> 'score') FROM events;
 | `jsonb_array_elements(j)`, `jsonb_array_elements_text(j)` | A row for each element of an array (`value`), in FROM, laterally after other items, or in a select list |
 | `jsonb_each(j)`, `jsonb_each_text(j)` | A row for each member of an object (`key`, `value`), in key order |
 | `jsonb_object_keys(j)` | A row for each key of an object, in key order |
-| `jsonb_to_record(j) AS x(name type, ...)`, `jsonb_to_recordset(j) AS x(...)` | One row of an object's members, or a row for each object of an array, as the columns the list defines: each member's text cast to the type (a JSON or JSONB column takes the member itself), NULL when it is missing or null; the `json_` spellings too |
+| `jsonb_to_record(j) AS x(name type, ...)`, `jsonb_to_recordset(j) AS x(...)` | One row of an object's members, or a row for each object of an array, as the columns the list defines: each member read as `jsonb_populate_record` reads it, NULL when it is missing or null; the `json_` spellings too |
+| `jsonb_populate_record(base, j)`, `jsonb_populate_recordset(base, j)` | A record of `base`'s composite type (or table row type), or a row of it for each object of an array, its fields the object's members of their names, `base`'s fields where there is none; as a value or in FROM; the `json_` spellings too |
 | `jsonb_agg(v [ORDER BY ...])`, `jsonb_agg(DISTINCT v)` | The group's values as an array, NULLs as null; NULL for no rows |
 | `to_json(t)`, `to_jsonb(t)`, `row_to_json(t)`, `json_agg(t)`, `jsonb_agg(t)` | `t` a FROM item (a table, an alias, a derived table) with no column of that name: its row as an object of its columns, as PostgreSQL turns a row into JSON |
 | `jsonb_object_agg(k, v [ORDER BY ...])` | The group's pairs as an object, a later key replacing an earlier one |
@@ -360,8 +361,25 @@ by the type.
 SELECT e.id, t.value FROM events e, jsonb_array_elements_text(e.body -> 'tags') AS t;   -- 1 | a, 1 | b
 SELECT key, value FROM jsonb_each('{"b": 1, "a": [2]}') WITH ORDINALITY;               -- a | [2], b | 1
 INSERT INTO items SELECT * FROM jsonb_to_recordset($1) AS r(id INTEGER, name TEXT, tags JSONB);
+INSERT INTO items SELECT * FROM json_populate_recordset(NULL::items, $1);
 SELECT jsonb_object_agg(id, body -> 'user' ORDER BY id) FROM events;                  -- {"1": "ada"}
 ```
+
+`json_populate_record` and its kin read each member as PostgreSQL
+does: a json or jsonb field takes the JSON itself (a json one as
+written), a field of a composite type an object's members (the base's
+field its base) or a string's record literal, an array a JSON array's
+elements or a string's array literal, and any other field the text (a
+string's own) as its type's input reads it, so `1.5` is no integer
+(22P02) and `"abcd"` no `varchar(3)` (22001). A domain's rules hold,
+and an enumerated type's labels. The json spellings read the text as
+written (a later member of a key replaces an earlier one), and an
+array is read once, so a recordset of many objects costs time in
+proportion to its length. The errors are PostgreSQL 17's.
+
+Not yet: a base of no named composite type (`ROW(1, 2)`, a view's row,
+an outer query's row read laterally), an array of two dimensions or
+more (QL73), and `json_populate_recordset` in a select list.
 
 ### json results
 

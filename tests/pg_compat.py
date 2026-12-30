@@ -3029,6 +3029,209 @@ def json_records(dsadb):
     db.close()
 
 
+def json_populate(dsadb):
+    """json[b]_populate_record and json[b]_populate_recordset, and the
+    json[b]_to_record family: an object's members as the fields of a
+    composite type (a table's row type too), each read as PostgreSQL 17
+    reads it (json and jsonb the JSON itself, a composite type an object
+    or a record literal, an array a JSON array or an array literal, any
+    other type the text as its input reads it), base's fields where no
+    member names them, laterally and with parameters, and the errors."""
+    def state(db, sql, code, text=None):
+        try:
+            db.execute(sql)
+            raise AssertionError(sql)
+        except dsadb.Error as e:
+            check(e.sqlstate, code, sql)
+            if text:
+                check(text in str(e), True, (sql, str(e)))
+    db = dsadb.connect()
+    for sql in ("CREATE TYPE pp AS (a integer, b text)",
+                "CREATE TYPE qq AS (x pp, y integer[], z varchar(3), n numeric(5,2), d jsonb, j json)",
+                "CREATE DOMAIN posint AS integer CHECK (VALUE > 0)",
+                "CREATE TYPE rr AS (p posint, q text)",
+                "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+                "CREATE TYPE nest AS (p pp, m mood, t text[], js json[])",
+                "CREATE TABLE pt (id integer, n text, d date, j jsonb, js json, p pp, arr integer[], f boolean, "
+                "num numeric)"):
+        case(db, sql, [])
+    case(db, ('SELECT * FROM json_populate_record(NULL::pt, \'{"id": 1, "n": "x", "d": "2024-01-02", "j": {"k": '
+              '[1]}, "js": {"q" :  1}, "p": {"a": 5, "b": "y"}, "arr": [1, 2], "f": true, "num": 1.50, "zz": 9}\')'),
+         [(1, 'x', '2024-01-02', '{"k": [1]}', '{"q" :  1}', (5, 'y'), [1, 2], True, decimal.Decimal('1.50'))])
+    case(db, ('SELECT * FROM jsonb_populate_record(NULL::pt, \'{"id": 2, "n": 7, "arr": "{3,4}", "p": "(6,z)", '
+              '"js": {"q" :  1}}\')'),
+         [(2, '7', None, None, '{"q": 1}', (6, 'z'), [3, 4], None, None)])
+    case(db, ('SELECT * FROM json_populate_record(ROW(9, \'base\', NULL, NULL, NULL, NULL, NULL, NULL, NULL)::pt, '
+              '\'{"n": null, "d": "2024-05-06"}\')'),
+         [(9, None, '2024-05-06', None, None, None, None, None, None)])
+    case(db, 'SELECT * FROM json_populate_record(NULL::pp, \'{"a": 1, "a": 2}\'), jsonb_populate_record(NULL::pp, '
+             '\'{"a": 1, "a": 3, "A": 4}\')',
+         [(2, None, 3, None)])
+    case(db, 'SELECT * FROM json_populate_recordset(ROW(1, \'k\')::pp, \'[{"a": 5}, {}]\')',
+         [(5, 'k'), (1, 'k')])
+    case(db, 'SELECT * FROM jsonb_populate_recordset(NULL::pp, \'[{"a": 1, "b": "x"}, {"a": 2}, {}]\')',
+         [(1, 'x'), (2, None), (None, None)])
+    case(db, 'SELECT * FROM json_populate_recordset(NULL::pp, \'[{"a": 1, "b": "x"}, {"b": "q"}]\') WITH ORDINALITY',
+         [(1, 'x', 1), (None, 'q', 2)])
+    case(db, 'SELECT * FROM json_populate_recordset(NULL::pp, \'[{"a": 1}, {"b": "z"}]\') WITH ORDINALITY AS r (x, '
+             'y, n)',
+         [(1, None, 1), (None, 'z', 2)])
+    case(db, 'SELECT * FROM json_populate_record(NULL::pp, \'{"a": 1}\') AS t (u, v) WHERE t.u = 1',
+         [(1, None)])
+    case(db, 'SELECT (json_populate_record(NULL::pp, \'{"a": 3}\')).a, json_populate_record(NULL::pp, \'{"a": 3, '
+             '"b": "w"}\')::text, pg_typeof(json_populate_record(NULL::pp, \'{}\'))::text',
+         [(3, '(3,w)', 'pp')])
+    case(db, ("SELECT * FROM json_populate_record(NULL::pp, NULL), json_populate_record(ROW(1, 'k')::pp, NULL) AS "
+              "b (c, d)"),
+         [(None, None, 1, 'k')])
+    case(db, "SELECT * FROM json_populate_recordset(NULL::pp, '[]'), jsonb_populate_recordset(NULL::pp, NULL)", [])
+    case(db, ('SELECT b FROM json_populate_record(NULL::pp, \'{"b": {"z": [1, {"y" : null}]}}\') UNION ALL SELECT b '
+              'FROM jsonb_populate_record(NULL::pp, \'{"b": {"z": [1, {"y" : null}]}}\') UNION ALL SELECT b FROM '
+              'json_populate_record(NULL::pp, \'{"b": true}\') UNION ALL SELECT b FROM json_populate_record('
+              'NULL::pp, \'{"b": "a\\nb\\u0041"}\')'),
+         [('{"z": [1, {"y" : null}]}',), ('{"z": [1, {"y": null}]}',), ('true',), ('a\nbA',)])
+    case(db, ('SELECT (json_populate_record(NULL::pp, \'{"a": " 12 "}\')).a, (json_populate_record(NULL::pp, \'{"a": '
+              '-2147483648}\')).a, (json_populate_record(NULL::pp, \'{"a": "+5"}\')).a'),
+         [(12, -2147483648, 5)])
+    case(db, 'SELECT * FROM json_populate_record(NULL::pp, \'[1]\')', 'cannot call populate_composite on an array')
+    case(db, "SELECT * FROM json_populate_record(NULL::pp, '5')", 'cannot call populate_composite on a scalar')
+    case(db, "SELECT * FROM jsonb_populate_record(NULL::pp, 'null')", 'cannot call populate_composite on a scalar')
+    state(db, 'SELECT * FROM json_populate_record(NULL::pp, \'{"a": "x"}\')', '22P02',
+          'invalid input syntax for type integer: "x"')
+    state(db, 'SELECT * FROM json_populate_record(NULL::pp, \'{"a": 1.5}\')', '22P02',
+          'invalid input syntax for type integer: "1.5"')
+    state(db, 'SELECT * FROM json_populate_record(NULL::pp, \'{"a": 1e2}\')', '22P02',
+          'invalid input syntax for type integer: "1e2"')
+    state(db, 'SELECT * FROM jsonb_populate_record(NULL::pp, \'{"a": true}\')', '22P02',
+          'invalid input syntax for type integer: "true"')
+    state(db, 'SELECT * FROM json_populate_record(NULL::pp, \'{"a": ""}\')', '22P02',
+          'invalid input syntax for type integer: ""')
+    state(db, 'SELECT * FROM json_populate_record(NULL::pp, \'{"a": 99999999999}\')', '22003',
+          'value "99999999999" is out of range for type integer')
+    state(db, 'SELECT * FROM json_populate_record(NULL::pp, \'{"a": 2147483648}\')', '22003',
+          'value "2147483648" is out of range for type integer')
+    state(db, 'SELECT * FROM json_populate_recordset(NULL::pp, \'{"a": 1}\')', '22023',
+          'cannot call json_populate_recordset on an object')
+    state(db, "SELECT * FROM json_populate_recordset(NULL::pp, '5')", '22023',
+          'cannot call json_populate_recordset on a scalar')
+    state(db, 'SELECT * FROM json_populate_recordset(NULL::pp, \'[{"a": 1}, 2]\')', '22023',
+          'argument of json_populate_recordset must be an array of objects')
+    state(db, 'SELECT * FROM jsonb_populate_recordset(NULL::pp, \'{"a": 1}\')', '22023',
+          'cannot call jsonb_populate_recordset on a non-array')
+    state(db, 'SELECT * FROM jsonb_populate_recordset(NULL::pp, \'[{"a": 1}, [2]]\')', '22023',
+          'argument of jsonb_populate_recordset must be an array of objects')
+    state(db, "SELECT jsonb_populate_record(1, '{}')", '42804',
+          'first argument of jsonb_populate_record must be a row type')
+    state(db, "SELECT json_populate_record(NULL::integer, '{}')", '42804',
+          'first argument of json_populate_record must be a row type')
+    state(db, 'SELECT * FROM json_populate_record(NULL::pp, \'{"a" 1}\')', '22P02',
+          'invalid input syntax for type json')
+    # Fields of a composite type, an array, a varchar, a numeric, json and jsonb.
+    case(db, ('SELECT * FROM json_populate_record(NULL::qq, \'{"x": {"a": 1, "b": "q"}, "y": [1, "2", null], "z": '
+              '"abc", "n": 1.234, "d": {"k": 1}, "j": [1,  2]}\')'),
+         [((1, 'q'), [1, 2, None], 'abc', decimal.Decimal('1.23'), '{"k": 1}', '[1,  2]')])
+    case(db, 'SELECT j FROM jsonb_populate_record(NULL::qq, \'{"j": [1,  2]}\')', [('[1, 2]',)])
+    case(db, ('SELECT x, y FROM json_populate_record(NULL::qq, \'{"x": "(7,w)", "y": "{5,6}"}\') UNION ALL SELECT x, '
+              'y FROM json_populate_record(NULL::qq, \'{"y": []}\')'),
+         [((7, 'w'), [5, 6]), (None, [])])
+    case(db, ('SELECT d, j FROM json_populate_record(NULL::qq, \'{"d": "str", "j": "str"}\') UNION ALL SELECT d, j '
+              'FROM jsonb_populate_record(NULL::qq, \'{"d": null, "j": null}\')'),
+         [('"str"', '"str"'), (None, None)])
+    case(db, 'SELECT * FROM json_populate_record(NULL::qq, \'{"x": 5}\')', 'cannot call populate_composite on a scalar')
+    case(db, 'SELECT * FROM json_populate_record(NULL::qq, \'{"x": [1]}\')',
+         'cannot call populate_composite on an array')
+    state(db, 'SELECT * FROM json_populate_record(NULL::qq, \'{"y": 5}\')', '22P02', 'expected JSON array')
+    state(db, 'SELECT * FROM json_populate_record(NULL::qq, \'{"y": {"a": 1}}\')', '22P02', 'expected JSON array')
+    state(db, 'SELECT * FROM json_populate_record(NULL::qq, \'{"y": [[1], 2]}\')', '22P02', 'expected JSON array')
+    state(db, 'SELECT * FROM json_populate_record(NULL::qq, \'{"y": [1.5]}\')', '22P02',
+          'invalid input syntax for type integer: "1.5"')
+    state(db, 'SELECT * FROM json_populate_record(NULL::qq, \'{"z": "abcd"}\')', '22001')
+    state(db, 'SELECT * FROM json_populate_record(NULL::qq, \'{"n": 12345}\')', '22003')
+    # A domain's rules, an enumerated type's labels, nested bases.
+    case(db, 'SELECT * FROM json_populate_record(NULL::rr, \'{"p": 3}\'), json_populate_record(NULL::rr, \'{"p": '
+             'null}\') AS b (c, d)',
+         [(3, None, None, None)])
+    state(db, 'SELECT * FROM json_populate_record(NULL::rr, \'{"p": 0}\')', '23514', 'posint')
+    case(db, ('SELECT * FROM json_populate_record(NULL::nest, \'{"p": {"a": 1}, "m": "happy", "t": ["x", "y\\"z", '
+              'null], "js": [{"a" :  1}, "s", 2]}\')'),
+         [((1, None), 'happy', ['x', 'y"z', None], ['{"a" :  1}', '"s"', '2'])])
+    state(db, 'SELECT * FROM json_populate_record(NULL::nest, \'{"m": "angry"}\')', '22P02',
+          'invalid input value for enum mood: "angry"')
+    state(db, "SELECT 'angry'::mood", '22P02', 'invalid input value for enum mood: "angry"')
+    case(db, ('SELECT p, m FROM json_populate_record(ROW(ROW(7, \'base\'), \'ok\', NULL, NULL)::nest, \'{"p": {"b": '
+              '"new"}}\') UNION ALL SELECT p, m FROM json_populate_record(ROW(ROW(7, \'base\'), \'ok\', NULL, '
+              'NULL)::nest, \'{"p": null}\')'),
+         [((7, 'new'), 'ok'), (None, 'ok')])
+    # A table's row type: rows to insert, a row of the table as the base.
+    case(db, "CREATE TABLE items (id integer PRIMARY KEY, name text NOT NULL, tags text[], meta jsonb, "
+             "price numeric(8,2))", [])
+    case(db, ('INSERT INTO items SELECT * FROM json_populate_recordset(NULL::items, \'[{"id": 1, "name": "pen", '
+              '"tags": ["a", "b"], "meta": {"c": 1}, "price": 1.5}, {"id": 2, "name": "ink", "price": "2.25"}]\')'),
+         [])
+    case(db, "SELECT * FROM items ORDER BY id",
+         [(1, 'pen', ['a', 'b'], '{"c": 1}', decimal.Decimal('1.50')), (2, 'ink', None, None, decimal.Decimal('2.25'))])
+    case(db, 'SELECT id, (json_populate_record(i, \'{"price": 9}\')).price, json_populate_record(i, \'{"name": '
+             '"x"}\')::text FROM items i ORDER BY id',
+         [(1, decimal.Decimal('9.00'), '(1,x,"{a,b}","{""c"": 1}",1.50)'), (2, decimal.Decimal('9.00'),
+                                                                            '(2,x,,,2.25)')])
+    case(db, "INSERT INTO items SELECT * FROM jsonb_populate_record(NULL::items, ?) RETURNING id, name",
+         [(3, 'cap')], ['{"id": 3, "name": "cap"}'])
+    case(db, "SELECT count(*) FROM json_populate_recordset(NULL::items, ?)", [(2,)],
+         ['[{"id": 7}, {"id": 8}]'])
+    # Laterally: each row's document.
+    case(db, "CREATE TABLE docs (id integer, j json, jb jsonb)", [])
+    case(db, ('INSERT INTO docs VALUES (1, \'{"a": 1, "b": "one"}\', \'{"a": 1, "b": "one"}\'), (2, \'{"a": 2}\', '
+              '\'{"b": "two"}\')'), [])
+    case(db, "SELECT d.id, r.* FROM docs d, json_populate_record(NULL::pp, d.j) AS r ORDER BY d.id",
+         [(1, 1, 'one'), (2, 2, None)])
+    case(db, "SELECT d.id, r.* FROM docs d, jsonb_populate_record(NULL::pp, d.jb) AS r ORDER BY d.id",
+         [(1, 1, 'one'), (2, None, 'two')])
+    case(db, "SELECT d.id, r.* FROM docs d CROSS JOIN LATERAL json_to_record(d.j) AS r (a int, b text) ORDER BY d.id",
+         [(1, 1, 'one'), (2, 2, None)])
+    case(db, ('SELECT d.id, r.a FROM docs d, json_populate_recordset(NULL::pp, (\'[\' || d.j::text || \', {"a": '
+              '9}]\')::json) AS r ORDER BY d.id, r.a'),
+         [(1, 1), (1, 9), (2, 2), (2, 9)])
+    # json_to_record and its kin: members read as populate_record reads them.
+    case(db, 'SELECT * FROM json_to_record(\'{"a":1,"a":2,"b":{"x" :  1}}\') AS x (a int, b json)',
+         [(2, '{"x" :  1}')])
+    case(db, 'SELECT * FROM jsonb_to_record(\'{"a":1,"a":2,"b":{"x" :  1}}\') AS x (a int, b json)',
+         [(2, '{"x": 1}')])
+    case(db, ('SELECT * FROM json_to_record(\'{"a":1, "b": {"a": 2, "b": "q"}, "c": "ab", "d": 1.555, "e": 5}\') AS '
+              'x (a int, b pp, c char(3), d numeric(5,2), e posint)'),
+         [(1, (2, 'q'), 'ab ', decimal.Decimal('1.56'), 5)])
+    case(db, 'SELECT * FROM json_to_recordset(\'[{"a": {"k" : 1}}, {"a": null}]\') AS x (a json)',
+         [('{"k" : 1}',), (None,)])
+    state(db, 'SELECT * FROM json_to_recordset(\'{"a":1}\') AS x (a int)', '22023',
+          'cannot call json_to_recordset on an object')
+    state(db, "SELECT * FROM json_to_recordset('5') AS x (a int)", '22023', 'cannot call json_to_recordset on a scalar')
+    state(db, "SELECT * FROM json_to_recordset('[1]') AS x (a int)", '22023',
+          'argument of json_to_recordset must be an array of objects')
+    state(db, 'SELECT * FROM jsonb_to_recordset(\'{"a": 1}\') AS x (a int)', '22023',
+          'cannot call jsonb_to_recordset on a non-array')
+    state(db, "SELECT * FROM jsonb_to_recordset('[1]') AS x (a int)", '22023',
+          'argument of jsonb_to_recordset must be an array of objects')
+    state(db, "SELECT * FROM json_to_record('[1]') AS x (a int)", '22023', 'cannot call populate_composite on an array')
+    state(db, "SELECT * FROM jsonb_to_record('5') AS x (a int)", '22023', 'cannot call populate_composite on a scalar')
+    state(db, 'SELECT * FROM json_to_record(\'{"a": 0}\') AS x (a posint)', '23514', 'posint')
+    state(db, 'SELECT * FROM json_to_record(\'{"a": "abcd"}\') AS x (a varchar(3))', '22001')
+    state(db, 'SELECT * FROM json_to_record(\'{"a": 1.5}\') AS x (a int)', '22P02',
+          'invalid input syntax for type integer: "1.5"')
+    db.close()
+    # Many rows, read once each.
+    db = dsadb.connect(memory_limit=256 << 20)
+    case(db, "CREATE TABLE big (id integer PRIMARY KEY, v text, n numeric)", [])
+    started = time.monotonic()
+    case(db, ("INSERT INTO big SELECT * FROM json_populate_recordset(NULL::big, (SELECT json_agg(json_build_object("
+              "'id', i, 'v', 'x' || i, 'n', i / 4.0)) FROM generate_series(1, 30000) AS g (i)))"), [])
+    case(db, ("SELECT count(*), sum(r.id) FROM jsonb_populate_recordset(NULL::big, (SELECT jsonb_agg(to_jsonb(b)) "
+              "FROM big b)) AS r"), [(30000, 450015000)])
+    elapsed = time.monotonic() - started
+    if elapsed > 30:
+        raise AssertionError("json_populate_recordset of 30000 objects took %.1f s" % elapsed)
+    case(db, "SELECT count(*), sum(n), max(v) FROM big", [(30000, decimal.Decimal('112503750.00'), 'x9999')])
+    db.close()
+
+
 def special_datetimes(dsadb):
     """PostgreSQL's special date and time input: epoch, allballs, and now,
     today, tomorrow and yesterday from the clock in the session's zone."""
@@ -4709,6 +4912,7 @@ def main():
         array_functions(dsadb)
         operators(dsadb)
         json_records(dsadb)
+        json_populate(dsadb)
         special_datetimes(dsadb)
         custom_settings(dsadb)
         trigger_names(dsadb, cli, work)

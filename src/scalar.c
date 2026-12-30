@@ -149,6 +149,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         return DB_OK;
     }
     if (DB_JSONB_OP(op) || DB_JSON_BUILD_OP(op)) return db_jsonb_type(s, ins, args, out);
+    if (DB_POPULATE_OP(op)) return db_json_populate_type(s, ins, args, out);
     if (DB_DOC_OP(op)) return db_doc_type(s, ins, args, out);
     if (op >= OP_RECORD && op <= OP_RECORD_NULL) return db_record_type(s, ins, args, out);
     if (DB_JSON_OP(op)) {
@@ -1468,6 +1469,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     if (DB_JSON_OP(op)) return db_json_function(stmt, ins, args, out);
     if (DB_DOC_OP(op)) return db_doc_function(stmt, ins, args, out);
     if (DB_JSONB_OP(op) || DB_JSON_BUILD_OP(op)) return db_jsonb_function(stmt, ins, args, out);
+    if (DB_POPULATE_OP(op)) return db_json_populate(stmt, ins, args, out);
     if (op >= OP_RECORD && op <= OP_RECORD_NULL) return db_record_function(stmt, ins, args, out);
     if (op == OP_COLLATE) {
         /* expr COLLATE name: the value under the collation. */

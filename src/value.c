@@ -576,6 +576,24 @@ static db_status_t coerce_operands(db_stmt_t *stmt, db_program_t *program, const
         }
         return DB_OK;
     }
+    if (ins->op == OP_POPULATE && ins->index == 2) {
+        /* jsonb_populate_record's document: an untyped string read as a
+         * jsonb one, a parameter wanting one (json_populate_record's
+         * keeps its string, json text). */
+        size_t root;
+        int wanted;
+        wanted = ins->value.zone == 1 ? DB_JSONB : DB_TEXT;
+        type = (int)stmt->stack[first + 1].u.basic.integer;
+        root = stmt->stack[first + 1].u.basic.text.size;
+        if (type == DB_UNKNOWN) parameter_wants(stmt, program, root, wanted);
+        else if (type == DB_TEXT && wanted == DB_JSONB && untyped_at(program, root)) {
+            int slot;
+            status = coerce_at(stmt, program, root, wanted, &slot);
+            if (status != DB_OK) return status;
+            stmt->stack[first + 1].u.basic.integer = slot;
+        }
+        return DB_OK;
+    }
     if (DB_JSONB_OP(ins->op) || ins->op == OP_JSON_OBJECT_ARRAYS) {
         /* Documents and paths where JSONB's operators take them: an
          * untyped string read as one, a parameter wanting one (and
