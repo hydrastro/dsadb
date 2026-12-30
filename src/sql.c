@@ -3447,6 +3447,8 @@ static int foreign_call(parser_t *p, db_expr_t *expr)
         if (kind == 0) second = unary_call(p, OP_ARRAY, second, expr->offset);
         if (kind == 1) first = unary_call(p, OP_ARRAY, first, expr->offset);
         expr->op = OP_PIPE;
+        /* PostgreSQL's: a NULL array is none (collection.c). */
+        expr->value.zone = 1;
         tail = NULL;
         add_arg(expr, &tail, first);
         add_arg(expr, &tail, second);

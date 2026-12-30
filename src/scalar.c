@@ -711,6 +711,16 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     if (op >= OP_L2_DISTANCE && op <= OP_L2_NORMALIZE) return db_vector_type(s, ins, args, out);
     if (op >= OP_TO_TSVECTOR && op <= OP_MATCH_AGAINST) return db_fts_type(s, ins, args, out);
     if (op >= OP_ST_GEOMFROMTEXT && op <= OP_MBR_EQUALS) return db_spatial_type(s, ins, args, out);
+    if (op == OP_PIPE && (ins->value.u.basic.integer == DB_PIPE_APPEND ||
+                          ins->value.u.basic.integer == DB_PIPE_PREPEND)) {
+        /* PostgreSQL's array || element and element || array. */
+        int append;
+        append = ins->value.u.basic.integer == DB_PIPE_APPEND;
+        if (!db_collection_element_concat_type((int)args[append ? 0 : 1].u.basic.integer,
+                                               (int)args[append ? 1 : 0].u.basic.integer, out))
+            return db_fail(s->db, DB_TYPE, ins->offset, "|| joins an array and an element of its type");
+        return DB_OK;
+    }
     if (op == OP_PIPE && (db_is_collection((int)args[0].u.basic.integer) ||
                           db_is_collection((int)args[1].u.basic.integer))) {
         /* Array concatenation (6.37). */
@@ -1500,7 +1510,8 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     if (op >= OP_TO_TSVECTOR && op <= OP_MATCH_AGAINST) return db_fts_function(stmt, ins, args, out);
     if (op >= OP_ST_GEOMFROMTEXT && op <= OP_MBR_EQUALS) return db_spatial_function(stmt, ins, args, out);
     if (op == OP_PIPE && (db_is_collection(args[0].type) || db_is_collection(args[1].type) ||
-                          db_is_collection(ins->result_type)))
+                          db_is_collection(ins->result_type) || ins->value.u.basic.integer == DB_PIPE_APPEND ||
+                          ins->value.u.basic.integer == DB_PIPE_PREPEND))
         return db_collection_concat(stmt, ins, args, out);
     if ((op == OP_CAST || op == OP_TRY_CAST) && db_is_collection(ins->value.type)) {
         db_status_t status;

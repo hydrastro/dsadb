@@ -796,6 +796,7 @@ SELECT id FROM posts WHERE tags && '{c,go}';                -- tagged c or go
 SELECT ARRAY[1, 1] <@ ARRAY[1], ARRAY[1, 2] && ARRAY[3];    -- true, false
 SELECT tags[2:], tags[:1], array_positions(tags, 'sql') FROM posts;
 SELECT array_sort(ARRAY[3, NULL, 1], true), array_fill(0, ARRAY[3]);
+UPDATE posts SET tags = tags || 'new' WHERE id = 1;          -- {...,new}
 ```
 
 `a[lo:hi]` is PostgreSQL's slice: the elements from lo to hi, either
@@ -807,6 +808,12 @@ array_positions finds every position not distinct from the value (NULL
 finds the NULLs); array_fill takes one dimension, starting at 1;
 PostgreSQL 18's array_reverse and array_sort (descending, and
 nulls_first, which follows descending) and array_to_json are there too.
+`a || x` and `x || a` with an element `x` add it at an end (`ARRAY[1] ||
+2.5` is `numeric[]`), a NULL array taken as empty, as array_append and
+array_prepend do; a quoted string beside an array reads as one
+(`ARRAY[1] || '{2,3}'`). array_append, array_prepend and array_cat take
+a NULL array as empty, as in PostgreSQL; `a || b` of two arrays gives
+NULL when either is (SQL:2023 6.37), where PostgreSQL gives the other.
 Not done: array_shuffle and array_sample, slices on the left of `SET`,
 and arrays of arrays.
 

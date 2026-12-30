@@ -698,6 +698,20 @@ int db_collection_concat_type(int a, int b, int *out)
     return 1;
 }
 
+/* array || element (or element || array): an array of the element type
+ * both have, as PostgreSQL resolves anyarray and anyelement. */
+int db_collection_element_concat_type(int array, int element, int *out)
+{
+    int e;
+    if (known(array) && !db_is_array(array)) return 0;
+    if (db_is_collection(element) || element == DB_PAIR || element == DB_RECORD) return 0;
+    e = known(array) ? db_element_type(array) : DB_NULL;
+    if (e == DB_NULL || e == DB_UNKNOWN) e = element;
+    else if (known(element) && (!db_unify_types(&e, element) || e == DB_UNKNOWN)) return 0;
+    *out = known(e) ? DB_ARRAY + e : DB_ARRAY;
+    return 1;
+}
+
 /* ---- values -------------------------------------------------------- */
 
 /* An element converted to the element type of a collection, by CAST. */
@@ -1535,10 +1549,41 @@ db_status_t db_collection_concat(db_stmt_t *s, const db_instruction_t *ins, cons
     size_t na, nb;
     db_status_t status;
     db_value_clear(out);
-    if (args[0].type == DB_NULL || args[1].type == DB_NULL) return DB_OK;
-    status = db_collection_unpack(s->db, &args[0], &a, &na);
+    if (ins->value.u.basic.integer == DB_PIPE_APPEND || ins->value.u.basic.integer == DB_PIPE_PREPEND) {
+        /* array_append and array_prepend: the element at an end, a NULL
+         * array read as an empty one. */
+        const db_value_t *array, *element;
+        int append;
+        append = ins->value.u.basic.integer == DB_PIPE_APPEND;
+        array = &args[append ? 0 : 1];
+        element = &args[append ? 1 : 0];
+        a = NULL;
+        na = 0;
+        if (array->type != DB_NULL) {
+            status = db_collection_unpack(s->db, array, &a, &na);
+            if (status != DB_OK) return status;
+        }
+        all = (db_value_t *)db_alloc(s->db, (na + 2) * sizeof(*all));
+        if (!all) status = db_alloc_error(s->db);
+        else {
+            if (na) memcpy(all + (append ? 0 : 1), a, na * sizeof(*all));
+            all[append ? na : 0] = *element;
+            status = build(s, ins, ins->result_type, all, na + 1, out);
+        }
+        db_free(s->db, all);
+        db_free(s->db, a);
+        return status;
+    }
+    /* A NULL array makes NULL (6.37), but for PostgreSQL's array_cat,
+     * array_append and array_prepend (value.zone 1), where it is none. */
+    if ((args[0].type == DB_NULL || args[1].type == DB_NULL) &&
+        (ins->value.zone != 1 || (args[0].type == DB_NULL && args[1].type == DB_NULL)))
+        return DB_OK;
+    a = b = NULL;
+    na = nb = 0;
+    status = args[0].type == DB_NULL ? DB_OK : db_collection_unpack(s->db, &args[0], &a, &na);
     if (status != DB_OK) return status;
-    status = db_collection_unpack(s->db, &args[1], &b, &nb);
+    status = args[1].type == DB_NULL ? DB_OK : db_collection_unpack(s->db, &args[1], &b, &nb);
     if (status != DB_OK) { db_free(s->db, a); return status; }
     all = (db_value_t *)db_alloc(s->db, (na + nb + 1) * sizeof(*all));
     if (!all) status = db_alloc_error(s->db);

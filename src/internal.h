@@ -5455,6 +5455,13 @@ db_status_t db_collection_equal(const db_value_t *a, const db_value_t *b, int ne
 int db_collection_comparable(int a, int b);
 int db_collection_assignable(int source, int target);
 int db_collection_concat_type(int a, int b, int *out);
+/* PostgreSQL's array || element and element || array: an OP_PIPE's
+ * value.u.basic.integer when its other operand is no collection
+ * (db_check_program sets it); array_append's and array_prepend's
+ * results, a NULL array read as an empty one. */
+#define DB_PIPE_APPEND 1
+#define DB_PIPE_PREPEND 2
+int db_collection_element_concat_type(int array, int element, int *out);
 db_status_t db_collection_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out);
 db_status_t db_collection_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
                                    db_value_t *out);

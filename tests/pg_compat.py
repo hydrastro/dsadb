@@ -2948,7 +2948,8 @@ def array_sets(dsadb):
 def array_functions(dsadb):
     """PostgreSQL's a[lo:hi] slices and its array functions: array_dims,
     array_ndims, array_positions, array_fill, array_reverse, array_sort
-    and array_to_json."""
+    and array_to_json; array || element and element || array, and
+    array_append, array_prepend and array_cat with NULL arrays."""
     db = dsadb.connect()
     for sql, want in (
             ("(ARRAY[1,2,3,4])[2:3]", [2, 3]), ("(ARRAY[1,2,3,4])[2:]", [2, 3, 4]), ("(ARRAY[1,2,3,4])[:2]", [1, 2]),
@@ -2981,6 +2982,26 @@ def array_functions(dsadb):
     case(db, "INSERT INTO t VALUES (1, ARRAY[5,6,7]), (2, NULL), (3, ARRAY[]::INTEGER[])", [])
     case(db, "SELECT id, a[2:], a[:1], a[?:?] FROM t ORDER BY id",
          [(1, [6, 7], [5], [5, 6]), (2, None, None, None), (3, [], [], [])], [1, 2])
+    # array || element and element || array, array_append and its kin: a
+    # NULL array is none, as in PostgreSQL (array || NULL array stays NULL,
+    # SQL:2023 6.37's).
+    for sql, want in (
+            ("ARRAY[1,2] || 3", [1, 2, 3]), ("0 || ARRAY[1,2]", [0, 1, 2]),
+            ("ARRAY[1,2] || NULL::INTEGER", [1, 2, None]), ("NULL::INTEGER[] || 1", [1]), ("2 || NULL::INTEGER[]", [2]),
+            ("ARRAY[1.5] || 2", [decimal.Decimal("1.5"), decimal.Decimal("2")]),
+            ("pg_typeof(ARRAY[1] || 2.5)::text", "numeric[]"), ("pg_typeof(ARRAY[1] || 3::bigint)::text", "bigint[]"),
+            ("ARRAY['a'] || 'b'::text", ["a", "b"]), ("ARRAY[1] || '{2,3}'", [1, 2, 3]), ("'{0}' || ARRAY[1]", [0, 1]),
+            ("ARRAY[1] || ARRAY[2] || 3 || ARRAY[4]", [1, 2, 3, 4]), ("ARRAY[true] || false", [True, False]),
+            ("array_append(NULL::INTEGER[], 1)", [1]), ("array_prepend(0, NULL::INTEGER[])", [0]),
+            ("array_cat(NULL::INTEGER[], ARRAY[2])", [2]), ("array_cat(ARRAY[1], NULL::INTEGER[])", [1]),
+            ("array_cat(NULL::INTEGER[], NULL::INTEGER[])", None), ("ARRAY[1] || NULL::INTEGER[]", None)):
+        case(db, "SELECT " + sql, [(want,)])
+    case(db, "SELECT ARRAY['a'] || 'b'", "malformed array literal")
+    case(db, "SELECT ARRAY[1] || 'x'::text", "an array and an element")
+    case(db, "UPDATE t SET a = a || id RETURNING id, a", [(1, [5, 6, 7, 1]), (2, [2]), (3, [3])])
+    case(db, "UPDATE t SET a = 0 || a WHERE id = 3 RETURNING a", [([0, 3],)])
+    case(db, ("WITH RECURSIVE r (n, path) AS (SELECT 1, ARRAY[1] UNION ALL SELECT n + 1, path || (n + 1) FROM r "
+              "WHERE n < 4) SELECT path FROM r ORDER BY n DESC LIMIT 1"), [([1, 2, 3, 4],)])
     db.close()
 
 

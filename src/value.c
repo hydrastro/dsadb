@@ -1048,6 +1048,25 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                        jsonb_operand(program, &stmt->stack[top - 2]) &&
                        jsonb_operand(program, &stmt->stack[top - 1]))
                 ins->op = OP_JSONB_CONCAT;
+            else if (ins->op == OP_PIPE) {
+                /* PostgreSQL's array || element and element || array; a
+                 * quoted string beside an array reads as one of its type. */
+                size_t root;
+                int side, other;
+                ins->value.u.basic.integer = 0;
+                side = db_is_array(left) && !db_is_collection(right) ? 1 :
+                       db_is_array(right) && !db_is_collection(left) ? 0 : -1;
+                other = side == 1 ? right : left;
+                root = side >= 0 ? stmt->stack[top - 2 + side].u.basic.text.size : 0;
+                if (side >= 0 && other == DB_TEXT && untyped_at(program, root)) {
+                    int slot;
+                    db_status_t status;
+                    status = coerce_at(stmt, program, root, side ? left : right, &slot);
+                    if (status != DB_OK) return status;
+                    stmt->stack[top - 2 + side].u.basic.integer = slot;
+                } else if (side >= 0 && other != DB_NULL && other != DB_UNKNOWN)
+                    ins->value.u.basic.integer = side ? DB_PIPE_APPEND : DB_PIPE_PREPEND;
+            }
         }
         if (ins->op >= OP_ABS) {
             db_status_t status;
