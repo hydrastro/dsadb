@@ -797,19 +797,242 @@ db_status_t db_average_add(db_t *db, db_average_t *avg, const db_value_t *value,
     return DB_OK;
 }
 
-/* Welford's update keeps the running mean and squared deviations stable. */
+/* a times a small number k (k < 100), in place. */
+static void times_small(magnitude_t *a, unsigned k)
+{
+    unsigned v, carry;
+    int i;
+    carry = 0;
+    for (i = 0; i < a->n; i++) {
+        v = a->d[i] * k + carry;
+        a->d[i] = (unsigned char)(v % 10);
+        carry = v / 10;
+    }
+    while (carry) {
+        a->d[a->n++] = (unsigned char)(carry % 10);
+        carry /= 10;
+    }
+    trim(a);
+}
+
+/* A machine word's digits. */
+static void from_word(magnitude_t *a, unsigned long v)
+{
+    a->n = 0;
+    for (; v; v /= 10) a->d[a->n++] = (unsigned char)(v % 10);
+}
+
+/* Words of 32 bits each, the most significant first, as digits. */
+static void from_words(magnitude_t *a, const unsigned long *w, int count)
+{
+    magnitude_t base, part, next;
+    int i;
+    from_word(&base, 65536UL);
+    multiply(&base, &base, &part);
+    base = part;
+    a->n = 0;
+    for (i = 0; i < count; i++) {
+        multiply(a, &base, &next);
+        from_word(&part, w[i] & 0xFFFFFFFFUL);
+        add(&next, &part);
+        *a = next;
+    }
+}
+
+/* a's floor(sqrt(a)), a digit at a time as by hand: each brings down a
+ * pair of a's digits and takes the largest d with (20 root + d) d at most
+ * what remains. */
+static void square_root(const magnitude_t *a, magnitude_t *root)
+{
+    magnitude_t rem, base, trial, digit;
+    int i, d;
+    root->n = 0;
+    rem.n = 0;
+    for (i = (a->n + 1) / 2; i-- > 0;) {
+        if (rem.n) {
+            memmove(rem.d + 2, rem.d, (size_t)rem.n);
+            rem.n += 2;
+        } else rem.n = 2;
+        rem.d[0] = a->d[2 * i];
+        rem.d[1] = (unsigned char)(2 * i + 1 < a->n ? a->d[2 * i + 1] : 0);
+        trim(&rem);
+        base = *root;
+        times_small(&base, 20);
+        for (d = 9; d > 0; d--) {
+            trial = base;
+            from_word(&digit, (unsigned long)d);
+            add(&trial, &digit);
+            times_small(&trial, (unsigned)d);
+            if (compare(&trial, &rem) <= 0) break;
+        }
+        if (d) subtract(&rem, &trial);
+        if (root->n) shift(root, 1);
+        else if (d) root->n = 1;
+        if (root->n) root->d[0] = (unsigned char)d;
+    }
+}
+
+/* a += b, both signed, at one scale. */
+static void signed_add(magnitude_t *a, int *na, const magnitude_t *b, int nb)
+{
+    magnitude_t t;
+    if (*na == nb) add(a, b);
+    else if (compare(a, b) >= 0) subtract(a, b);
+    else {
+        t = *b;
+        subtract(&t, a);
+        *a = t;
+        *na = nb;
+    }
+    if (!a->n) *na = 0;
+}
+
+/* Adds a square at its scale to the squares' sum. */
+static db_status_t squares_add(db_t *db, db_average_t *avg, magnitude_t *square, int scale)
+{
+    magnitude_t sum;
+    int common;
+    sum.n = avg->squares_length;
+    memcpy(sum.d, avg->squares, (size_t)sum.n);
+    common = scale > avg->squares_scale ? scale : avg->squares_scale;
+    if ((common > avg->squares_scale && sum.n + common - avg->squares_scale > (int)sizeof(avg->squares)) ||
+        square->n + common - scale > (int)sizeof(avg->squares))
+        return db_fail(db, DB_RANGE, 0, "value overflows numeric format");
+    align_scales(&sum, avg->squares_scale, square, scale);
+    add(&sum, square);
+    if (sum.n > (int)sizeof(avg->squares)) return db_fail(db, DB_RANGE, 0, "value overflows numeric format");
+    avg->squares_scale = common;
+    avg->squares_length = sum.n;
+    memcpy(avg->squares, sum.d, (size_t)sum.n);
+    return DB_OK;
+}
+
+#if LONG_MAX > 2147483647L
+/* An exact value's digits as a word below 10^18, its sign and scale: 0
+ * when they do not fit. */
+static int value_word(const db_value_t *v, unsigned long *m, int *negative, int *scale)
+{
+    int i, top;
+    if (v->type == DB_INTEGER) {
+        *negative = v->u.basic.integer < 0;
+        *m = *negative ? 0UL - (unsigned long)v->u.basic.integer : (unsigned long)v->u.basic.integer;
+        *scale = 0;
+        return 1;
+    }
+    top = top_pair(v);
+    if (top > 8) return 0;
+    for (*m = 0, i = top; i >= 0; i--) *m = *m * 100 + v->u.num.pair[i];
+    *negative = v->u.num.negative && *m;
+    *scale = v->u.num.scale;
+    return 1;
+}
+
+/* w += v over words of 64 bits, the least significant first. */
+static void words_add(unsigned long *w, int count, unsigned long v)
+{
+    int i;
+    w[0] += v;
+    if (w[0] >= v) return;
+    for (i = 1; i < count && !++w[i]; i++) {}
+}
+
+/* Words of 64 bits, the least significant first, as digits. */
+static void long_words(magnitude_t *a, const unsigned long *w, int count)
+{
+    unsigned long halves[6];
+    int i;
+    for (i = 0; i < count; i++) {
+        halves[i * 2] = w[count - 1 - i] >> 32;
+        halves[i * 2 + 1] = w[count - 1 - i] & 0xFFFFFFFFUL;
+    }
+    from_words(a, halves, 2 * count);
+}
+
+/* The words' Σx (signed), at their scale, and Σx², at twice it. */
+static void word_sums(const db_average_t *avg, magnitude_t *sum, int *negative, magnitude_t *squares)
+{
+    magnitude_t minus;
+    long_words(sum, avg->word_plus, 2);
+    long_words(&minus, avg->word_minus, 2);
+    *negative = 0;
+    signed_add(sum, negative, &minus, 1);
+    long_words(squares, avg->word_squares, 3);
+}
+
+/* The words' sums go on in digits, once a value does not fit them. */
+static db_status_t words_flush(db_t *db, db_average_t *avg)
+{
+    magnitude_t sum, square;
+    int negative;
+    db_value_t total;
+    db_status_t status;
+    if (avg->words != 1) return DB_OK;
+    avg->words = 2;
+    word_sums(avg, &sum, &negative, &square);
+    if (sum.n > DB_PRECISION) return db_fail(db, DB_RANGE, 0, "value overflows numeric format");
+    /* Added as db_average_add adds a value, uncounted. */
+    pack(&total, DB_DECIMAL, &sum, negative, avg->word_scale);
+    avg->count--;
+    status = db_average_add(db, avg, &total, 0);
+    if (status != DB_OK) return status;
+    return squares_add(db, avg, &square, 2 * avg->word_scale);
+}
+#endif
+
 db_status_t db_variance_add(db_t *db, db_average_t *avg, const db_value_t *value)
 {
-    double x, delta;
+    magnitude_t x, square;
+    int negative, scale;
+    db_status_t status;
     if (avg->count == DB_INTEGER_MAX)
         return db_fail(db, DB_RANGE, 0, "aggregate input count exceeds INTEGER range");
-    x = db_to_double(value);
-    avg->count++;
-    delta = x - avg->mean;
-    avg->mean += delta / (double)avg->count;
-    avg->m2 += delta * (x - avg->mean);
-    if (!finite_real(avg->m2)) return db_fail(db, DB_RANGE, 0, "variance overflow");
-    return DB_OK;
+    if (value->type == DB_DOUBLE) {
+        /* Welford's update keeps the running mean and squared deviations
+         * stable. */
+        double v, delta;
+        v = value->u.real;
+        avg->approximate = 1;
+        avg->count++;
+        delta = v - avg->mean;
+        avg->mean += delta / (double)avg->count;
+        avg->m2 += delta * (v - avg->mean);
+        if (!finite_real(avg->m2)) return db_fail(db, DB_RANGE, 0, "variance overflow");
+        return DB_OK;
+    }
+#if LONG_MAX > 2147483647L
+    if (avg->words != 2) {
+        /* While the values fit words at one scale: their sums there. */
+        unsigned long m, high, low, a1, a0, middle;
+        if (value_word(value, &m, &negative, &scale) && (!avg->words || scale == avg->word_scale)) {
+            words_add(negative ? avg->word_minus : avg->word_plus, 2, m);
+            if (!(m >> 32)) words_add(avg->word_squares, 3, m * m);
+            else {
+                /* m² in two words: m = a1 2^32 + a0. */
+                a1 = m >> 32;
+                a0 = m & 0xFFFFFFFFUL;
+                middle = 2 * a1 * a0;
+                low = a0 * a0;
+                high = a1 * a1 + (middle >> 32);
+                low += middle << 32;
+                if (low < (middle << 32)) high++;
+                words_add(avg->word_squares, 3, low);
+                words_add(avg->word_squares + 1, 2, high);
+            }
+            avg->words = 1;
+            avg->word_scale = scale;
+            avg->count++;
+            return DB_OK;
+        }
+        status = words_flush(db, avg);
+        if (status != DB_OK) return status;
+        avg->words = 2;
+    }
+#endif
+    status = db_average_add(db, avg, value, 0);
+    if (status != DB_OK) return status;
+    unpack(value, &x, &negative, &scale);
+    multiply(&x, &x, &square);
+    return squares_add(db, avg, &square, 2 * scale);
 }
 
 /* Welford's update for two variables: the co-moment uses the old X
@@ -839,8 +1062,10 @@ static void pair_result(db_aggregate_kind_t kind, const db_average_t *avg, db_va
     double n, r;
     db_value_clear(out);
     if (kind == AGG_REGR_COUNT) {
+        /* A BIGINT, as PostgreSQL's. */
         out->type = DB_INTEGER;
         out->u.basic.integer = (long)avg->count;
+        db_widen(out, DB_BIGINT);
         return;
     }
     if (!avg->count || (kind == AGG_COVAR_SAMP && avg->count < 2)) return;
@@ -878,19 +1103,118 @@ static void pair_result(db_aggregate_kind_t kind, const db_average_t *avg, db_va
     out->u.real = r;
 }
 
-void db_aggregate_result(db_aggregate_kind_t kind, const db_average_t *avg, db_value_t *out)
+/* num, at scale ns, over den, rounded half away from zero at scale. */
+static db_status_t rounded_quotient(db_t *db, const magnitude_t *num, int ns, const magnitude_t *den, int scale,
+                                    magnitude_t *q)
+{
+    magnitude_t a, b, rem;
+    a = *num;
+    b = *den;
+    if (a.n + (scale > ns ? scale - ns : 0) > (int)sizeof(a.d) - 2 ||
+        b.n + (ns > scale ? ns - scale : 0) > (int)sizeof(b.d) - 2)
+        return db_fail(db, DB_RANGE, 0, "value overflows numeric format");
+    if (scale >= ns) shift(&a, scale - ns);
+    else shift(&b, ns - scale);
+    divide(&a, &b, q, &rem);
+    add(&rem, &rem);
+    if (compare(&rem, &b) >= 0) increment(q);
+    return DB_OK;
+}
+
+/* VAR and STDDEV of exact values, a DECIMAL, as PostgreSQL's numeric
+ * aggregates compute them: (n Σx² - (Σx)²) over n (n - 1), or over n² for
+ * the population, at the scale its division picks, rounded; the standard
+ * deviation the square root of that, at that scale. A scale too large for
+ * the digits a decimal holds is cut, rounding once. */
+static db_status_t exact_variance(db_t *db, db_aggregate_kind_t kind, const db_average_t *avg, db_value_t *out)
+{
+    magnitude_t s1, s2, count, a, b, den, q, m, root;
+    int negative, scale1, scale2, target, scale, digit, places;
+    unsigned long n;
+    n = avg->count;
+#if LONG_MAX > 2147483647L
+    if (avg->words == 1) {
+        word_sums(avg, &s1, &negative, &s2);
+        scale1 = avg->word_scale;
+        scale2 = 2 * scale1;
+    } else
+#endif
+    {
+        s1.n = avg->length;
+        memcpy(s1.d, avg->digits, (size_t)s1.n);
+        scale1 = avg->scale;
+        s2.n = avg->squares_length;
+        memcpy(s2.d, avg->squares, (size_t)s2.n);
+        scale2 = avg->squares_scale;
+    }
+    from_word(&count, n);
+    multiply(&count, &s2, &a);
+    multiply(&s1, &s1, &b);
+    target = 2 * scale1 > scale2 ? 2 * scale1 : scale2;
+    if (a.n + target - scale2 > (int)sizeof(a.d) - 2 || b.n + target - 2 * scale1 > (int)sizeof(b.d) - 2)
+        return db_fail(db, DB_RANGE, 0, "value overflows numeric format");
+    shift(&a, target - scale2);
+    shift(&b, target - 2 * scale1);
+    db_value_clear(out);
+    if (compare(&a, &b) <= 0) {
+        /* No spread (or rounding's below none): 0. */
+        out->type = DB_DECIMAL;
+        return DB_OK;
+    }
+    subtract(&a, &b);
+    from_word(&den, kind == AGG_VAR_SAMP || kind == AGG_STDDEV_SAMP ? n * (n - 1) : n * n);
+    scale = division_scale(&a, target, &den, 0);
+    if (rounded_quotient(db, &a, target, &den, scale, &q) != DB_OK) return DB_RANGE;
+    if (kind == AGG_VAR_POP || kind == AGG_VAR_SAMP) {
+        while (q.n > DB_PRECISION) {
+            if (!scale) return db_fail(db, DB_RANGE, 0, "value overflows numeric format");
+            scale = q.n - DB_PRECISION > scale ? 0 : scale - (q.n - DB_PRECISION);
+            if (rounded_quotient(db, &a, target, &den, scale, &q) != DB_OK) return DB_RANGE;
+        }
+        pack(out, DB_DECIMAL, &q, 0, scale);
+        return DB_OK;
+    }
+    /* The root of the variance at its scale, to a digit past it, then
+     * rounded: as many places as fit. */
+    for (places = scale;; places--) {
+        m = q;
+        if (2 * (places + 1) >= scale) {
+            if (m.n + 2 * (places + 1) - scale > (int)sizeof(m.d) - 2)
+                return db_fail(db, DB_RANGE, 0, "value overflows numeric format");
+            shift(&m, 2 * (places + 1) - scale);
+        } else shift(&m, 2 * (places + 1) - scale);
+        square_root(&m, &root);
+        digit = root.n ? root.d[0] : 0;
+        shift(&root, -1);
+        if (digit >= 5) increment(&root);
+        if (root.n <= DB_PRECISION) break;
+        if (!places) return db_fail(db, DB_RANGE, 0, "value overflows numeric format");
+    }
+    pack(out, DB_DECIMAL, &root, 0, places);
+    return DB_OK;
+}
+
+db_status_t db_aggregate_result(db_t *db, db_aggregate_kind_t kind, const db_average_t *avg, db_value_t *out)
 {
     double variance;
     unsigned long n;
-    if (kind == AGG_AVG) { db_average_result(avg, out); return; }
-    if (DB_PAIR_AGGREGATE(kind)) { pair_result(kind, avg, out); return; }
+    if (kind == AGG_AVG) {
+        db_average_result(avg, out);
+        return DB_OK;
+    }
+    if (DB_PAIR_AGGREGATE(kind)) {
+        pair_result(kind, avg, out);
+        return DB_OK;
+    }
     db_value_clear(out);
     n = avg->count;
-    if (!n || ((kind == AGG_VAR_SAMP || kind == AGG_STDDEV_SAMP) && n < 2)) return;
+    if (!n || ((kind == AGG_VAR_SAMP || kind == AGG_STDDEV_SAMP) && n < 2)) return DB_OK;
+    if (!avg->approximate) return exact_variance(db, kind, avg, out);
     variance = avg->m2 / (double)(kind == AGG_VAR_SAMP || kind == AGG_STDDEV_SAMP ? n - 1 : n);
     if (variance < 0) variance = 0;
     out->type = DB_DOUBLE;
     out->u.real = kind == AGG_STDDEV_POP || kind == AGG_STDDEV_SAMP ? sqrt(variance) : variance;
+    return DB_OK;
 }
 
 void db_average_result(const db_average_t *avg, db_value_t *out)

@@ -7860,7 +7860,7 @@ db_status_t db_compile(db_stmt_t *s)
             if (DB_AVERAGE_STATE(agg->kind)) {
                 s->has_average = 1;
                 agg->average_offset = s->aggregate_state_bytes - i * sizeof(db_value_t);
-                s->aggregate_state_bytes += sizeof(db_average_t);
+                s->aggregate_state_bytes += DB_AVERAGE_BYTES(agg->kind);
             } else if (DB_SKETCH_STATE(agg->kind)) {
                 /* 2^precision bytes, at least 16: what follows stays aligned. */
                 s->has_average = 1;

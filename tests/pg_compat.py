@@ -2288,6 +2288,52 @@ def smallint_types(dsadb):
     db.close()
 
 
+
+def numeric_statistics(dsadb):
+    """SUM of BIGINT and the statistical aggregates of exact values are
+    numeric, as in PostgreSQL 17, to its last digit: the sum goes on past
+    BIGINT's range; VAR and STDDEV come from the exact sums at the scale
+    PostgreSQL's division picks, a window's too; of DOUBLEs they stay
+    double precision. SIGN of an integer is double precision, ABS and SIGN
+    of NULL too, and REGR_COUNT is a bigint."""
+    db = dsadb.connect()
+    q = db.execute
+    q("CREATE TABLE g (s smallint, i integer, b bigint, n numeric, d float8)")
+    q("INSERT INTO g VALUES (1, 2, 9223372036854775807, 1.5, 2.5), (3, 4, 1, 2.25, 3), (NULL, NULL, NULL, NULL, NULL)")
+    case(db, "SELECT pg_typeof(sum(s)), pg_typeof(sum(i)), pg_typeof(sum(b)), pg_typeof(sum(n)), pg_typeof(sum(d)), "
+             "pg_typeof(avg(b)), pg_typeof(stddev(s)), pg_typeof(variance(i)), pg_typeof(stddev_pop(b)), "
+             "pg_typeof(var_samp(n)), pg_typeof(stddev(d)), pg_typeof(regr_count(d, d)) FROM g",
+         [("bigint", "bigint", "numeric", "numeric", "double precision", "numeric", "numeric", "numeric", "numeric",
+           "numeric", "double precision", "bigint")])
+    case(db, "SELECT sum(b)::text, avg(b)::text, avg(i)::text, stddev(s)::text, stddev(i)::text, stddev(b)::text, "
+             "stddev(n)::text, variance(s)::text, var_pop(i)::text, stddev_pop(b)::text, var_samp(n)::text, "
+             "var_pop(b)::text FROM g",
+         [("9223372036854775808", "4611686018427387904", "3.0000000000000000", "1.4142135623730950",
+           "1.4142135623730950", "6521908912666391105", "0.53033008588991064330", "2.0000000000000000",
+           "1.00000000000000000000", "4611686018427387903", "0.28125000000000000000",
+           "21267647932558653957237540927630737409")])
+    case(db, "SELECT (sum(b) OVER ())::text, (avg(b) OVER ())::text, (stddev(i) OVER ())::text FROM g LIMIT 1",
+         [("9223372036854775808", "4611686018427387904", "1.4142135623730950")])
+    case(db, "SELECT avg(x)::text, stddev(x)::text, variance(x)::text, stddev_pop(x)::text, var_pop(x)::text "
+             "FROM (VALUES (1::bigint), (2), (4)) t(x)",
+         [("2.3333333333333333", "1.5275252316519467", "2.3333333333333333", "1.2472191289246471",
+           "1.5555555555555556")])
+    case(db, "SELECT avg(x)::text, stddev(x)::text FROM (VALUES (1.5), (2.25), (4)) t(x)",
+         [("2.5833333333333333", "1.2829003598617210")])
+    case(db, "SELECT stddev(x)::text, var_pop(x)::text, variance(x)::text, stddev(DISTINCT x)::text "
+             "FROM (VALUES (7), (7), (7)) t(x)", [("0", "0", "0", None)])
+    case(db, "SELECT stddev(x), var_pop(x)::text, stddev_samp(x) FROM (VALUES (5)) t(x)", [(None, "0", None)])
+    case(db, "SELECT stddev(x)::text, variance(x)::text FROM (VALUES (0.000001), (0.000002), (0.000004)) t(x)",
+         [("0.0000015275252316519466579518", "0.0000000000023333333333333333")])
+    case(db, "SELECT sum(x)::text, pg_typeof(sum(x)) FROM (VALUES (9223372036854775807::bigint), "
+             "(9223372036854775807), (-1)) t(x)", [("18446744073709551613", "numeric")])
+    case(db, "SELECT pg_typeof(sign(i)), pg_typeof(sign(b)), pg_typeof(sign(n)), pg_typeof(sign(d)), sign(-5), "
+             "sign(0::bigint), sign(-2.5)::text, pg_typeof(abs(NULL)), pg_typeof(sign(NULL)), pg_typeof(abs(i)), "
+             "pg_typeof(abs(b)) FROM g LIMIT 1",
+         [("double precision", "double precision", "numeric", "double precision", -1.0, 0.0, "-1", "double precision",
+           "double precision", "integer", "bigint")])
+    db.close()
+
 def statement_trigger_events(dsadb):
     """A statement trigger for several events fires once for each event a
     MERGE's clauses or an upsert can cause, in PostgreSQL 17's order
@@ -3271,6 +3317,7 @@ def main():
         fuzzystrmatch_codes(dsadb)
         before_trigger_writes(dsadb)
         smallint_types(dsadb)
+        numeric_statistics(dsadb)
         type_names(dsadb)
         recursive_reads(dsadb)
         computed_defaults(dsadb, work)

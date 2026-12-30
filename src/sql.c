@@ -1797,6 +1797,7 @@ static void interval_constant(parser_t *p, const char *text, size_t size, int qu
 
 static void cast_target(parser_t *p, db_expr_t *expr, int close);
 static db_expr_t *unary_call(parser_t *p, db_op_t op, db_expr_t *operand, size_t offset);
+static db_expr_t *presence(parser_t *p, db_expr_t *count, size_t offset);
 
 /* MySQL's INTERVAL expr unit (DATE_ADD (d, INTERVAL 1 MONTH), d +
  * INTERVAL n DAY): expr times one unit; a compound unit (DAY_HOUR,
@@ -2807,6 +2808,22 @@ static db_time_unit_t datepart_unit(const parser_t *p)
 }
 
 /* A node applying op to one operand, as a one-argument function. */
+/* LEAST (count, 1) of a collection's CARDINALITY: 1 when it has elements,
+ * else 0, an INTEGER (SIGN is a DOUBLE). */
+static db_expr_t *presence(parser_t *p, db_expr_t *count, size_t offset)
+{
+    db_expr_t *least, *one, *tail;
+    least = node(p, OP_LEAST, offset);
+    one = node(p, OP_LITERAL, offset);
+    if (!least || !one || !count) return NULL;
+    one->value.type = DB_INTEGER;
+    one->value.u.basic.integer = 1;
+    tail = NULL;
+    add_arg(least, &tail, count);
+    add_arg(least, &tail, one);
+    return least;
+}
+
 static db_expr_t *unary_call(parser_t *p, db_op_t op, db_expr_t *operand, size_t offset)
 {
     db_expr_t *call, *tail;
@@ -3294,7 +3311,7 @@ static int foreign_call(parser_t *p, db_expr_t *expr)
         }
         advance(p);
         expect(p, TK_RPAREN);
-        if (lower) count = unary_call(p, OP_SIGN, count, expr->offset);
+        if (lower) count = presence(p, count, expr->offset);
         zero = node(p, OP_LITERAL, expr->offset);
         if (!zero || !count) return 1;
         zero->value.type = DB_INTEGER;
@@ -3315,7 +3332,7 @@ static int foreign_call(parser_t *p, db_expr_t *expr)
         advance(p);
         count = unary_call(p, OP_CARDINALITY, expression(p, 0), expr->offset);
         expect(p, TK_RPAREN);
-        if (!dims) count = unary_call(p, OP_SIGN, count, expr->offset);
+        if (!dims) count = presence(p, count, expr->offset);
         zero = node(p, OP_LITERAL, expr->offset);
         inner = dims ? node(p, OP_NULLIF, expr->offset) : expr;
         open = dims ? node(p, OP_LITERAL, expr->offset) : NULL;

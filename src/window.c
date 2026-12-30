@@ -894,19 +894,22 @@ static db_status_t state_add(db_stmt_t *s, const db_window_t *w, db_aggregate_t 
     return db_fold_value(s, agg, &st->value, v);
 }
 
-static void state_result(db_t *db, const db_window_t *w, const window_state_t *st, db_value_t *out)
+static db_status_t state_result(db_t *db, const db_window_t *w, const window_state_t *st, db_value_t *out)
 {
+    db_status_t status;
     if (w->aggregate == AGG_AVG && st->value.type == DB_INTERVAL) {
         /* PostgreSQL's interval: the sum over the count. */
         (void)db_pgi_scale(db, &st->value, (double)st->average.count, 1, 0, out);
-        return;
+        return DB_OK;
     }
     if (DB_AVERAGE_STATE(w->aggregate)) {
-        db_aggregate_result(w->aggregate, &st->average, out);
+        status = db_aggregate_result(db, w->aggregate, &st->average, out);
+        if (status != DB_OK) return status;
         /* AVG of intervals averages their months or seconds. */
         if (w->aggregate == AGG_AVG && w->args[0] && db_is_interval(w->args[0]->type))
             db_interval_average(db, w->args[0]->type, out);
     } else *out = st->value;
+    return DB_OK;
 }
 
 static db_status_t fold_range(window_ctx_t *c, const db_window_t *w, db_aggregate_t *agg,
@@ -1170,13 +1173,15 @@ static db_status_t aggregate_partition(window_ctx_t *c, const db_window_t *w)
                 if (f.hi[0] > previous_hi) {
                     status = fold_range(c, w, &agg, &running, previous_hi, f.hi[0]);
                     if (status != DB_OK) return status;
-                    state_result(c->s->db, w, &running, &result);
+                    status = state_result(c->s->db, w, &running, &result);
+                    if (status != DB_OK) return status;
                 }
             } else {
                 state_init(w, &running);
                 status = fold_range(c, w, &agg, &running, f.lo[0], f.hi[0]);
                 if (status != DB_OK) return status;
-                state_result(c->s->db, w, &running, &result);
+                status = state_result(c->s->db, w, &running, &result);
+                if (status != DB_OK) return status;
             }
             valid = 1;
             previous_lo = f.lo[0];
@@ -1187,7 +1192,8 @@ static db_status_t aggregate_partition(window_ctx_t *c, const db_window_t *w)
                 status = fold_range(c, w, &agg, &other, f.lo[i], f.hi[i]);
                 if (status != DB_OK) return status;
             }
-            state_result(c->s->db, w, &other, &result);
+            status = state_result(c->s->db, w, &other, &result);
+            if (status != DB_OK) return status;
             valid = 0;
         }
         CELL(c, j, w->slot) = result;

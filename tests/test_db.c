@@ -2519,7 +2519,8 @@ static void test_sql_extensions(void)
     scalar(db, "SELECT (CASE WHEN TRUE THEN 2 ELSE 4 END)*COALESCE(NULL,3)", DB_INTEGER, 6);
     scalar(db, "SELECT GREATEST(NULL,-1,LEAST(NULL,3,7))", DB_INTEGER, 3);
     scalar(db, "SELECT MOD(-2147483648,-1)", DB_INTEGER, 0);
-    scalar(db, "SELECT SIGN(-17)%2", DB_INTEGER, -1);
+    /* SIGN of an INTEGER is a DOUBLE, as PostgreSQL's. */
+    scalar(db, "SELECT CAST(SIGN(-17) AS INTEGER)%2", DB_INTEGER, -1);
     scalar(db, "SELECT OCTET_LENGTH(LTRIM(RTRIM('  ab  ')))", DB_INTEGER, 2);
     scalar(db, "SELECT 'ABC' NOT LIKE 'a%'", DB_BOOLEAN, 1);
     /* An underscore is one character, of any length in UTF-8. */
@@ -3570,7 +3571,8 @@ static void test_derived_queries(void)
     db = open_db(NULL);
     execute(db, "CREATE TABLE t(k INT PRIMARY KEY, label VARCHAR(3))");
     execute(db, "INSERT INTO t VALUES(1,'a'),(2,'b'),(3,'a')");
-    scalar(db, "SELECT SUM(n) FROM (SELECT label, COUNT(*) AS n FROM t GROUP BY label) AS g",
+    /* A SUM of BIGINT counts is a DECIMAL, as PostgreSQL's numeric. */
+    scalar(db, "SELECT CAST(SUM(n) AS BIGINT) FROM (SELECT label, COUNT(*) AS n FROM t GROUP BY label) AS g",
            DB_BIGINT, 3);
     scalar(db, "SELECT COUNT(*) FROM t LEFT JOIN (VALUES (1),(1),(2)) v(k) USING(k)",
            DB_BIGINT, 4);
@@ -8607,8 +8609,8 @@ static void test_binary_set_functions(void)
         scalar(db, "SELECT ABS(REGR_R2(y, x) - 12.25e0 / 13) < 1e-12 FROM p WHERE g = 1", DB_BOOLEAN, 1);
         scalar(db, "SELECT REGR_AVGX(y, x) = 2e0 AND REGR_AVGY(y, x) = 4e0 AND REGR_SXX(y, x) = 2e0 AND "
                    "REGR_SYY(y, x) = 6.5e0 AND REGR_SXY(y, x) = 3.5e0 FROM p WHERE g = 1", DB_BOOLEAN, 1);
-        scalar(db, "SELECT REGR_COUNT(y, x) FROM p", DB_INTEGER, 6);
-        scalar(db, "SELECT REGR_COUNT(y, x) FROM p WHERE FALSE", DB_INTEGER, 0);
+        scalar(db, "SELECT REGR_COUNT(y, x) FROM p", DB_BIGINT, 6);
+        scalar(db, "SELECT REGR_COUNT(y, x) FROM p WHERE FALSE", DB_BIGINT, 0);
         scalar(db, "SELECT CORR(y, x) FROM p WHERE FALSE", DB_NULL, 0);
         /* One pair, or no spread in X, leaves the ratios undefined. */
         scalar(db, "SELECT COVAR_SAMP(y, x) FROM p WHERE g = 2", DB_NULL, 0);

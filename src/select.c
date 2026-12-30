@@ -1653,11 +1653,12 @@ static void sketch_result(const db_aggregate_t *agg, db_value_t *slot)
     slot->u.basic.integer = (long)(estimate + 0.5);
 }
 
-static void finish_averages(db_stmt_t *s, db_value_t *state)
+static db_status_t finish_averages(db_stmt_t *s, db_value_t *state)
 {
     db_aggregate_t *agg;
+    db_status_t status;
     size_t i;
-    if (!s->has_average) return;
+    if (!s->has_average) return DB_OK;
     for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
         agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
         if (DB_SKETCH_STATE(agg->kind)) sketch_result(agg, &state[i]);
@@ -1667,12 +1668,14 @@ static void finish_averages(db_stmt_t *s, db_value_t *state)
             continue;
         }
         if (DB_AVERAGE_STATE(agg->kind)) {
-            db_aggregate_result(agg->kind, average_state(agg, &state[i]), &state[i]);
+            status = db_aggregate_result(s->db, agg->kind, average_state(agg, &state[i]), &state[i]);
+            if (status != DB_OK) return status;
             /* AVG of intervals averages their months or seconds. */
             if (agg->kind == AGG_AVG && agg->argument && db_is_interval(agg->argument->type))
                 db_interval_average(s->db, agg->argument->type, &state[i]);
         }
     }
+    return DB_OK;
 }
 
 static void init_aggregates(db_stmt_t *s, db_value_t *state)
@@ -1682,7 +1685,7 @@ static void init_aggregates(db_stmt_t *s, db_value_t *state)
     for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
         agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
         db_value_clear(&state[i]);
-        if (DB_AVERAGE_STATE(agg->kind)) memset(average_state(agg, &state[i]), 0, sizeof(db_average_t));
+        if (DB_AVERAGE_STATE(agg->kind)) memset(average_state(agg, &state[i]), 0, DB_AVERAGE_BYTES(agg->kind));
         if (DB_SKETCH_STATE(agg->kind)) memset(average_state(agg, &state[i]), 0, (size_t)1 << agg->precision);
         if (agg->kind == AGG_COUNT || agg->kind == AGG_COUNT_IF || DB_SKETCH_STATE(agg->kind))
             state[i].type = DB_INTEGER;
@@ -1808,6 +1811,8 @@ db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, 
     db_value_t sum;
     db_status_t status;
     int cmp;
+    /* A SUM of BIGINTs is a DECIMAL (db_aggregate_type), the digits alike. */
+    if (agg->kind == AGG_SUM && value.type == DB_BIGINT) value.type = DB_DECIMAL;
     /* SUM of INTEGERs that stays in range: the common case, directly. */
     if (agg->kind == AGG_SUM && value.type == DB_INTEGER && state->type == DB_INTEGER &&
         !(value.u.basic.integer > 0 && state->u.basic.integer > DB_INTEGER_MAX - value.u.basic.integer) &&
@@ -1984,7 +1989,8 @@ static db_status_t accumulate(db_stmt_t *s, db_value_t *state, const db_value_t 
 static db_status_t finish_group(db_stmt_t *s, const db_value_t *row, db_value_t *state)
 {
     db_status_t status;
-    finish_averages(s, state);
+    status = finish_averages(s, state);
+    if (status != DB_OK) return status;
     s->aggregate_values = state;
     status = predicate(s, s->having_predicate, row);
     if (status == DB_ROW) status = append_result(s, row);
@@ -3273,8 +3279,8 @@ static db_status_t next_group(db_stmt_t *s)
         if (status != DB_OK) return status;
         status = db_distinct_finish(s, g->state);
         if (status == DB_OK) status = db_ordered_finish(s, g->state);
+        if (status == DB_OK) status = finish_averages(s, g->state);
         if (status != DB_OK) return status;
-        finish_averages(s, g->state);
         s->aggregate_values = g->state;
         status = predicate(s, s->having_predicate, g->keys);
         if (status != DB_DONE) return status;
@@ -3737,7 +3743,8 @@ static db_status_t hybrid_next(db_stmt_t *s, const db_value_t **keys)
             s->hybrid_phase = s->group_cursor ? 2 : 3;
             break;
         }
-        finish_averages(s, (db_value_t *)stored_value);
+        status = finish_averages(s, (db_value_t *)stored_value);
+        if (status != DB_OK) return status;
         s->aggregate_values = (db_value_t *)stored_value;
         status = predicate(s, s->having_predicate, (const db_value_t *)stored_key);
         if (status == DB_ROW) { *keys = (const db_value_t *)stored_key; return DB_ROW; }

@@ -15,7 +15,7 @@ db_status_t db_aggregate_type(db_t *db, db_aggregate_kind_t kind, int result,
 {
     if (DB_PAIR_AGGREGATE(kind)) {
         if (result != DB_PAIR) return db_fail(db, DB_TYPE, offset, "aggregate requires two numeric inputs");
-        *out = kind == AGG_REGR_COUNT ? DB_INTEGER : DB_DOUBLE;
+        *out = kind == AGG_REGR_COUNT ? DB_BIGINT : DB_DOUBLE;
         return DB_OK;
     }
     if (DB_HYPOTHETICAL(kind)) {
@@ -64,7 +64,12 @@ db_status_t db_aggregate_type(db_t *db, db_aggregate_kind_t kind, int result,
     if ((kind == AGG_SUM || kind == AGG_AVG || kind >= AGG_VAR_POP) &&
         !accepts(result, DB_INTEGER) && !db_is_wide(result) && result != DB_DOUBLE)
         return db_fail(db, DB_TYPE, offset, "aggregate requires numeric input");
-    if (kind >= AGG_VAR_POP) { *out = DB_DOUBLE; return DB_OK; }
+    if (kind >= AGG_VAR_POP) {
+        /* Of exact values a DECIMAL, as PostgreSQL's numeric; of DOUBLEs
+         * a DOUBLE. */
+        *out = result == DB_DOUBLE ? DB_DOUBLE : DB_DECIMAL;
+        return DB_OK;
+    }
     if (kind == AGG_EVERY || kind == AGG_BOOL_OR) {
         if (!accepts(result, DB_BOOLEAN))
             return db_fail(db, DB_TYPE, offset, "aggregate requires BOOLEAN");
@@ -81,6 +86,9 @@ db_status_t db_aggregate_type(db_t *db, db_aggregate_kind_t kind, int result,
         result = DB_BIGINT;
     }
     if (kind == AGG_AVG) result = result == DB_DOUBLE ? DB_DOUBLE : DB_DECIMAL;
+    /* SUM of BIGINTs is a DECIMAL, as PostgreSQL's sum of int8 is numeric:
+     * it goes on past BIGINT's range (db_fold_value). */
+    if (kind == AGG_SUM && result == DB_BIGINT) result = DB_DECIMAL;
     /* COUNT, and SUM of INTEGERs, are BIGINT, as PostgreSQL's count and
      * sum of int4. Their states fold as INTEGERs while in range and become
      * BIGINT past it (db_count_add); an INTEGER state reads as BIGINT. */

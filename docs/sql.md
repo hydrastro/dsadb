@@ -167,10 +167,11 @@ functions validate UTF-8 and propagate NULL.
   domain's default stays a fixed value.
 - `COUNT` returns BIGINT, as do `SUM` of INTEGER (and SMALLINT) values and
   `COUNT_IF`, as PostgreSQL's `count` and `sum` of `int4`: a sum past the
-  INTEGER range goes on, and a count past it too. `SUM` of BIGINT stays
-  BIGINT (PostgreSQL's is `numeric`), of DECIMAL DECIMAL and of DOUBLE
-  DOUBLE. Counts and sums are folded as INTEGERs while they fit, so the
-  usual aggregates cost what they did.
+  INTEGER range goes on, and a count past it too. `SUM` of BIGINT is a
+  DECIMAL, as PostgreSQL's `numeric`, and goes on past BIGINT's range;
+  of DECIMAL it is DECIMAL and of DOUBLE DOUBLE. Counts and sums are
+  folded as INTEGERs while they fit, so the usual aggregates cost what
+  they did.
 - `AVG(expr)` returns DECIMAL and accepts `DISTINCT` and `FILTER (WHERE …)`.
   NULL inputs are skipped. Empty input yields NULL. Each group uses a widened
   exact sum. Division rounds halfway away from zero at the greater of six
@@ -729,16 +730,26 @@ alike. `tests/mixed_keys.py` checks these paths against a model.
 | `SIN`, `COS`, `TAN`, `COT`, `ASIN`, `ACOS`, `ATAN`, `ATAN2(y, x)` | Trigonometry in radians |
 | `DEGREES`, `RADIANS`, `PI()` | Angle conversion |
 | `POWER(x, y)` | DOUBLE unless an exact base meets an INTEGER exponent |
-| `STDDEV`/`STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE`/`VAR_SAMP`, `VAR_POP` | Aggregates over any numeric input, with DISTINCT and FILTER |
+| `STDDEV`/`STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE`/`VAR_SAMP`, `VAR_POP` | Aggregates over any numeric input, with DISTINCT and FILTER: a DECIMAL of exact input, a DOUBLE of DOUBLEs |
 
 `SUM`, `MIN`, `MAX` and `AVG` of a DOUBLE return a DOUBLE. `ROUND`, `TRUNC`,
-`FLOOR`, `CEIL`, `ABS`, `SIGN` and `MOD` accept DOUBLE. `PERCENT_RANK` and
+`FLOOR`, `CEIL`, `ABS`, `SIGN` and `MOD` accept DOUBLE. `SIGN` of a DECIMAL
+is a DECIMAL and of other numbers a DOUBLE, as in PostgreSQL. `PERCENT_RANK` and
 `CUME_DIST` return DOUBLE. CAST between DOUBLE and the exact types
 rounds half away from zero and checks the target range. `CAST(x AS TEXT)`
 and result vectors use the shortest decimal that converts back to the same
 binary value, independent of the C locale. Bind with `db_bind_double`.
-The statistical aggregates use Welford's algorithm. Storage writes the eight
-IEEE 754 bytes in little-endian order.
+The statistical aggregates of DOUBLEs use Welford's algorithm. Of exact
+values (SMALLINT, INTEGER, BIGINT, DECIMAL) they are exact, as PostgreSQL's
+numeric ones: the count n, the sum and the sum of squares give
+(n Σx² - (Σx)²) / (n (n - 1)), or / n² for the population, at the scale
+PostgreSQL's division picks (16 significant digits at least, and the
+inputs' own scale twice), rounded half away from zero; the standard
+deviation is its square root at that scale, so results match PostgreSQL's
+to the last digit. While the values have one scale and 18 digits at most,
+the sums are kept in machine words. A result past the 38 digits a DECIMAL
+holds is rounded to fewer places; past them in its integer part it fails
+(22003). Storage writes the eight IEEE 754 bytes in little-endian order.
 
 ## CHECK constraints
 

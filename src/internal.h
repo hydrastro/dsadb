@@ -1422,7 +1422,21 @@ typedef struct db_average {
     int approximate;               /* DOUBLE input: sum in real. */
     double real, mean, m2;         /* Welford state for VAR and STDDEV (of Y). */
     double mean_x, m2_x, c_xy;     /* Binary set functions: X moments, co-moment. */
+    /* VAR and STDDEV of exact values (numeric.c): the sum of their
+     * squares, at twice their largest scale, beside digits' sum; first,
+     * while the values have one scale and their digits fit a word, both
+     * sums in words (words 1; 2 once they no longer do): the positive
+     * and the negative values' magnitudes apart, 128 bits each, and the
+     * squares' 192. */
+    unsigned char squares[2 * DB_PRECISION + 10];
+    int squares_length, squares_scale;
+    int words, word_scale;
+    unsigned long word_plus[2], word_minus[2], word_squares[3];
 } db_average_t;
+/* The bytes of a db_average_t a group keeps for an aggregate: only VAR and
+ * STDDEV use what follows m2's companions. */
+#define DB_AVERAGE_BYTES(kind) ((kind) >= AGG_VAR_POP && (kind) <= AGG_STDDEV_SAMP ? sizeof(db_average_t) : \
+                                offsetof(db_average_t, squares))
 
 typedef struct db_aggregate {
     db_aggregate_kind_t kind;
@@ -3454,7 +3468,7 @@ db_status_t db_double_value(db_t *db, double value, size_t offset, db_value_t *o
 db_status_t db_parse_double(db_t *db, const char *text, size_t size, size_t offset, db_value_t *out);
 db_status_t db_covariance_add(db_t *db, db_average_t *avg, const db_value_t *value);
 db_status_t db_variance_add(db_t *db, db_average_t *avg, const db_value_t *value);
-void db_aggregate_result(db_aggregate_kind_t kind, const db_average_t *avg, db_value_t *out);
+db_status_t db_aggregate_result(db_t *db, db_aggregate_kind_t kind, const db_average_t *avg, db_value_t *out);
 db_status_t db_math_function(db_t *db, const db_instruction_t *ins, const db_value_t *args,
                              db_value_t *out);
 db_status_t db_round_number(db_t *db, db_op_t op, const db_value_t *value,

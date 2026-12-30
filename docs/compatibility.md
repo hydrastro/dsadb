@@ -926,8 +926,9 @@ in simple and extended query modes. It starts a disposable server.
   and `bpchar` with their declared lengths, and `numeric` with its
   precision and scale (none when unconstrained); binary results use the
   same widths, so drivers such as asyncpg and the JDBC driver read the
-  types they expect. Not yet: `numeric` for SUM of BIGINT and `bigint`
-  for arithmetic on counts.
+  types they expect; SUM of BIGINT and the statistical aggregates of
+  exact values are `numeric`, as PostgreSQL's. Not yet: `bigint` for
+  arithmetic on counts.
 - Over the server, NULLs sort above every value, last ascending and first
   descending, as in PostgreSQL (`default_null_order`; the library sorts
   them below, as SQLite does). Unnamed result columns take PostgreSQL's

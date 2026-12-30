@@ -891,8 +891,11 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     if (op == OP_ABS && db_is_interval(type)) {
         *out = type;                       /* ABS of an interval (6.30). */
     } else if (op == OP_ABS || op == OP_SIGN || op == OP_MOD) {
+        /* PostgreSQL's: SIGN of a DECIMAL is one, of other numbers a
+         * DOUBLE; ABS and SIGN of NULL are DOUBLEs. */
+        if ((op == OP_ABS || op == OP_SIGN) && (type == DB_NULL || type == DB_UNKNOWN)) type = DB_DOUBLE;
         if (!db_unify_types(&type, DB_INTEGER)) goto mismatch;
-        *out = op == OP_SIGN ? DB_INTEGER : type;
+        *out = op == OP_SIGN ? (type == DB_DECIMAL ? DB_DECIMAL : DB_DOUBLE) : type;
     } else if (type == DB_BINARY && (op == OP_TRIM || op == OP_LTRIM || op == OP_RTRIM || op == OP_OCTETS ||
                                      op == OP_CHARS || op == OP_BITS || op == OP_POSITION)) {
         /* Octet lengths, positions and trims of binary strings. */
