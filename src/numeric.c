@@ -850,14 +850,75 @@ range:
     return assign_range(db, c);
 }
 
+/* r with its sign and scale, as pack packs its digits. */
+static void pack_word(db_value_t *v, db_type_t type, unsigned long r, int negative, int scale)
+{
+    int i;
+    db_value_clear(v);
+    v->type = type;
+    v->u.num.negative = (unsigned char)(r && negative);
+    v->u.num.scale = (unsigned char)scale;
+    for (i = 0; r; i++) {
+        v->u.num.pair[i] = (unsigned char)(r % 100UL);
+        r /= 100UL;
+    }
+}
+
+/* x op y for a sum, difference or product of exact values that are words
+ * (small_magnitude), when the result is one too: 1 with it in out, as the
+ * digits would give it; 0 for the digits to compute. */
+static int word_op(db_op_t op, const db_value_t *x, const db_value_t *y, db_type_t type, db_value_t *out)
+{
+    unsigned long p, q, r;
+    int na, nb, sa, sb, neg, scale;
+    if ((x->type != DB_INTEGER && !db_is_wide(x->type)) || (y->type != DB_INTEGER && !db_is_wide(y->type)) ||
+        !small_magnitude(x, &p, &na, &sa) || !small_magnitude(y, &q, &nb, &sb))
+        return 0;
+    if (op == OP_MUL) {
+        if (q && p > ULONG_MAX / q) return 0;
+        r = p * q;
+        scale = sa + sb;
+        neg = na != nb;
+    } else {
+        /* The smaller scale's magnitude times ten until they meet; both
+         * stay below a tenth of the largest word, so their sum fits. */
+        for (; sa < sb; sa++) {
+            if (p > ULONG_MAX / 100UL) return 0;
+            p *= 10UL;
+        }
+        for (; sb < sa; sb++) {
+            if (q > ULONG_MAX / 100UL) return 0;
+            q *= 10UL;
+        }
+        scale = sa;
+        if (op == OP_SUB) nb = !nb;
+        if (na == nb) {
+            r = p + q;
+            neg = na;
+        } else if (p >= q) {
+            r = p - q;
+            neg = na;
+        } else {
+            r = q - p;
+            neg = nb;
+        }
+    }
+    if (scale > DB_PRECISION) return 0;
+    /* BIGINT's range, as fits_bigint holds it. */
+    if (type == DB_BIGINT && r > (neg ? (unsigned long)LONG_MAX + 1UL : (unsigned long)LONG_MAX)) return 0;
+    pack_word(out, type, r, neg, scale);
+    return 1;
+}
+
 db_status_t db_numeric_op(db_t *db, db_op_t op, const db_value_t *x,
                           const db_value_t *y, size_t offset, db_value_t *out)
 {
     magnitude_t a,b,r,rem;
     int na,nb,sa,sb,scale,neg,cmp;
     db_type_t type;
-    unpack(x,&a,&na,&sa); unpack(y,&b,&nb,&sb);
     type = x->type == DB_DECIMAL || y->type == DB_DECIMAL ? DB_DECIMAL : DB_BIGINT;
+    if ((op == OP_ADD || op == OP_SUB || op == OP_MUL) && word_op(op, x, y, type, out)) return DB_OK;
+    unpack(x,&a,&na,&sa); unpack(y,&b,&nb,&sb);
     neg = na;
     if (op == OP_POS || op == OP_NEG) {
         r = a; scale = sa; neg = op == OP_NEG ? !na : na;
@@ -1967,6 +2028,49 @@ db_status_t db_round_number(db_t *db, db_op_t op, const db_value_t *value,
     return db_numeric_assign(db, &target, &exact, out);
 }
 
+#if LONG_MAX > 2147483647L
+static int value_word(const db_value_t *v, unsigned long *m, int *negative, int *scale);
+static void words_add(unsigned long *w, int count, unsigned long v);
+static void long_words(magnitude_t *a, const unsigned long *w, int count);
+#endif
+static void signed_add(magnitude_t *a, int *na, const magnitude_t *b, int nb);
+
+/* AVG's sum: its digits', and its words' at their scale. */
+static void average_sum(const db_average_t *avg, magnitude_t *sum, int *negative, int *scale)
+{
+    sum->n = avg->length;
+    memcpy(sum->d, avg->digits, (size_t)sum->n);
+    *negative = avg->negative;
+    *scale = avg->scale;
+#if LONG_MAX > 2147483647L
+    if (avg->sum_words == 1) {
+        magnitude_t words, minus;
+        int words_negative;
+        long_words(&words, avg->sum_plus, 2);
+        long_words(&minus, avg->sum_minus, 2);
+        words_negative = 0;
+        signed_add(&words, &words_negative, &minus, 1);
+        *scale = align_scales(sum, *scale, &words, avg->sum_scale);
+        signed_add(sum, negative, &words, words_negative);
+    }
+#endif
+}
+
+/* The words' sum goes on in the digits; the words start over. */
+static void average_flush(db_average_t *avg)
+{
+    magnitude_t sum;
+    int negative, scale;
+    if (avg->sum_words != 1) return;
+    average_sum(avg, &sum, &negative, &scale);
+    avg->length = sum.n;
+    memcpy(avg->digits, sum.d, (size_t)sum.n);
+    avg->negative = sum.n ? negative : 0;
+    avg->scale = scale;
+    avg->sum_words = 0;
+    avg->sum_plus[0] = avg->sum_plus[1] = avg->sum_minus[0] = avg->sum_minus[1] = 0;
+}
+
 db_status_t db_average_add(db_t *db, db_average_t *avg, const db_value_t *value, int distinct)
 {
     magnitude_t sum, term;
@@ -1980,6 +2084,20 @@ db_status_t db_average_add(db_t *db, db_average_t *avg, const db_value_t *value,
         avg->count++;
         return DB_OK;
     }
+#if LONG_MAX > 2147483647L
+    /* While the values fit words at one scale: their sum there. */
+    if (!distinct && avg->sum_words != 2) {
+        unsigned long m;
+        if (value_word(value, &m, &negative, &scale) && (!avg->sum_words || scale == avg->sum_scale)) {
+            words_add(negative ? avg->sum_minus : avg->sum_plus, 2, m);
+            avg->sum_words = 1;
+            avg->sum_scale = scale;
+            avg->count++;
+            return DB_OK;
+        }
+        average_flush(avg);
+    }
+#endif
     sum.n = avg->length;
     memcpy(sum.d, avg->digits, (size_t)sum.n);
     unpack(value, &term, &negative, &scale);
@@ -2184,6 +2302,8 @@ db_status_t db_variance_add(db_t *db, db_average_t *avg, const db_value_t *value
         if (!finite_real(avg->m2)) return db_fail(db, DB_RANGE, 0, "variance overflow");
         return DB_OK;
     }
+    /* Its sum goes to the digits, through its own words first. */
+    avg->sum_words = 2;
 #if LONG_MAX > 2147483647L
     if (avg->words != 2) {
         /* While the values fit words at one scale: their sums there. */
@@ -2406,7 +2526,7 @@ void db_average_result(const db_average_t *avg, db_value_t *out)
 {
     magnitude_t sum, count, quotient, rem;
     unsigned long n;
-    int scale, drop, adjust;
+    int scale, drop, adjust, negative, sum_scale;
     db_value_clear(out);
     if (!avg->count) return;
     if (avg->approximate) {
@@ -2414,18 +2534,17 @@ void db_average_result(const db_average_t *avg, db_value_t *out)
         out->u.real = avg->real / (double)avg->count;
         return;
     }
-    sum.n = avg->length;
-    memcpy(sum.d, avg->digits, (size_t)sum.n);
+    average_sum(avg, &sum, &negative, &sum_scale);
     count.n = 0;
     for (n = avg->count; n; n /= 10)
         count.d[count.n++] = (unsigned char)(n % 10);
     /* The scale of the sum divided by the count, as PostgreSQL's AVG
      * gives it. */
-    scale = division_scale(&sum, avg->scale, &count, 0);
-    if (scale < avg->scale) {
-        shift(&sum, scale - avg->scale);
+    scale = division_scale(&sum, sum_scale, &count, 0);
+    if (scale < sum_scale) {
+        shift(&sum, scale - sum_scale);
         trim(&sum);
-    } else shift(&sum, scale - avg->scale);
+    } else shift(&sum, scale - sum_scale);
     divide(&sum, &count, &quotient, &rem);
     drop = quotient.n > DB_PRECISION ? quotient.n - DB_PRECISION : 0;
     if (drop) {
@@ -2438,7 +2557,7 @@ void db_average_result(const db_average_t *avg, db_value_t *out)
     }
     if (adjust) increment(&quotient);
     if (quotient.n > DB_PRECISION) { shift(&quotient, -1); scale--; }
-    pack(out, DB_DECIMAL, &quotient, avg->negative, scale);
+    pack(out, DB_DECIMAL, &quotient, negative, scale);
 }
 
 /* Index keys and persisted BIGINTs use the same eight little-endian bytes. */

@@ -1572,6 +1572,12 @@ typedef struct db_average {
     int approximate;               /* DOUBLE input: sum in real. */
     double real, mean, m2;         /* Welford state for VAR and STDDEV (of Y). */
     double mean_x, m2_x, c_xy;     /* Binary set functions: X moments, co-moment. */
+    /* AVG of exact values: while they fit words at one scale, the sum of
+     * the positive and of the negative ones' magnitudes there, 128 bits
+     * each, beside digits' (sum_words 1); 2 for never (VAR and STDDEV,
+     * which keep words of their own). */
+    int sum_words, sum_scale;
+    unsigned long sum_plus[2], sum_minus[2];
     /* VAR and STDDEV of exact values (numeric.c): the sum of their
      * squares, at twice their largest scale, beside digits' sum; first,
      * while the values have one scale and their digits fit a word, both
@@ -1584,7 +1590,7 @@ typedef struct db_average {
     unsigned long word_plus[2], word_minus[2], word_squares[3];
 } db_average_t;
 /* The bytes of a db_average_t a group keeps for an aggregate: only VAR and
- * STDDEV use what follows m2's companions. */
+ * STDDEV use what follows AVG's word sums. */
 #define DB_AVERAGE_BYTES(kind) ((kind) >= AGG_VAR_POP && (kind) <= AGG_STDDEV_SAMP ? sizeof(db_average_t) : \
                                 offsetof(db_average_t, squares))
 

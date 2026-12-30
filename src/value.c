@@ -1563,10 +1563,19 @@ db_status_t db_compare_zoned(db_t *db, const db_value_t *a, const db_value_t *b,
     return status;
 }
 
+#define DB_EXACT(type) ((type) == DB_INTEGER || (type) == DB_BIGINT || (type) == DB_DECIMAL)
+
 db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
                       const db_value_t *b, size_t offset, db_value_t *out)
 {
     int comparison;
+    /* Arithmetic of exact numbers, one of them wide, as the tests below
+     * would reach it. */
+    if (op >= OP_ADD && op <= OP_REM && DB_EXACT(a->type) && DB_EXACT(b->type) &&
+        (a->type != DB_INTEGER || b->type != DB_INTEGER)) {
+        db_value_clear(out);
+        return db_numeric_op(db, op, a, b, offset, out);
+    }
     if (db_zone_mixed(a->type, b->type) && ((op >= OP_EQ && op <= OP_GE) || op == OP_SUB || op == OP_DISTINCT ||
                                              op == OP_NOT_DISTINCT)) {
         db_value_t zoned;

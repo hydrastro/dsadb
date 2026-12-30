@@ -1101,12 +1101,19 @@ used to send the whole predicate to the interpreter for every row: Q6 of
 quantity over 60,000 order lines) read 3,770 instructions a row, and now
 reads 440, 22 ms to 4 ms (PostgreSQL 6.5 ms). DECIMAL values of up to 18
 digits compare as machine words, their scales aligned, rather than as
-decimal digits. A datetime beside one WITH TIME ZONE still goes to the
-interpreter, which reads it in the session's time zone first.
-`tests/fast_comparisons.py` counts the rows random predicates pass in
-WHERE and the rows a CASE of the select list (the interpreter) finds
-true, and compares exact numbers of up to 30 digits and mixed scales
-with Python's decimal.
+decimal digits; their sums, differences and products are computed in
+words too while the result fits one, with the scale and digits the
+decimal arithmetic gives, and AVG sums them in two words (128 bits)
+while they keep one scale. Q1's eight aggregates of prices, discounts
+and taxes over 60,000 lines read 39% fewer instructions: 55 ms to 26 ms
+(PostgreSQL 41 ms).
+`tests/exact_arithmetic.py` checks both against Python's decimal,
+BIGINT's range and the 38 digits included. A datetime beside one WITH
+TIME ZONE still goes to the interpreter, which reads it in the session's
+time zone first. `tests/fast_comparisons.py` counts the rows random
+predicates pass in WHERE and the rows a CASE of the select list (the
+interpreter) finds true, and compares exact numbers of up to 30 digits
+and mixed scales with Python's decimal.
 
 ## Period indexes: valid at a time, overlapping a range
 
