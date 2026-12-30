@@ -227,12 +227,12 @@ static db_status_t add_unique(db_stmt_t *s, db_change_t *change)
     db = s->db;
     t = s->table;
     def = (db_unique_def_t *)ds_vec_at(&s->unique_defs, 0);
-    if (def->primary && db_has_primary(t)) return db_fail(db, DB_CONSTRAINT, 0, "the table already has a primary key");
-    if (def->primary && key_has_null(db, t, def->index, def->count, &column)) {
-        sprintf(message, "primary key column %.63s contains NULL values",
-                ((db_column_t *)ds_vec_at(&t->columns, column))->name);
-        return db_fail(db, DB_CONSTRAINT, 0, message);
+    if (def->primary && db_has_primary(t)) {
+        sprintf(message, "multiple primary keys for table \"%.63s\" are not allowed", db_bare_name(t->name));
+        return db_fail_state(db, "42P16", DB_CONSTRAINT, 0, message);
     }
+    if (def->primary && key_has_null(db, t, def->index, def->count, &column))
+        return db_null_rows(db, t, ((db_column_t *)ds_vec_at(&t->columns, column))->name, 0);
     if (becomes_key(t, def->index, def->count, def->nulls_not_distinct | (def->primary << 2) |
                                                 (def->overlaps ? 8 : 0) | (def->deferrable << 4) |
                                                 (def->include_count ? DB_UNIQUE_INCLUDE : 0))) {

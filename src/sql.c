@@ -11753,6 +11753,407 @@ static void alter_actions(parser_t *p, size_t name_begin, size_t name_end)
     *p = look;
 }
 
+/* ADD COLUMN's column constraint at p, CONSTRAINT name read already:
+ * the ALTER TABLE ... ADD of the table constraint it stands for (CHECK,
+ * UNIQUE (c), PRIMARY KEY (c), FOREIGN KEY (c) REFERENCES), run after
+ * the column is added, as PostgreSQL adds it. NULL at another clause. */
+static char *column_constraint_text(parser_t *p, const char *name, const char *column)
+{
+    db_sql_text_t b;
+    size_t begin, middle, end;
+    char *text;
+    int kind, deferrable, deferred;
+    begin = middle = p->start;
+    if (take_keyword(p, "check")) {
+        kind = 1;
+        check_constraint(p, (char *)name, column);
+    } else if (take_keyword(p, "unique")) {
+        kind = 2;
+        middle = p->start;
+        if (keyword(p, "nulls")) {
+            parser_t look;
+            look = *p;
+            advance(&look);
+            take_keyword(&look, "not");
+            if (keyword(&look, "distinct")) {
+                advance(&look);
+                middle = look.start;
+            }
+        }
+        unique_constraint(p, (char *)name, (char *)column);
+    } else if (keyword(p, "primary")) {
+        kind = 3;
+        advance(p);
+        expect_keyword(p, "key");
+        middle = p->start;
+        deferrable = deferred = 0;
+        deferral_clause(p, &deferrable, &deferred);
+    } else if (take_keyword(p, "references")) {
+        kind = 4;
+        foreign_key(p, (char *)name, (char *)column);
+    } else return NULL;
+    if (p->status != DB_OK) return NULL;
+    end = p->token == TK_END ? p->size : p->start;
+    while (end > begin && space((unsigned char)p->sql[end - 1])) end--;
+    if (middle > end) middle = end;
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    db_sql_put(&b, "ALTER TABLE ");
+    db_sql_qualified(&b, p->stmt->table_name);
+    db_sql_put(&b, " ADD ");
+    if (name) {
+        db_sql_put(&b, "CONSTRAINT ");
+        db_sql_quoted(&b, name, '"');
+        db_sql_put(&b, " ");
+    }
+    if (kind == 4) {
+        db_sql_put(&b, "FOREIGN KEY (");
+        db_sql_quoted(&b, column, '"');
+        db_sql_put(&b, ") ");
+    }
+    db_sql_add(&b, p->sql + begin, (kind == 2 || kind == 3 ? middle : end) - begin);
+    if (kind == 2 || kind == 3) {
+        db_sql_put(&b, " (");
+        db_sql_quoted(&b, column, '"');
+        db_sql_put(&b, ") ");
+        db_sql_add(&b, p->sql + middle, end - middle);
+    }
+    text = b.failed ? NULL : db_arena_copy(p->stmt, b.data, b.size);
+    db_free(p->stmt->db, b.data);
+    if (!text) p->status = db_alloc_error(p->stmt->db);
+    return text;
+}
+
+/* ADD COLUMN's parts beyond the column's own: the spans of its text to
+ * leave out (or put another text in), the actions after it is added and
+ * before its rows are filled, and those after (its constraints). */
+typedef struct added_column {
+    size_t from, cut[2 * DB_MAX_CHECKS];
+    const char *put[DB_MAX_CHECKS];
+    char *before[4], *after[DB_MAX_CHECKS];
+    size_t cuts, befores, afters;
+    int fill;
+} added_column_t;
+
+/* Where the current token starts: the end of what came before. */
+static size_t token_start(const parser_t *p)
+{
+    return p->token == TK_END ? p->size : p->start;
+}
+
+static void cut_span(parser_t *p, added_column_t *a, size_t begin, size_t end, const char *put)
+{
+    if (a->cuts == DB_MAX_CHECKS) { parse_fail(p, DB_LIMIT, "too many column clauses"); return; }
+    a->cut[2 * a->cuts] = begin;
+    a->cut[2 * a->cuts + 1] = end;
+    a->put[a->cuts++] = put;
+}
+
+/* ALTER TABLE t then text (an arena copy), or NULL with the status set. */
+static char *table_action(parser_t *p, const char *verb, const char *column, const char *text, size_t size)
+{
+    db_sql_text_t b;
+    char *copy;
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    if (!strcmp(verb, "UPDATE")) {
+        db_sql_put(&b, "UPDATE ");
+        db_sql_qualified(&b, p->stmt->table_name);
+        db_sql_put(&b, " SET ");
+        db_sql_quoted(&b, column, '"');
+        db_sql_put(&b, " = DEFAULT");
+    } else {
+        db_sql_put(&b, "ALTER TABLE ");
+        db_sql_qualified(&b, p->stmt->table_name);
+        db_sql_put(&b, " ALTER COLUMN ");
+        db_sql_quoted(&b, column, '"');
+        db_sql_put(&b, " ");
+        db_sql_put(&b, verb);
+        db_sql_add(&b, text, size);
+    }
+    copy = b.failed ? NULL : db_arena_copy(p->stmt, b.data, b.size);
+    db_free(p->stmt->db, b.data);
+    if (!copy) p->status = db_alloc_error(p->stmt->db);
+    return copy;
+}
+
+/* Whether a trigger is defined on the table: an UPDATE that fills a new
+ * column's rows would fire it, which ADD COLUMN must not. */
+static int table_triggers(db_t *db, const char *table)
+{
+    size_t cursor;
+    const void *key;
+    void *entry;
+    db_table_t *t;
+    if (!db->has_triggers) return 0;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        t = *(db_table_t **)entry;
+        if (db_is_trigger(t) && !strcmp(((db_column_t *)ds_vec_at(&t->columns, 0))->name, table)) return 1;
+    }
+    return 0;
+}
+
+/* The list of actions an ADD COLUMN stands for, as alter_actions makes:
+ * the column added (its text, cut), the actions before its rows are
+ * filled, the fill (UPDATE ... SET c = DEFAULT: each row its sequence
+ * number, before any other row change, which a column change may not
+ * follow in a transaction), then its constraints. IF NOT EXISTS of a
+ * column there already adds nothing. */
+static void added_column_list(parser_t *p, added_column_t *a, size_t to, const char *column, const char *tail)
+{
+    db_sql_text_t b;
+    char **texts;
+    size_t i, at, count;
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    db_sql_put(&b, "ALTER TABLE ");
+    db_sql_qualified(&b, p->stmt->table_name);
+    db_sql_put(&b, p->stmt->if_column ? " ADD COLUMN IF NOT EXISTS " : " ADD COLUMN ");
+    for (at = a->from, i = 0; i < a->cuts; i++) {
+        db_sql_add(&b, p->sql + at, a->cut[2 * i] - at);
+        db_sql_put(&b, a->put[i] ? a->put[i] : " ");
+        at = a->cut[2 * i + 1];
+    }
+    if (to > at) db_sql_add(&b, p->sql + at, to - at);
+    if (tail) db_sql_put(&b, tail);
+    texts = (char **)db_arena_alloc(p->stmt, (1 + a->befores + 1 + a->afters) * sizeof(char *));
+    if (texts && !b.failed) texts[0] = db_arena_copy(p->stmt, b.data, b.size);
+    db_free(p->stmt->db, b.data);
+    if (!texts || b.failed || !texts[0]) { p->status = db_alloc_error(p->stmt->db); return; }
+    count = 1;
+    if (p->stmt->if_column) {
+        const char *key;
+        db_table_t **found;
+        key = p->stmt->table_name;
+        found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+        for (i = 0; found && i < ds_vec_size(&(*found)->columns); i++)
+            if (!strcmp(((db_column_t *)ds_vec_at(&(*found)->columns, i))->name, column)) break;
+        if (found && i < ds_vec_size(&(*found)->columns)) a->befores = a->afters = a->fill = 0;
+    }
+    for (i = 0; i < a->befores; i++) texts[count++] = a->before[i];
+    if (a->fill && !(texts[count++] = table_action(p, "UPDATE", column, NULL, 0))) return;
+    for (i = 0; i < a->afters; i++)
+        if (a->after[i]) texts[count++] = a->after[i];
+    p->stmt->kind = ST_DROP_LIST;
+    p->stmt->drop_verb = "ALTER TABLE";
+    p->stmt->drop_list = texts;
+    p->stmt->drop_list_count = count;
+}
+
+/* ADD [COLUMN] [IF NOT EXISTS] name type clauses. Column constraints, a
+ * sequence default over rows there already, SERIAL and identity become a
+ * list of actions (added_column_list); the rest one ADD COLUMN. */
+static void add_column_action(parser_t *p, db_column_t *column)
+{
+    added_column_t a;
+    size_t begin, to, default_begin, default_end;
+    const char *serial, *identity, *tail;
+    int rows;
+    memset(&a, 0, sizeof(a));
+    default_begin = default_end = 0;
+    serial = identity = NULL;
+    p->stmt->kind = ST_ADD_COLUMN;
+    take_keyword(p, "column");
+    if (take_keyword(p, "if")) {
+        expect_keyword(p, "not");
+        expect_keyword(p, "exists");
+        p->stmt->if_column = 1;
+    }
+    a.from = p->start;
+    column->name = identifier(p);
+    if (keyword(p, "serial") || keyword(p, "bigserial") || keyword(p, "smallserial") || keyword(p, "serial4") ||
+        keyword(p, "serial8") || keyword(p, "serial2")) {
+        /* PostgreSQL's SERIAL, as CREATE TABLE's: an integer identity
+         * column BY DEFAULT, NOT NULL. */
+        serial = keyword(p, "bigserial") || keyword(p, "serial8") ? " bigint" :
+                 keyword(p, "smallserial") || keyword(p, "serial2") ? " smallint" : " integer";
+        begin = p->start;
+        advance(p);
+        cut_span(p, &a, begin, token_start(p), serial);
+        column->type = serial[1] == 'b' ? DB_BIGINT : DB_INTEGER;
+        identity = "BY DEFAULT AS IDENTITY";
+    } else column_type(p, column);
+    while (p->status == DB_OK) {
+        if (keyword(p, "constraint") || keyword(p, "primary") || keyword(p, "check") || keyword(p, "unique") ||
+            keyword(p, "references")) {
+            char *name, *text;
+            if (a.afters == DB_MAX_CHECKS) {
+                parse_fail(p, DB_LIMIT, "too many column constraints");
+                return;
+            }
+            begin = p->start;
+            name = take_keyword(p, "constraint") ? identifier(p) : NULL;
+            if (p->status != DB_OK) return;
+            /* CONSTRAINT name NOT NULL, DEFAULT ...: the clause stays
+             * the column's (NULL text), the name goes. */
+            text = column_constraint_text(p, name, column->name);
+            if (p->status != DB_OK) return;
+            cut_span(p, &a, begin, token_start(p), NULL);
+            a.after[a.afters++] = text;
+            continue;
+        }
+        if (keyword(p, "default")) {
+            default_begin = p->start;
+            advance(p);
+            column_default(p, column);
+            default_end = token_start(p);
+        }
+        else if (keyword(p, "on") && followed_by(p, TK_END, "update")) {
+            advance(p);
+            advance(p);
+            on_update_clock(p, column);
+        } else if (keyword(p, "collate")) {
+            size_t at;
+            at = p->start;
+            advance(p);
+            column_collation(p, column, at);
+        } else if (take_keyword(p, "null")) {
+            if (column->not_null) parse_fail(p, DB_SYNTAX, "conflicting NULL and NOT NULL");
+        } else if (take_keyword(p, "not")) {
+            expect_keyword(p, "null");
+            column->not_null = 1;
+        } else if (keyword(p, "generated") || (keyword(p, "as") && followed_by(p, TK_LPAREN, NULL))) {
+            /* GENERATED ALWAYS AS (expr) [STORED], or MySQL's AS (expr)
+             * [STORED | VIRTUAL]: computed for the rows there now, then
+             * by every write. */
+            db_generated_def_t def;
+            size_t begin, end;
+            if (ds_vec_size(&p->stmt->generated_defs)) {
+                parse_fail(p, DB_SYNTAX, "duplicate generation clause");
+                return;
+            }
+            if (column->domain) {
+                parse_fail(p, DB_TYPE, "a generated or identity column cannot have a domain type");
+                return;
+            }
+            begin = p->start;
+            if (take_keyword(p, "generated")) {
+                int always;
+                always = !take_keyword(p, "by");
+                expect_keyword(p, always ? "always" : "default");
+                expect_keyword(p, "as");
+                if (p->status == DB_OK && (keyword(p, "identity") || !always)) {
+                    /* An identity column: added NOT NULL, then made
+                     * one, its rows numbered by the fill. */
+                    size_t depth, options;
+                    if (identity) { parse_fail(p, DB_SYNTAX, "duplicate generation clause"); return; }
+                    expect_keyword(p, "identity");
+                    options = p->start;
+                    for (depth = 0; p->status == DB_OK && p->token == TK_LPAREN;) {
+                        do {
+                            if (p->token == TK_LPAREN) depth++;
+                            else if (p->token == TK_RPAREN) depth--;
+                            if (p->token == TK_END) { parse_fail(p, DB_SYNTAX, "expected )"); return; }
+                            advance(p);
+                        } while (p->status == DB_OK && depth);
+                    }
+                    if (p->status != DB_OK) return;
+                    to = token_start(p);
+                    identity = always ? "ALWAYS AS IDENTITY" : "BY DEFAULT AS IDENTITY";
+                    if (to > options) {
+                        char *text;
+                        text = (char *)db_arena_alloc(p->stmt, strlen(identity) + 2 + (to - options));
+                        if (!text) { p->status = db_alloc_error(p->stmt->db); return; }
+                        strcpy(text, identity);
+                        strcat(text, " ");
+                        memcpy(text + strlen(text), p->sql + options, to - options);
+                        text[strlen(identity) + 1 + (to - options)] = '\0';
+                        identity = text;
+                    }
+                    cut_span(p, &a, begin, token_start(p), NULL);
+                    continue;
+                }
+            } else advance(p);
+            memset(&def, 0, sizeof(def));
+            def.offset = p->start;
+            expect(p, TK_LPAREN);
+            begin = p->start;
+            def.expr = expression(p, 0);
+            end = p->start;
+            expect(p, TK_RPAREN);
+            if (!take_keyword(p, "stored")) take_keyword(p, "virtual");
+            if (p->status != DB_OK) return;
+            while (end > begin && space((unsigned char)p->sql[end - 1])) end--;
+            def.text = db_arena_copy(p->stmt, p->sql + begin, end - begin);
+            if (!def.text || ds_vec_push(&p->stmt->generated_defs, &def) != DS_OK) {
+                p->status = db_alloc_error(p->stmt->db);
+                return;
+            }
+        } else break;
+    }
+    if (p->status == DB_OK && ds_vec_size(&p->stmt->generated_defs) && column->has_default) {
+        parse_fail(p, DB_SYNTAX, "a generated column takes no DEFAULT");
+        return;
+    }
+    if (p->status != DB_OK) return;
+    if (identity && (column->has_default || ds_vec_size(&p->stmt->generated_defs))) {
+        char message[160];
+        sprintf(message, "both %s and identity specified for column \"%.63s\"",
+                column->has_default ? "default" : "generation expression", column->name);
+        p->status = db_fail_state(p->stmt->db, "42601", DB_SYNTAX, p->start, message);
+        return;
+    }
+    rows = 0;
+    if (db_sequence_default(column) || identity) {
+        const char *key;
+        db_table_t **found;
+        key = p->stmt->table_name;
+        found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+        rows = found && ds_vec_size(&(*found)->rows) != (*found)->holes;
+        if (table_triggers(p->stmt->db, p->stmt->table_name)) {
+            /* The fill would fire them: added as the catalog can. */
+            if (identity) {
+                p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, p->start,
+                                          "ADD COLUMN ... AS IDENTITY on a table with triggers: add the column, "
+                                          "then ALTER COLUMN ... ADD GENERATED ... AS IDENTITY");
+                return;
+            }
+            rows = 0;
+        }
+    }
+    tail = NULL;
+    if (identity) {
+        /* Added with zeros, NOT NULL, then an identity column-> */
+        if (!(a.before[a.befores++] = table_action(p, "DROP DEFAULT", column->name, NULL, 0))) return;
+        if (!(a.before[a.befores++] = table_action(p, "ADD GENERATED ", column->name, identity,
+                                                   strlen(identity))))
+            return;
+        a.fill = 1;
+        tail = " DEFAULT 0 NOT NULL";
+    } else if (rows && db_sequence_default(column)) {
+        /* A sequence default numbers the rows there by the fill: the
+         * column is added with zeros (NOT NULL) or without, then gets
+         * its default. */
+        if (!(a.before[a.befores++] = table_action(p, "SET ", column->name, p->sql + default_begin,
+                                                   default_end - default_begin)))
+            return;
+        cut_span(p, &a, default_begin, default_end, NULL);
+        a.fill = 1;
+        if (column->not_null) tail = " DEFAULT 0";
+    }
+    if (a.cuts || a.befores || a.fill || a.afters) {
+        size_t i, j;
+        /* The spans in text order (a DEFAULT's cut comes last). */
+        for (i = 1; i < a.cuts; i++)
+            for (j = i; j > 0 && a.cut[2 * (j - 1)] > a.cut[2 * j]; j--) {
+                size_t b0, b1;
+                const char *put;
+                b0 = a.cut[2 * j]; b1 = a.cut[2 * j + 1]; put = a.put[j];
+                a.cut[2 * j] = a.cut[2 * (j - 1)]; a.cut[2 * j + 1] = a.cut[2 * (j - 1) + 1];
+                a.put[j] = a.put[j - 1];
+                a.cut[2 * (j - 1)] = b0; a.cut[2 * (j - 1) + 1] = b1; a.put[j - 1] = put;
+            }
+        to = token_start(p);
+        while (to > a.from && space((unsigned char)p->sql[to - 1])) to--;
+        added_column_list(p, &a, to, column->name, tail);
+        return;
+    }
+    inherit_default(p, column);
+    if (column->clock_default) p->stmt->uses_clock = 1;
+    add_column(p, column);
+}
+
 static void alter_columns(parser_t *p)
 {
     db_column_t column;
@@ -11805,76 +12206,7 @@ static void alter_columns(parser_t *p)
             add_constraint(p);
             return;
         }
-        p->stmt->kind = ST_ADD_COLUMN;
-        take_keyword(p, "column");
-        if (take_keyword(p, "if")) {
-            expect_keyword(p, "not");
-            expect_keyword(p, "exists");
-            p->stmt->if_column = 1;
-        }
-        column.name = identifier(p);
-        column_type(p, &column);
-        while (p->status == DB_OK) {
-            if (take_keyword(p, "default")) column_default(p, &column);
-            else if (keyword(p, "on") && followed_by(p, TK_END, "update")) {
-                advance(p);
-                advance(p);
-                on_update_clock(p, &column);
-            } else if (keyword(p, "collate")) {
-                size_t at;
-                at = p->start;
-                advance(p);
-                column_collation(p, &column, at);
-            } else if (take_keyword(p, "null")) {
-                if (column.not_null) parse_fail(p, DB_SYNTAX, "conflicting NULL and NOT NULL");
-            } else if (take_keyword(p, "not")) {
-                expect_keyword(p, "null");
-                column.not_null = 1;
-            } else if (keyword(p, "generated") || (keyword(p, "as") && followed_by(p, TK_LPAREN, NULL))) {
-                /* GENERATED ALWAYS AS (expr) [STORED], or MySQL's AS (expr)
-                 * [STORED | VIRTUAL]: computed for the rows there now, then
-                 * by every write. */
-                db_generated_def_t def;
-                size_t begin, end;
-                if (ds_vec_size(&p->stmt->generated_defs)) { parse_fail(p, DB_SYNTAX, "duplicate generation clause"); return; }
-                if (column.domain) { parse_fail(p, DB_TYPE, "a generated or identity column cannot have a domain type"); return; }
-                if (take_keyword(p, "generated")) {
-                    expect_keyword(p, "always");
-                    expect_keyword(p, "as");
-                    if (p->status == DB_OK && keyword(p, "identity")) {
-                        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, p->start,
-                                                  "ADD COLUMN ... AS IDENTITY: add the column, then ALTER COLUMN ... "
-                                                  "ADD GENERATED ... AS IDENTITY");
-                        return;
-                    }
-                } else advance(p);
-                memset(&def, 0, sizeof(def));
-                def.offset = p->start;
-                expect(p, TK_LPAREN);
-                begin = p->start;
-                def.expr = expression(p, 0);
-                end = p->start;
-                expect(p, TK_RPAREN);
-                if (!take_keyword(p, "stored")) take_keyword(p, "virtual");
-                if (p->status != DB_OK) return;
-                while (end > begin && space((unsigned char)p->sql[end - 1])) end--;
-                def.text = db_arena_copy(p->stmt, p->sql + begin, end - begin);
-                if (!def.text || ds_vec_push(&p->stmt->generated_defs, &def) != DS_OK) {
-                    p->status = db_alloc_error(p->stmt->db);
-                    return;
-                }
-            } else if (keyword(p, "primary") || keyword(p, "check") || keyword(p, "constraint") ||
-                       keyword(p, "unique") || keyword(p, "references")) {
-                parse_fail(p, DB_SYNTAX, "ADD COLUMN supports DEFAULT, NOT NULL and generation clauses");
-            } else break;
-        }
-        if (p->status == DB_OK && ds_vec_size(&p->stmt->generated_defs) && column.has_default) {
-            parse_fail(p, DB_SYNTAX, "a generated column takes no DEFAULT");
-            return;
-        }
-        inherit_default(p, &column);
-        if (column.clock_default) p->stmt->uses_clock = 1;
-        add_column(p, &column);
+        add_column_action(p, &column);
         return;
     }
     if (take_keyword(p, "drop")) {

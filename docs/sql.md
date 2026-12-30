@@ -1082,7 +1082,20 @@ ALTER TABLE orders ALTER COLUMN customer DROP NOT NULL;
 
 `ADD COLUMN` appends a column of any type with optional DEFAULT and NOT
 NULL; existing rows get the default (a clock default is evaluated once),
-and NOT NULL without a DEFAULT is refused if the table has rows. `DROP
+and NOT NULL without a DEFAULT is refused if the table has rows (23502).
+The column takes PostgreSQL's column constraints too, CHECK, UNIQUE,
+PRIMARY KEY and REFERENCES, named or not: each is added after the
+column, as `ADD CONSTRAINT` would add it for the table, so a constraint
+the existing rows fail refuses the whole statement. A sequence default
+(`DEFAULT nextval('s')`), SERIAL and `GENERATED {ALWAYS | BY DEFAULT}
+AS IDENTITY [(options)]` number the existing rows in their order, as
+PostgreSQL does: the column is added, gets its default or becomes an
+identity column, then an `UPDATE ... SET c = DEFAULT` fills the rows.
+That fill is a change of the table's rows, so a later column change in
+the same transaction is refused (below); a table with triggers, which
+the fill would fire, takes an identity column only empty. A table has
+one identity column, and SERIAL is one (BY DEFAULT), as in CREATE
+TABLE. `DROP
 COLUMN` refuses the primary key, the last column and columns a CHECK
 constraint mentions. `SET NOT NULL` checks the existing rows. Each
 change is atomic and journaled: it rolls back with its transaction or

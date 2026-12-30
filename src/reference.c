@@ -349,7 +349,12 @@ db_status_t db_attach_foreign_keys(db_stmt_t *s, db_table_t *t)
         else {
             name = def->parent;
             found = (db_table_t **)ds_rh_map_get(&db->catalog, &name);
-            if (!found) return db_fail(db, DB_NOT_FOUND, def->offset, "unknown referenced table");
+            if (!found) {
+                /* PostgreSQL's words for a missing relation. */
+                char message[96];
+                sprintf(message, "relation \"%.63s\" does not exist", db_bare_name(def->parent));
+                return db_fail_state(db, "42P01", DB_NOT_FOUND, def->offset, message);
+            }
             parent = *found;
             if (parent->view_text || parent->sequence)
                 return db_fail(db, DB_CONSTRAINT, def->offset, "a foreign key must reference a base table");

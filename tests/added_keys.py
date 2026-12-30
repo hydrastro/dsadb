@@ -169,7 +169,8 @@ def fixed(dsadb, root):
           "a duplicate refuses it")
     db.execute("CREATE TABLE z (id INTEGER, v INTEGER)")
     db.execute("INSERT INTO z VALUES (NULL, 1)")
-    check("NULL" in (fails(db, "ALTER TABLE z ADD PRIMARY KEY (id)") or ""), True, "a NULL refuses it")
+    check('column "id" of relation "z" contains null values' in (fails(db, "ALTER TABLE z ADD PRIMARY KEY (id)") or ""),
+          True, "a NULL refuses it")
     db.integrity_check()
     # A key another table references stays.
     db.execute("CREATE TABLE p (id INTEGER NOT NULL)")

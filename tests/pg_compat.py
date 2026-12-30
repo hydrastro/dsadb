@@ -114,8 +114,12 @@ def sequence_defaults(dsadb):
     case(db, "ROLLBACK", [])
     case(db, "INSERT INTO d (v) VALUES ('back')", [])
     case(db, "SELECT id FROM d WHERE v = 'back'", [(22,)])
-    # ADD COLUMN: an empty table only, since each row would draw a number.
-    case(db, "ALTER TABLE d ADD COLUMN n INTEGER DEFAULT nextval('s')", "a sequence default cannot fill existing rows")
+    # ADD COLUMN: each row there draws a number, in the rows' order.
+    case(db, "CREATE SEQUENCE fill START WITH 5", [])
+    case(db, "ALTER TABLE d ADD COLUMN n INTEGER DEFAULT nextval('fill')", [])
+    case(db, "SELECT id, n FROM d ORDER BY id", [(1, 5), (20, 6), (21, 7), (22, 8)])
+    case(db, "ALTER TABLE d DROP COLUMN n", [])
+    case(db, "DROP SEQUENCE fill", [])
     case(db, "CREATE TABLE e (v TEXT)", [])
     case(db, "ALTER TABLE e ADD COLUMN n INTEGER DEFAULT nextval('s') NOT NULL", [])
     case(db, "INSERT INTO e (v) VALUES ('e')", [])
@@ -3814,6 +3818,90 @@ def integrity_errors(dsadb, cli, work):
           True, ("psql's DETAIL line", done.stderr))
 
 
+def added_column_constraints(dsadb):
+    """ADD COLUMN with PostgreSQL's column constraints (CHECK, UNIQUE,
+    PRIMARY KEY, REFERENCES, named or not), each added after the column
+    as ADD CONSTRAINT adds it, all or nothing; and a sequence default,
+    SERIAL or an identity column numbering the rows there already."""
+    db = dsadb.connect()
+    case(db, "CREATE TABLE ac (id INTEGER PRIMARY KEY, v INTEGER)", [])
+    case(db, "INSERT INTO ac VALUES (1, 10), (2, 20)", [])
+    case(db, "CREATE TABLE ap (id INTEGER PRIMARY KEY)", [])
+    case(db, "INSERT INTO ap VALUES (10), (20)", [])
+    case(db, "ALTER TABLE ac ADD COLUMN a INTEGER DEFAULT 5 CHECK (a > 0)", [])
+    case(db, "ALTER TABLE ac ADD COLUMN b INTEGER DEFAULT 0 CHECK (b > 0)",
+         'check constraint "ac_b_check" of relation "ac" is violated by some row')
+    case(db, "ALTER TABLE ac ADD COLUMN c TEXT UNIQUE", [])
+    case(db, "ALTER TABLE ac ADD COLUMN d INTEGER DEFAULT 1 UNIQUE", 'could not create unique index "ac_d_key"')
+    case(db, "ALTER TABLE ac ADD COLUMN e INTEGER CONSTRAINT e_pos CHECK (e > 0) CONSTRAINT e_key UNIQUE", [])
+    case(db, "ALTER TABLE ac ADD COLUMN f INTEGER REFERENCES ap", [])
+    case(db, "ALTER TABLE ac ADD COLUMN g INTEGER DEFAULT 99 REFERENCES ap (id) ON DELETE CASCADE",
+         'violates foreign key constraint "ac_g_fkey"')
+    case(db, "ALTER TABLE ac ADD COLUMN h INTEGER REFERENCES ap ON DELETE SET NULL ON UPDATE CASCADE", [])
+    case(db, "ALTER TABLE ac ADD COLUMN i INTEGER CONSTRAINT i_nn NOT NULL DEFAULT 3", [])
+    case(db, "ALTER TABLE ac ADD COLUMN j INTEGER CHECK (j > v)", [])
+    case(db, "ALTER TABLE ac ADD k INTEGER UNIQUE DEFERRABLE INITIALLY DEFERRED, ADD l INTEGER CHECK (l < 0)", [])
+    case(db, "SELECT conname, contype FROM pg_constraint WHERE conrelid = 'ac'::regclass ORDER BY conname",
+         [("ac_a_check", "c"), ("ac_c_key", "u"), ("ac_check", "c"), ("ac_f_fkey", "f"), ("ac_h_fkey", "f"),
+          ("ac_k_key", "u"), ("ac_l_check", "c"), ("ac_pkey", "p"), ("e_key", "u"), ("e_pos", "c")])
+    case(db, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'ac_h_fkey'",
+         [("FOREIGN KEY (h) REFERENCES ap(id) ON UPDATE CASCADE ON DELETE SET NULL",)])
+    case(db, "SELECT condeferrable, condeferred FROM pg_constraint WHERE conname = 'ac_k_key'", [(True, True)])
+    case(db, "SELECT column_name, is_nullable FROM information_schema.columns WHERE table_name = 'ac' "
+             "ORDER BY ordinal_position",
+         [("id", "NO"), ("v", "YES"), ("a", "YES"), ("c", "YES"), ("e", "YES"), ("f", "YES"), ("h", "YES"),
+          ("i", "NO"), ("j", "YES"), ("k", "YES"), ("l", "YES")])
+    case(db, "ALTER TABLE ac ADD COLUMN IF NOT EXISTS c TEXT CONSTRAINT c_again UNIQUE", [])
+    case(db, "SELECT count(*) FROM pg_constraint WHERE conname = 'c_again'", [(0,)])
+    case(db, "ALTER TABLE ac ADD COLUMN y INTEGER PRIMARY KEY", 'multiple primary keys for table "ac"')
+    case(db, "CREATE TABLE ak (v INTEGER)", [])
+    case(db, "INSERT INTO ak VALUES (1)", [])
+    case(db, "ALTER TABLE ak ADD COLUMN id INTEGER PRIMARY KEY", 'column "id" of relation "ak" contains null values')
+    case(db, "ALTER TABLE ak ADD COLUMN id SERIAL PRIMARY KEY", [])
+    case(db, "INSERT INTO ak (v) VALUES (2)", [])
+    case(db, "SELECT v, id FROM ak ORDER BY v", [(1, 1), (2, 2)])
+    case(db, "SELECT conname, contype FROM pg_constraint WHERE conrelid = 'ak'::regclass", [("ak_pkey", "p")])
+    # Sequence defaults and identity columns number the rows there.
+    case(db, "CREATE TABLE sr (v INTEGER)", [])
+    case(db, "INSERT INTO sr VALUES (10), (20), (30)", [])
+    case(db, "CREATE SEQUENCE sr_seq START WITH 7", [])
+    case(db, "ALTER TABLE sr ADD COLUMN n INTEGER DEFAULT nextval('sr_seq')", [])
+    case(db, "ALTER TABLE sr ADD COLUMN m BIGINT NOT NULL DEFAULT nextval('sr_seq') CHECK (m > 0)", [])
+    case(db, "SELECT v, n, m FROM sr ORDER BY v", [(10, 7, 10), (20, 8, 11), (30, 9, 12)])
+    case(db, "CREATE TABLE si (v TEXT)", [])
+    case(db, "INSERT INTO si VALUES ('a'), ('b')", [])
+    case(db, "ALTER TABLE si ADD COLUMN id INTEGER GENERATED ALWAYS AS IDENTITY (START WITH 100 INCREMENT BY 10) "
+             "PRIMARY KEY", [])
+    case(db, "INSERT INTO si (v) VALUES ('c')", [])
+    case(db, "SELECT v, id FROM si ORDER BY v", [("a", 100), ("b", 110), ("c", 120)])
+    case(db, "INSERT INTO si (id, v) VALUES (5, 'd')", "GENERATED ALWAYS")
+    case(db, "SELECT is_identity, identity_generation FROM information_schema.columns WHERE table_name = 'si' "
+             "AND column_name = 'id'", [("YES", "ALWAYS")])
+    case(db, "CREATE TABLE sj (v TEXT)", [])
+    case(db, "ALTER TABLE sj ADD COLUMN id BIGINT GENERATED BY DEFAULT AS IDENTITY", [])
+    case(db, "INSERT INTO sj (v) VALUES ('x')", [])
+    case(db, "SELECT * FROM sj", [("x", 1)])
+    case(db, "ALTER TABLE sj ADD COLUMN k INTEGER DEFAULT 1 GENERATED BY DEFAULT AS IDENTITY",
+         'both default and identity specified for column "k"')
+    # All or nothing, and rolled back with the transaction.
+    case(db, "CREATE TABLE sk (v INTEGER)", [])
+    case(db, "INSERT INTO sk VALUES (1), (2)", [])
+    case(db, "BEGIN", [])
+    case(db, "ALTER TABLE sk ADD COLUMN id SERIAL", [])
+    case(db, "SELECT v, id FROM sk ORDER BY v", [(1, 1), (2, 2)])
+    case(db, "ROLLBACK", [])
+    case(db, "SELECT * FROM sk ORDER BY v", [(1,), (2,)])
+    case(db, "ALTER TABLE sk ADD COLUMN p INTEGER DEFAULT 1 REFERENCES nowhere", "nowhere")
+    case(db, "SELECT * FROM sk ORDER BY v", [(1,), (2,)])
+    # The fill is an UPDATE: a table with triggers takes no identity column.
+    case(db, "CREATE TABLE st (v INTEGER)", [])
+    case(db, "INSERT INTO st VALUES (1)", [])
+    case(db, "CREATE FUNCTION st_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$", [])
+    case(db, "CREATE TRIGGER st_t BEFORE UPDATE ON st FOR EACH ROW EXECUTE FUNCTION st_f()", [])
+    case(db, "ALTER TABLE st ADD COLUMN id SERIAL", "a table with triggers")
+    case(db, "ALTER TABLE st ADD COLUMN n INTEGER DEFAULT nextval('sr_seq')", "a sequence default cannot fill")
+
+
 def drop_dependents(dsadb, work):
     """DROP COLUMN as PostgreSQL 17's: the table's own CHECKs that read
     the column, keys (primary, UNIQUE, EXCLUDE), indexes and foreign keys
@@ -4082,6 +4170,7 @@ def main():
         like_copies(dsadb)
         drop_dependents(dsadb, work)
         integrity_errors(dsadb, cli, work)
+        added_column_constraints(dsadb)
         parameter_defaults(dsadb)
         drivers(dsadb)
         jdbc_keys(dsadb)

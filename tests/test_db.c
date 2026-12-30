@@ -4919,7 +4919,10 @@ static void test_alter_columns(void)
     execute(db, "ALTER TABLE t DROP COLUMN id");
     execute(db, "ROLLBACK");
     expect_error(db, "ALTER TABLE t ADD COLUMN must INT NOT NULL", DB_CONSTRAINT);
-    expect_error(db, "ALTER TABLE t ADD COLUMN bad INT PRIMARY KEY", DB_SYNTAX);
+    /* A column constraint is added after the column: a second key fails it. */
+    expect_error(db, "ALTER TABLE t ADD COLUMN bad INT PRIMARY KEY", DB_CONSTRAINT);
+    CHECK(strcmp(db_last_error(db)->sqlstate, "42P16") == 0);
+    expect_error(db, "SELECT bad FROM t", DB_NOT_FOUND);
     expect_error(db, "ALTER TABLE t ALTER COLUMN missing SET NOT NULL", DB_NOT_FOUND);
     execute(db, "INSERT INTO t(id, name, note) VALUES (5, 'kiwi', NULL)");
     expect_error(db, "ALTER TABLE t ALTER COLUMN note SET NOT NULL", DB_CONSTRAINT);
