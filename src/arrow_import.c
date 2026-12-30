@@ -868,7 +868,8 @@ static db_status_t statements(db_t *db, const char *table, import_state_t *im, i
         db_sql_put(insert, ") AS ");
         db_sql_quoted(insert, im->names[i], '"');
     }
-    db_sql_put(insert, " WHERE FALSE) AS \"dsadb arrow\"");
+    /* OFFSET 0: a derived table the stream fills (plan.c, merge_view). */
+    db_sql_put(insert, " WHERE FALSE OFFSET 0) AS \"dsadb arrow\"");
     if (made->failed || insert->failed) return db_alloc_error(db);
     return DB_OK;
 }

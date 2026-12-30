@@ -8,8 +8,9 @@ three levels) and queries over them (stars, whole rows, aggregates,
 GROUP BY and HAVING, DISTINCT, windows, ORDER BY with LIMIT and OFFSET,
 joins of every kind with the view on either side, IN and EXISTS) are
 compared with the same queries over derived tables of the views' text,
-which are made first; privileges stay the view's, and views of other
-shapes are made as before.
+made first (OFFSET 0); a derived table of the same shape is read through
+its table too; privileges stay the view's, and views of other shapes are
+made as before.
 
 Usage: view_merge.py MODULE"""
 import importlib.util
@@ -77,6 +78,8 @@ def view_text(rng, over):
         items, cols, used = [], [], set()
         for (c, kind) in picked:
             out = c if rng.random() >= 0.3 and c not in used else c + "_" + str(len(cols))
+            while out in used:
+                out += "x"
             used.add(out)
             src = ("q." + c) if q and rng.random() < 0.5 else c
             items.append(src if out == c else "%s AS %s" % (src, out))
@@ -163,9 +166,8 @@ def rows_key(rows):
     return [tuple("\x00" if v is None else str(v) for v in row) for row in rows]
 
 
-def random_views(seed, rounds):
-    """Merged views against derived tables of their text."""
-    rng = random.Random(seed)
+def tables(rng):
+    """A connection holding t (id, a, b, c, d) and u (k, t)."""
     db = dsadb.connect()
     db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c DECIMAL(6,2), d DATE)")
     db.execute("CREATE INDEX t_a ON t (a)")
@@ -181,6 +183,70 @@ def random_views(seed, rounds):
     db.execute("CREATE TABLE u (k INTEGER, t TEXT)")
     db.execute("INSERT INTO u VALUES " + ", ".join("(%s, '%s')" % (rng.choice(["NULL", str(rng.randint(-5, 25))]),
                                                                     rng.choice("abc")) for i in range(40)))
+    return db
+
+
+def compare(db, sql, ordered, merged_sql, whole_sql):
+    """Run the query read through the table and the one made first; 1
+    when the first read its table in the item's place."""
+    plan = db.execute("EXPLAIN " + merged_sql)[0][0]
+    a, b = run(db, merged_sql), run(db, whole_sql)
+    if a[0] == "ok" and b[0] == "ok":
+        a = ("ok", rows_key(a[1]) if ordered else sorted(rows_key(a[1])))
+        b = ("ok", rows_key(b[1]) if ordered else sorted(rows_key(b[1])))
+    check(a, b, (merged_sql, whole_sql))
+    return "MATERIALIZE" not in plan
+
+
+def items(sql, k, inner, name):
+    """sql's {item} as the parenthesized inner query, named name where the
+    query leaves it unaliased."""
+    aliased = sql.split("{item}", 1)[1][:5]
+    if k >= 5 or aliased[:2] == " v" or aliased.startswith(" AS "):
+        return sql.replace("{item}", "(%s)" % inner).replace("{name}", name)
+    return sql.replace("{item}", "(%s) AS %s" % (inner, name)).replace("{name}", name)
+
+
+def random_derived(seed, rounds):
+    """FROM subqueries of a plain shape, read through their table, against
+    the same subqueries made first (OFFSET 0): one level over the table, a
+    view's or an aliased one's columns, renamed by a column list."""
+    rng = random.Random(seed)
+    db = tables(rng)
+    merged = 0
+    for n in range(rounds):
+        over = [(c, KINDS[c]) for c in ["id", "a", "b", "c", "d"]]
+        source = "t"
+        if rng.random() < 0.3:
+            text, over = view_text(rng, over)
+            db.execute("CREATE VIEW w%d AS %s" % (n, text.format(src="t")))
+            source = "w%d" % n
+        text, cols = view_text(rng, over)
+        inner = text.format(src=source)
+        if rng.random() < 0.3:
+            renamed = [("r%d_%s" % (i, c), kind) for i, (c, kind) in enumerate(cols)]
+            name = "dq(%s)" % ", ".join(c for c, _ in renamed)
+            cols = renamed
+        else:
+            name = "dq"
+        for k in range(7):
+            sql, ordered = query(rng, cols) if k < 5 else joined_query(rng, cols)
+            if name != "dq":
+                # A column list renames the item: name it there.
+                sql = sql.replace("{item} AS w", "{item} AS w" + name[2:]).replace("{item} v", "{item} v" + name[2:])
+                if "{item} v" not in sql and "{item} AS w" not in sql:
+                    sql = sql.replace("{item}", "{item} AS " + name)
+            merged += compare(db, sql, ordered, items(sql, k, inner, "dq"), items(sql, k, inner + " OFFSET 0", "dq"))
+        if source != "t":
+            db.execute("DROP VIEW %s" % source)
+    db.close()
+    return merged
+
+
+def random_views(seed, rounds):
+    """Merged views against derived tables of their text."""
+    rng = random.Random(seed)
+    db = tables(rng)
     merged = 0
     for n in range(rounds):
         over = [(c, KINDS[c]) for c in ["id", "a", "b", "c", "d"]]
@@ -190,27 +256,18 @@ def random_views(seed, rounds):
             text, cols = view_text(rng, over)
             db.execute("CREATE VIEW %s AS %s" % (name, text.format(src=source)))
             names.append(name)
-            # The same rows as a derived table, which is made first.
+            # The same rows as a derived table, made first (OFFSET 0 keeps a
+            # derived table of a plain shape from being read through its
+            # table, as in PostgreSQL).
             derived = "t" if inner is None else "(%s)" % inner + ("" if " AS q" in text else " AS " + previous)
-            inner = text.format(src=derived)
+            inner = text.format(src=derived) + " OFFSET 0"
             source = previous = name
             over = cols
         name = names[-1]
         for k in range(7):
             sql, ordered = query(rng, over) if k < 5 else joined_query(rng, over)
-            aliased = sql.split("{item}", 1)[1][:5]
             view_sql = sql.replace("{item}", name).replace("{name}", name)
-            if k >= 5 or aliased[:2] == " v" or aliased.startswith(" AS w"):
-                derived_sql = sql.replace("{item}", "(%s)" % inner).replace("{name}", name)
-            else:
-                derived_sql = sql.replace("{item}", "(%s) AS %s" % (inner, name)).replace("{name}", name)
-            plan = db.execute("EXPLAIN " + view_sql)[0][0]
-            merged += "MATERIALIZE" not in plan
-            a, b = run(db, view_sql), run(db, derived_sql)
-            if a[0] == "ok" and b[0] == "ok":
-                a = ("ok", rows_key(a[1]) if ordered else sorted(rows_key(a[1])))
-                b = ("ok", rows_key(b[1]) if ordered else sorted(rows_key(b[1])))
-            check(a, b, (view_sql, derived_sql))
+            merged += compare(db, sql, ordered, view_sql, items(sql, k, inner, name))
         for v in reversed(names):
             db.execute("DROP VIEW %s" % v)
     db.close()
@@ -243,6 +300,21 @@ def plans():
     for sql in ("SELECT * FROM counts", "SELECT * FROM labelled",
                 "SELECT o.id FROM big b RIGHT JOIN open o ON o.id = b.id"):
         check("MATERIALIZE" in db.execute("EXPLAIN " + sql)[0][0], True, "not merged: " + sql)
+    # A derived table of the same shape is read through its table too; OFFSET
+    # 0 keeps it whole.
+    plan = db.execute("EXPLAIN SELECT x.id FROM (SELECT id, g FROM big WHERE g = 2) x WHERE x.id = 9")[0][0]
+    check(plan, "SEARCH USING INTEGER PRIMARY KEY", "a derived table's key is its table's")
+    check(db.execute("SELECT x.id FROM (SELECT id, g FROM big WHERE g = 2) x WHERE x.id = 9"), [(9,)],
+          "a derived table's row")
+    check("MATERIALIZE" in db.execute("EXPLAIN SELECT x.id FROM (SELECT id FROM big OFFSET 0) x")[0][0], True,
+          "OFFSET 0 keeps a derived table whole")
+    check(run(db, "SELECT x.g FROM (SELECT id FROM big) x"), ("error", "42703"),
+          "a column the derived table leaves out")
+    # A WITH query named as a table or view reads its own rows.
+    check(db.execute("WITH big AS (SELECT 7 AS id) SELECT * FROM (SELECT id FROM big) s"), [(7,)],
+          "a WITH query in a FROM subquery")
+    check(db.execute("WITH open AS (SELECT 5 AS id) SELECT x.id FROM (SELECT id FROM big WHERE id IN "
+                     "(SELECT id FROM open)) x"), [(5,)], "a WITH query in a FROM subquery's condition")
     # A joined view's key is its table's too.
     plan = db.execute("EXPLAIN SELECT o.name FROM big b JOIN open o ON o.id = b.g WHERE b.id = 13")[0][0]
     check("MATERIALIZE" not in plan and "JOIN USING INTEGER PRIMARY KEY" in plan, True, "a joined view: " + plan)
@@ -285,9 +357,14 @@ def main():
     for seed in range(1, 4):
         merged += random_views(seed, 60)
     check(merged > 1000, True, "the random views are merged: %d" % merged)
+    derived = 0
+    for seed in range(1, 4):
+        derived += random_derived(seed, 60)
+    check(derived > 1000, True, "the random FROM subqueries are merged: %d" % derived)
     plans()
     privileges()
-    print("view merge: %d checks passed (%d queries over merged views)" % (CHECKS[0], merged))
+    print("view merge: %d checks passed (%d queries over merged views, %d over merged FROM subqueries)" %
+          (CHECKS[0], merged, derived))
 
 
 if __name__ == "__main__":

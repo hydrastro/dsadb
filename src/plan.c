@@ -8215,13 +8215,14 @@ void db_series_settle(db_stmt_t *s)
 }
 
 
-/* Whether d is a view whose query reads a table, or a view of the same
- * kind (merged into that query or not), and nothing else: no subquery,
- * no row security's derived table. */
+/* Whether d is a view (or, first, a FROM subquery) whose query reads a
+ * table, or a view of the same kind (merged into that query or not), and
+ * nothing else: no subquery, no row security's derived table. */
 static int plain_view_chain(const db_derived_t *d, size_t depth)
 {
     const db_derived_t *x;
-    if (depth > 32 || !d->view_key || !d->query || d->query->kind != ST_SELECT) return 0;
+    if (depth > 32 || !(d->view_key || (!depth && d->from_text)) || !d->query || d->query->kind != ST_SELECT)
+        return 0;
     for (x = d->query->sources; x; x = x->next)
         if ((!x->merged && x != d->query->left_derived) || !plain_view_chain(x, depth + 1)) return 0;
     return 1;
@@ -8251,18 +8252,23 @@ static int view_merge_shape(db_stmt_t *s, db_derived_t *d, char *alias, db_table
     const char *view_key;
     size_t i, j, count, *map;
     if (s->kind != ST_SELECT || s->has_named_joins || s->compound || s->lock_mode || s->info || s->series ||
-        s->db->ivm_shadows || db_rls_present(s->db) || !d || !d->view_key || d->kind != SOURCE_TABLE || d->merged ||
+        s->db->ivm_shadows || db_rls_present(s->db) || !d || !(d->view_key || d->from_text) ||
+        d->kind != SOURCE_TABLE || d->merged || d->parameters ||
         d->recursive || d->match || d->reach || d->file || d->call || d->time_arm || d->system_time || d->changes ||
         d->search || d->transparent || d->lazy || d->loop_column || d->arm_label || d->correlated || d->readers > 1 ||
         !d->table || !plain_view_chain(d, 0))
         return 0;
     view_key = d->view_key;
-    found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &view_key);
-    if (!found || !(*found)->view_text) return 0;
-    view = *found;
+    if (view_key) {
+        found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &view_key);
+        if (!found || !(*found)->view_text) return 0;
+        view = *found;
+    } else view = d->table;         /* A FROM subquery: its own columns' names. */
     count = ds_vec_size(&view->columns);
     if (!count || count > DB_MAX_COLUMNS || count != ds_vec_size(&d->table->columns)) return 0;
-    if (!db_view_merge(s, view, key, names, where)) return s->db->error.code == DB_NOMEM ? -1 : 0;
+    if (!db_view_merge(s, view_key ? view->name : NULL, view_key ? view->view_text : d->from_text, &view->columns,
+                       key, names, where))
+        return s->db->error.code == DB_NOMEM ? -1 : 0;
     if (db_foreign_present(s->db) && db_is_foreign_table(s->db, *key)) return 0;
     found = (db_table_t **)ds_rh_map_get(&s->db->catalog, (const char **)key);
     if (!found) return 0;

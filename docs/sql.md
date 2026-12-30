@@ -627,6 +627,13 @@ filters and limits inside the query to reduce that cost. EXPLAIN shows nested
 plans. Page counters include nested reads. A statement supports 64 child
 queries in total and 32 levels of nesting.
 
+A subquery in FROM that only takes plain columns of one table, with an
+optional WHERE, as a simple [view](#views) does, is not made whole: the
+query reads its table in its place, with the table's keys, indexes and
+order. Over two million rows `SELECT sum(x) FROM (SELECT x FROM big) s`
+went from 142 ms to 6.6 ms. Write `OFFSET 0` in the subquery to keep it
+whole, as in PostgreSQL.
+
 ## Subqueries in expressions
 
 ```sql
@@ -1088,7 +1095,9 @@ LIMIT 3` reads three rows, `SELECT count(*) FROM v` counts as fast as
 over the table, and `JOIN v ON v.id = o.uid` probes its key. Over two
 million rows here, `SELECT count(*) FROM v` went from 302 ms to 5.5 ms,
 that ORDER BY with LIMIT from 324 ms to microseconds, and a count over
-a join of 400,000 orders with such a view from 60 ms to 34 ms. `EXPLAIN`
+a join of 400,000 orders with such a view from 60 ms to 34 ms. A
+subquery in FROM of the same shape is read the same way
+([derived tables](#named-queries-and-derived-tables)). `EXPLAIN`
 shows the table's access without `MATERIALIZE`. The user still needs
 SELECT on the view's columns it reads, and the view's owner on the
 table's. A view with a computed column, a join, grouping, DISTINCT or a

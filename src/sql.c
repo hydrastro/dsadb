@@ -15806,7 +15806,9 @@ static int view_shape(parser_t *p, const char *name, const char *text, const ds_
     q.query_depth = p->query_depth;
     q.queries = p->queries;
     q.base_columns = 1;
-    db_scope_enter(p->stmt->db, &scope, name);
+    /* A view resolves names as its definer; a derived table (no name) as
+     * the query that holds it. */
+    if (name) db_scope_enter(p->stmt->db, &scope, name);
     advance(&q);
     from = NULL;
     alias = NULL;
@@ -15861,7 +15863,7 @@ static int view_shape(parser_t *p, const char *name, const char *text, const ds_
         expect_keyword(&q, "option");
     }
     if (q.status == DB_OK && q.token != TK_END) ok = 0;
-    db_scope_leave(p->stmt->db, &scope);
+    if (name) db_scope_leave(p->stmt->db, &scope);
     p->queries = q.queries;
     if (q.status != DB_OK) {
         /* A shape this reading does not follow is not updatable. */
@@ -15979,18 +15981,19 @@ static void view_targets(parser_t *p)
     }
 }
 
-int db_view_merge(db_stmt_t *s, const db_table_t *view, char **base, char **names, db_expr_t **where)
+int db_view_merge(db_stmt_t *s, const char *name, const char *text, const ds_vec_t *columns, char **base,
+                  char **names, db_expr_t **where)
 {
     parser_t p;
     view_shape_t shape;
     size_t i;
     memset(&p, 0, sizeof(p));
     p.stmt = s;
-    if (!view_shape(&p, view->name, view->view_text, &view->columns, &shape, 0) || p.status != DB_OK) {
+    if (!view_shape(&p, name, text, columns, &shape, 0) || p.status != DB_OK) {
         if (p.status != DB_OK) db_clear_error(s->db);
         return 0;
     }
-    for (i = 0; i < ds_vec_size(&view->columns); i++) {
+    for (i = 0; i < ds_vec_size(columns); i++) {
         const db_expr_t *e;
         e = shape.columns[i].expr;
         if (!e || e->op != OP_COLUMN || !e->name || e->qualifier || e->period_part) return 0;
@@ -16526,10 +16529,37 @@ static void bind_search_cycle(parser_t *p, db_derived_t *d, search_cycle_parse_t
 static db_derived_t *changing_source(parser_t *p, char **alias, char **names, size_t n);
 static void projection_list(parser_t *p);
 
+/* Whether the name token at p may name a WITH query in scope: a query
+ * read again without that scope would read a table of that name. */
+static int names_with_query(const parser_t *p)
+{
+    const db_derived_t *d;
+    const char *text, *name;
+    size_t i, size;
+    text = p->sql + p->start;
+    size = p->end - p->start;
+    if (p->quoted) {
+        if (p->unicode || p->escapes || p->dollar || size < 2) return 1;
+        text++;
+        size -= 2;
+        for (i = 0; i < size; i++)
+            if (text[i] == '"' || text[i] == '`') return 1;
+    }
+    for (d = p->scope; d; d = d->outer) {
+        name = d->table ? d->table->name : NULL;
+        if (!name) return 1;
+        if (strlen(name) != size) continue;
+        for (i = 0; i < size && (p->quoted ? text[i] : (char)lower_ascii((unsigned char)text[i])) == name[i]; i++)
+            continue;
+        if (i == size) return 1;
+    }
+    return 0;
+}
+
 static db_derived_t *derived_source(parser_t *p, char **alias, int named, int recursive)
 {
     db_derived_t *d;
-    char *names[DB_MAX_COLUMNS];
+    char *names[DB_MAX_COLUMNS], *text;
     size_t n;
     recursion_t saved;
     search_cycle_parse_t *sc;
@@ -16546,6 +16576,27 @@ static db_derived_t *derived_source(parser_t *p, char **alias, int named, int re
     if (named && p->status == DB_OK && (keyword(p, "insert") || keyword(p, "update") || keyword(p, "delete") ||
                                         keyword(p, "merge")))
         return changing_source(p, alias, names, n);
+    text = NULL;
+    if (!named && !recursive && p->status == DB_OK && keyword(p, "select")) {
+        /* The query's text, which plan.c may read again as a view's to
+         * read its table in its place (merge_view). */
+        parser_t look;
+        size_t depth;
+        int shadowed;
+        look = *p;
+        shadowed = 0;
+        for (depth = 0; look.status == DB_OK && look.token != TK_END && !shadowed; advance(&look)) {
+            if (look.token == TK_LPAREN) depth++;
+            else if (look.token == TK_RPAREN && !depth--) break;
+            /* A WITH query's name keeps it whole: read again, it would
+             * name the table. */
+            else if (look.token == TK_NAME && p->scope) shadowed = names_with_query(&look);
+        }
+        if (!shadowed && look.status == DB_OK && look.token == TK_RPAREN) {
+            text = db_arena_copy(p->stmt, p->sql + p->start, look.start - p->start);
+            if (!text) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+        }
+    }
     saved = p->recursion;
     sc = NULL;
     if (recursive) {
@@ -16594,6 +16645,7 @@ static db_derived_t *derived_source(parser_t *p, char **alias, int named, int re
      * makes the enclosing WITH RECURSIVE query recursive. */
     if (recursive) p->recursion = saved;
     if (!d) return NULL;
+    d->from_text = text;
     if (!named) {
         *alias = table_alias(p);
         /* The input of PIVOT or UNPIVOT needs no name. */
@@ -21759,7 +21811,8 @@ static void pivot_source(parser_t *p)
     end = p->start;
     while (end > item && space((unsigned char)p->sql[end - 1])) end--;
     direct = !d->parameters && !ds_vec_size(&input->joins) && !input->left_derived && !input->info &&
-             !input->series && !input->sample_filter && !text_has_comment(p->sql + item, end - item);
+             !input->series && !input->sample_filter && !text_has_comment(p->sql + item, end - item) &&
+             !(input->rare && input->rare->merged_any);
     memset(&b, 0, sizeof(b));
     b.db = s->db;
     if (direct) {
@@ -29178,7 +29231,9 @@ static void copy_insert(parser_t *p, db_copy_t *c, const char *key, size_t rel_s
     quoted_names(&b, names, count);
     text_put(&b, " FROM ");
     text_put(&b, rel);
-    text_put(&b, " WHERE FALSE) AS ");
+    /* OFFSET 0 keeps the derived table, whose rows the file gives, from
+     * being read through the table (plan.c, merge_view). */
+    text_put(&b, " WHERE FALSE OFFSET 0) AS ");
     text_quoted(&b, alias, '"');
     if (where_end > where_start) {
         text_put(&b, " WHERE ");

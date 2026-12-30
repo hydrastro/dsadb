@@ -1747,6 +1747,7 @@ typedef struct db_derived {
      * merge_view): never made, its query kept for the privileges it
      * records. */
     int merged;
+    char *from_text;               /* A FROM subquery's text (SELECT ...), as written. */
     db_stmt_t *query;
     db_table_t *table;
     /* The FROM items naming this WITH query, its own recursive references
@@ -5133,11 +5134,13 @@ int db_unnamed_parameter(const char *name, size_t i);
 /* Whether a view is updatable: columns or expressions of one table or
  * updatable view, with no grouping, DISTINCT or subquery. */
 db_status_t db_view_updatable(db_t *db, const db_table_t *view, int *updatable);
-/* A view of plain columns of one table, its condition aside (view_shape):
- * the base table's key, each column's base column name in names, and the
- * condition over the base table's columns, in s's arena; 0 for another
- * shape (a computed column, a join, grouping). */
-int db_view_merge(db_stmt_t *s, const db_table_t *view, char **base, char **names, db_expr_t **where);
+/* A view of plain columns of one table, its condition aside (view_shape),
+ * named for its definer's scope (NULL for a FROM subquery's text, read in
+ * the query's): the base table's key, each column's base column name in
+ * names, and the condition over the base table's columns, in s's arena;
+ * 0 for another shape (a computed column, a join, grouping). */
+int db_view_merge(db_stmt_t *s, const char *name, const char *text, const ds_vec_t *columns, char **base,
+                  char **names, db_expr_t **where);
 
 /* Triggers (SQL:2023 11.49): view-like catalog entries whose text starts
  * with "TRIGGER " and whose one column is named after the subject table. */
