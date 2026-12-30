@@ -1222,6 +1222,22 @@ order they are written in does not matter (8 ms either way, where one
 index per equality took 40 ms or 9 ms). EXPLAIN takes PostgreSQL's options in parentheses (`EXPLAIN
 (ANALYZE, BUFFERS) SELECT ...`), and VACUUM its tables and options.
 
+A disjunction of WHERE gives up what all its branches say. A conjunct
+that every branch holds comes out of the OR, `(A AND B) OR (A AND C)`
+being `A AND (B OR C)` in three-valued logic too, so `FROM line, part
+WHERE (id = part AND brand = 'B12' ...) OR (id = part AND brand = 'B23'
+...)` joins on `id = part` instead of pairing every line with every part.
+And a table that every branch restricts (a comparison, list, range or
+NULL test of its columns alone) gains the OR of those restrictions as a
+condition of its own, read before the joins and weighed by the join
+order, as PostgreSQL derives it: `(sn.name = 'FRANCE' AND cn.name =
+'GERMANY') OR (sn.name = 'GERMANY' AND cn.name = 'FRANCE')` reads two
+rows of each nation first. The OR itself stays and decides. Over 60,000
+order lines the first query went from two minutes to 1 ms, the second
+from 36 ms to 2 ms (`bench/decision.py`'s Q19 and Q7). Only comparisons
+of columns, literals and parameters move: nothing that a row the OR
+would not reach could make fail.
+
 ## JSON documents in, and json values read once
 
 ```sql

@@ -1332,6 +1332,71 @@ static int take_item(reorder_t *r, char *name, char *alias, size_t i)
     return 1;
 }
 
+/* An OR of WHERE whose every branch restricts one table (a plain
+ * comparison of its columns alone): the OR of those restrictions holds
+ * of the rows WHERE keeps, a conjunct of that table alone, which WHERE
+ * gains and the order weighs (PostgreSQL derives the same). 0, or -1 when
+ * memory ran out. */
+static int derive_or_restrictions(reorder_t *r)
+{
+    db_expr_t *branches[16], *terms[32], *derived, *branch, *e, *added;
+    unsigned long mask;
+    size_t k, count, i, b, n, j, size;
+    added = NULL;
+    count = r->count;
+    for (k = 0; k < count; k++) {
+        conjunct_t *c;
+        c = &r->conj[k];
+        if (c->on || c->expr->op != OP_OR || bits(c->mask) < 2) continue;
+        n = 0;
+        branches[n++] = c->expr;
+        for (b = 0; b < n; ) {
+            if (branches[b]->op == OP_OR) {
+                if (n == 16) break;
+                e = branches[b];
+                branches[b] = e->left;
+                branches[n++] = e->right;
+            } else b++;
+        }
+        if (b < n) continue;
+        for (i = 0; i < r->n && r->count < MAX_CONJUNCTS; i++) {
+            if (!(c->mask & (1UL << i))) continue;
+            derived = NULL;
+            for (b = 0; b < n; b++) {
+                size = db_expr_conjuncts(branches[b], terms, 32);
+                branch = NULL;
+                for (j = 0; j < size; j++) {
+                    mask = 0;
+                    r->beyond = 0;
+                    if (!db_plain_restriction(terms[j]) || expr_mask(r, terms[j], &mask, 1, 0) < 0 || r->beyond ||
+                        mask != 1UL << i)
+                        continue;
+                    e = db_restriction_copy(r->s, terms[j]);
+                    branch = e ? db_expr_both(r->s, branch, e, 0) : NULL;
+                    if (!branch) return -1;
+                }
+                if (!branch) break;
+                derived = db_expr_both(r->s, derived, branch, 1);
+                if (!derived) return -1;
+            }
+            if (b < n || !derived) continue;
+            r->conj[r->count].expr = derived;
+            r->conj[r->count].mask = 1UL << i;
+            r->conj[r->count].on = 0;
+            r->conj[r->count].key = 0;
+            r->count++;
+            added = db_expr_both(r->s, added, derived, 0);
+            if (!added) return -1;
+        }
+    }
+    r->beyond = 0;
+    if (!added || !db_stmt_rare(r->s)) return added ? -1 : 0;
+    r->s->where = db_expr_both(r->s, r->s->where, added, 0);
+    if (!r->s->where) return -1;
+    r->s->rare->restrictions_derived = 1;
+    return 0;
+}
+
 db_status_t db_reorder_joins(db_stmt_t *s)
 {
     reorder_t *r;
@@ -1392,6 +1457,10 @@ db_status_t db_reorder_joins(db_stmt_t *s)
             if (c->on) goto keep;
             c->mask = 0;
         }
+    }
+    if (derive_or_restrictions(r) < 0) {
+        db_free(s->db, r);
+        return db_alloc_error(s->db);
     }
     for (i = 0; i < r->n; i++) r->items[i].stats = db_table_statistics(s->db, r->items[i].table);
     weigh(r);

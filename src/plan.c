@@ -3685,6 +3685,323 @@ static db_expr_t *and_node(db_stmt_t *s, db_expr_t *left, db_expr_t *right)
     return expr;
 }
 
+/* Whether two parse trees (unbound) say the same deterministic thing:
+ * columns, literals, parameters and the operators of comparisons and
+ * arithmetic over them, nothing that could give another value when
+ * evaluated again or less often. */
+static int same_term(const db_expr_t *a, const db_expr_t *b, size_t depth)
+{
+    const db_expr_t *x, *y;
+    if (!a || !b) return a == b;
+    if (depth > 32 || a->op != b->op || a->index != b->index) return 0;
+    switch (a->op) {
+    case OP_COLUMN:
+        return a->name && b->name && !strcmp(a->name, b->name) &&
+               (a->qualifier ? b->qualifier && !strcmp(a->qualifier, b->qualifier) : !b->qualifier) &&
+               a->base == b->base;
+    case OP_LITERAL:
+        if (a->value.type != b->value.type || a->untyped != b->untyped || a->collation != b->collation) return 0;
+        if (db_is_string(a->value.type))
+            return a->value.u.basic.text.size == b->value.u.basic.text.size &&
+                   !memcmp(a->value.u.basic.text.data, b->value.u.basic.text.data, a->value.u.basic.text.size);
+        return a->value.type == DB_NULL || (!db_compare_values(&a->value, &b->value) &&
+                                             db_cell_identical(&a->value, &b->value));
+    case OP_PARAM:
+        return 1;
+    case OP_NEG: case OP_NOT: case OP_IS_NULL: case OP_IS_NOT_NULL: case OP_ADD: case OP_SUB: case OP_MUL:
+    case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_IN: case OP_BETWEEN:
+        break;
+    default:
+        return 0;
+    }
+    if (a->value.type != b->value.type) return 0;
+    for (x = a->left, y = b->left; x || y; x = x->next, y = y->next)
+        if (!x || !y || !same_term(x, y, depth + 1)) return 0;
+    return same_term(a->right, b->right, depth + 1);
+}
+
+static db_expr_t *or_node(db_stmt_t *s, db_expr_t *left, db_expr_t *right)
+{
+    db_expr_t *expr;
+    if (!left) return right;
+    expr = (db_expr_t *)db_arena_alloc(s, sizeof(*expr));
+    if (!expr) return NULL;
+    memset(expr, 0, sizeof(*expr));
+    expr->op = OP_OR;
+    expr->offset = left->offset;
+    expr->left = left;
+    expr->right = right;
+    s->nodes++;
+    return expr;
+}
+
+/* The conjuncts of e, left to right, at most room of them: 0 when more. */
+static size_t conjuncts_of(db_expr_t *e, db_expr_t **out, size_t room)
+{
+    db_expr_t *stack[64];
+    size_t depth, count;
+    count = depth = 0;
+    stack[depth++] = e;
+    while (depth) {
+        e = stack[--depth];
+        if (e->op == OP_AND && depth + 2 <= 64) {
+            stack[depth++] = e->right;
+            stack[depth++] = e->left;
+        } else if (e->op == OP_AND || count == room) return 0;
+        else out[count++] = e;
+    }
+    return count;
+}
+
+#define FACTOR_BRANCHES 16
+#define FACTOR_TERMS 32
+
+/* WHERE's disjunctions whose every branch holds the same conjunct (a
+ * comparison same_term reads as deterministic): (A AND B) OR (A AND C) is
+ * A AND (B OR C), in three-valued logic too, so A may join the tables or
+ * read an index, as PostgreSQL's planner takes it out; a branch that is
+ * the common conjuncts alone leaves them alone (A OR (A AND C) is A). */
+static db_status_t factor_disjunctions(db_stmt_t *s)
+{
+    db_expr_t *top[64], *branches[FACTOR_BRANCHES], *terms[FACTOR_BRANCHES][FACTOR_TERMS];
+    db_expr_t *common[FACTOR_TERMS], *where, *rest, *branch, *e;
+    size_t count, i, b, n, k, j, commons, sizes[FACTOR_BRANCHES];
+    int changed, empty, found;
+    if (!s->where) return DB_OK;
+    count = conjuncts_of(s->where, top, 64);
+    changed = 0;
+    for (i = 0; i < count; i++) {
+        if (top[i]->op != OP_OR) continue;
+        /* The branches of the OR, nested ORs flattened. */
+        n = 0;
+        branches[n++] = top[i];
+        for (b = 0; b < n; ) {
+            if (branches[b]->op == OP_OR) {
+                if (n == FACTOR_BRANCHES) break;
+                e = branches[b];
+                branches[b] = e->left;
+                branches[n++] = e->right;
+            } else b++;
+        }
+        if (b < n) continue;
+        for (b = 0; b < n; b++) {
+            sizes[b] = conjuncts_of(branches[b], terms[b], FACTOR_TERMS);
+            if (!sizes[b]) break;
+        }
+        if (b < n) continue;
+        commons = 0;
+        for (k = 0; k < sizes[0]; k++) {
+            for (b = 1; b < n; b++) {
+                for (j = 0; j < sizes[b] && !(terms[b][j] && same_term(terms[0][k], terms[b][j], 0)); j++) {}
+                if (j == sizes[b]) break;
+            }
+            if (b < n) continue;
+            /* In every branch: out of each, once. */
+            common[commons++] = terms[0][k];
+            terms[0][k] = NULL;
+            for (b = 1; b < n; b++) {
+                for (j = 0; j < sizes[b] && !(terms[b][j] && same_term(common[commons - 1], terms[b][j], 0)); j++) {}
+                terms[b][j] = NULL;
+            }
+        }
+        if (!commons) continue;
+        rest = NULL;
+        empty = 0;
+        for (b = 0; b < n && !empty; b++) {
+            branch = NULL;
+            for (found = 0, j = 0; j < sizes[b]; j++) {
+                if (!terms[b][j]) continue;
+                found = 1;
+                branch = branch ? and_node(s, branch, terms[b][j]) : terms[b][j];
+                if (!branch) return db_alloc_error(s->db);
+                if (branch != terms[b][j]) s->nodes++;
+            }
+            if (!found) empty = 1;
+            else {
+                rest = or_node(s, rest, branch);
+                if (!rest) return db_alloc_error(s->db);
+            }
+        }
+        /* A branch of the commons alone: the OR is true whenever they are. */
+        e = empty ? NULL : rest;
+        for (k = 0; k < commons; k++) {
+            e = e ? and_node(s, common[k], e) : common[k];
+            if (!e) return db_alloc_error(s->db);
+            if (e != common[k]) s->nodes++;
+        }
+        top[i] = e;
+        changed = 1;
+    }
+    if (!changed) return DB_OK;
+    where = NULL;
+    for (i = 0; i < count; i++) {
+        where = where ? and_node(s, where, top[i]) : top[i];
+        if (!where) return db_alloc_error(s->db);
+        if (where != top[i]) s->nodes++;
+    }
+    s->where = where;
+    return DB_OK;
+}
+
+/* A column compared with a column, a literal or a parameter, listed,
+ * bounded or tested for NULL: a conjunct that cannot fail as it is read
+ * (no arithmetic to overflow, no function to raise an error). */
+static int plain_restriction(const db_expr_t *e)
+{
+    const db_expr_t *arg;
+    switch (e->op) {
+    case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_IN: case OP_BETWEEN:
+    case OP_IS_NULL: case OP_IS_NOT_NULL:
+        break;
+    default:
+        return 0;
+    }
+    if (e->right && e->right->op != OP_COLUMN && e->right->op != OP_LITERAL && e->right->op != OP_PARAM) return 0;
+    for (arg = e->left; arg; arg = arg->next)
+        if (arg->op != OP_COLUMN && arg->op != OP_LITERAL && arg->op != OP_PARAM) return 0;
+    return e->left != NULL;
+}
+
+int db_plain_restriction(const db_expr_t *e)
+{
+    return plain_restriction(e);
+}
+
+db_stmt_rare_t *db_stmt_rare(db_stmt_t *s)
+{
+    return stmt_rare(s);
+}
+
+/* The one FROM item a plain restriction's columns read, else DB_NONE. */
+static size_t restriction_source(const db_stmt_t *s, const db_expr_t *e)
+{
+    const db_expr_t *arg;
+    size_t source, one;
+    source = DB_NONE;
+    for (arg = e->left; ; arg = arg->next) {
+        if (!arg) {
+            if (!e->right || arg == e->right) break;
+            arg = e->right;
+        }
+        if (arg->op == OP_COLUMN) {
+            one = column_source(s, arg);
+            if (one == DB_NONE || (source != DB_NONE && one != source)) return DB_NONE;
+            source = one;
+        }
+        if (arg == e->right) break;
+    }
+    return source;
+}
+
+/* A copy of a plain restriction's nodes, its operands' values shared. */
+static db_expr_t *copy_restriction(db_stmt_t *s, const db_expr_t *e)
+{
+    db_expr_t *top, *arg, **tail;
+    const db_expr_t *from;
+    top = (db_expr_t *)db_arena_alloc(s, sizeof(*top));
+    if (!top) return NULL;
+    *top = *e;
+    top->next = NULL;
+    s->nodes++;
+    tail = &top->left;
+    for (from = e->left; from; from = from->next) {
+        arg = (db_expr_t *)db_arena_alloc(s, sizeof(*arg));
+        if (!arg) return NULL;
+        *arg = *from;
+        arg->next = NULL;
+        *tail = arg;
+        tail = &arg->next;
+        s->nodes++;
+    }
+    if (e->right) {
+        top->right = (db_expr_t *)db_arena_alloc(s, sizeof(*top->right));
+        if (!top->right) return NULL;
+        *top->right = *e->right;
+        top->right->next = NULL;
+        s->nodes++;
+    }
+    return top;
+}
+
+db_expr_t *db_restriction_copy(db_stmt_t *s, const db_expr_t *e)
+{
+    return copy_restriction(s, e);
+}
+
+/* a AND b, or a OR b, a node counted for the type stack. */
+db_expr_t *db_expr_both(db_stmt_t *s, db_expr_t *a, db_expr_t *b, int either)
+{
+    db_expr_t *e;
+    if (!a) return b;
+    if (either) return or_node(s, a, b);
+    e = and_node(s, a, b);
+    if (e) s->nodes++;
+    return e;
+}
+
+size_t db_expr_conjuncts(db_expr_t *e, db_expr_t **out, size_t room)
+{
+    return conjuncts_of(e, out, room);
+}
+
+/* A disjunction of WHERE over joined tables each of whose branches
+ * restricts a FROM item: the disjunction of those restrictions holds of
+ * the rows it keeps, a conjunct of that item alone that reads it before
+ * the join, as PostgreSQL derives from such an OR ((a.x = 1 AND b.y = 2)
+ * OR (a.x = 3 AND b.y = 4) gives a.x = 1 OR a.x = 3). WHERE keeps the
+ * disjunction itself, which decides. */
+static db_status_t derive_restrictions(db_stmt_t *s)
+{
+    db_expr_t *top[64], *branches[FACTOR_BRANCHES], *terms[FACTOR_TERMS], *derived, *branch, *added, *e;
+    size_t count, i, b, n, j, size, source, items;
+    /* The join order's planning derived them already (analyze.c). */
+    if (!s->where || (s->rare && s->rare->restrictions_derived)) return DB_OK;
+    count = conjuncts_of(s->where, top, 64);
+    items = ds_vec_size(&s->joins) + 1;
+    added = NULL;
+    for (i = 0; i < count; i++) {
+        if (top[i]->op != OP_OR) continue;
+        n = 0;
+        branches[n++] = top[i];
+        for (b = 0; b < n; ) {
+            if (branches[b]->op == OP_OR) {
+                if (n == FACTOR_BRANCHES) break;
+                e = branches[b];
+                branches[b] = e->left;
+                branches[n++] = e->right;
+            } else b++;
+        }
+        if (b < n) continue;
+        for (source = 0; source < items; source++) {
+            derived = NULL;
+            for (b = 0; b < n; b++) {
+                size = conjuncts_of(branches[b], terms, FACTOR_TERMS);
+                branch = NULL;
+                for (j = 0; j < size; j++) {
+                    if (!plain_restriction(terms[j]) || restriction_source(s, terms[j]) != source) continue;
+                    e = copy_restriction(s, terms[j]);
+                    branch = e && branch ? and_node(s, branch, e) : e;
+                    if (!branch) return db_alloc_error(s->db);
+                    if (branch != e) s->nodes++;
+                }
+                if (!branch) break;
+                derived = or_node(s, derived, branch);
+                if (!derived) return db_alloc_error(s->db);
+            }
+            /* Of the item's rows, those no branch could keep: none. */
+            if (b < n || !derived) continue;
+            added = added ? and_node(s, added, derived) : derived;
+            if (!added) return db_alloc_error(s->db);
+            if (added != derived) s->nodes++;
+        }
+    }
+    if (!added) return DB_OK;
+    s->where = and_node(s, s->where, added);
+    if (!s->where) return db_alloc_error(s->db);
+    s->nodes++;
+    return DB_OK;
+}
+
 /* WHERE a.x = b.y over an inner or comma join is the join's ON condition,
  * where it becomes the join's key: `FROM a, b WHERE a.x = b.y` runs as a
  * hash join. A conjunct moves to the later item's join when no RIGHT or
@@ -3693,8 +4010,16 @@ static db_status_t join_where_keys(db_stmt_t *s)
 {
     db_expr_t *conjuncts[64], *stack[64], *expr, *rest;
     db_join_t *join;
-    size_t count, depth, i, a, b, last_outer, moved;
+    size_t count, depth, i, a, b, last_outer, moved, nodes;
     if (!s->where || s->kind != ST_SELECT || s->preserves_right) return DB_OK;
+    nodes = s->nodes;
+    if (derive_restrictions(s) != DB_OK) return s->db->error.code;
+    if (s->nodes != nodes && s->stack) {
+        /* The derived conjuncts' nodes: room on the type stack. */
+        db_free(s->db, s->stack);
+        s->stack = (db_value_t *)db_calloc(s->db, s->nodes + 2, sizeof(db_value_t));
+        if (!s->stack) return db_alloc_error(s->db);
+    }
     last_outer = 0;
     for (i = 0; i < ds_vec_size(&s->joins); i++) {
         join = (db_join_t *)ds_vec_at(&s->joins, i);
@@ -8658,6 +8983,10 @@ db_status_t db_compile(db_stmt_t *s)
             status = db_fail(s->db, DB_CONSTRAINT, 0, "duplicate constraint name");
         if (status == DB_OK) status = create_uniques(s);
         return status == DB_OK ? create_foreign_keys(s) : status;
+    }
+    if (s->kind == ST_SELECT && !s->compound) {
+        status = factor_disjunctions(s);
+        if (status != DB_OK) return status;
     }
     if (s->kind == ST_SELECT && ds_vec_size(&s->joins)) {
         status = db_reorder_joins(s);

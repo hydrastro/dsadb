@@ -2999,6 +2999,9 @@ typedef struct db_leading {
  * on a range index's first `prefix` columns give, its range or its
  * ORDER BY on the column after them (EP01). */
 typedef struct db_stmt_rare {
+    /* WHERE gained the restrictions its disjunctions imply of single
+     * tables (analyze.c, the join order; plan.c, derive_restrictions). */
+    int restrictions_derived;
     db_index_t *period_index;
     db_expr_t *period_low, *period_high;
     size_t prefix;
@@ -4142,6 +4145,14 @@ int db_index_bound_usable(const db_table_t *t, size_t column, const db_value_t *
  * db_unique_companion, kept by the writes that keep the table's indexes,
  * dropped with TRUNCATE, the key's removal or its rename. */
 db_status_t db_unique_companion(db_t *db, db_table_t *t, db_unique_t *u);
+/* Parse-tree helpers of plan.c for WHERE's restrictions (analyze.c): a
+ * plain comparison of a column, a copy of one, a AND b (either: a OR b)
+ * with its node counted, and the conjuncts of e (0 past room). */
+int db_plain_restriction(const db_expr_t *e);
+struct db_stmt_rare *db_stmt_rare(db_stmt_t *s);    /* The statement's rare fields, made when first wanted. */
+db_expr_t *db_restriction_copy(db_stmt_t *s, const db_expr_t *e);
+db_expr_t *db_expr_both(db_stmt_t *s, db_expr_t *a, db_expr_t *b, int either);
+size_t db_expr_conjuncts(db_expr_t *e, db_expr_t **out, size_t room);
 void db_unique_drop_companion(db_t *db, db_unique_t *u);
 void db_unique_drop_companions(db_t *db, db_table_t *t);
 int db_index_companions(const db_table_t *t);

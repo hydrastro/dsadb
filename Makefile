@@ -556,6 +556,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/unique_join.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/index_joins.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/key_prefixes.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/disjunctions.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/key_layout.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/cql.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/blocks.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)

@@ -1,5 +1,22 @@
 # Benchmarking dsadb
 
+## Decision-support queries against PostgreSQL
+
+```sh
+python3 bench/decision.py build/python/dsadb*.so --scale 0.02 \
+    --postgres "host=/tmp/pg port=5432 dbname=bench"
+```
+
+`decision.py` fills an eight-table sales schema (regions, nations,
+suppliers, customers, parts, supplies, orders and their items) with its
+own seeded data, `--scale 1` being 1,500,000 orders, loads it into dsadb
+and, given a DSN, into PostgreSQL, and runs 22 analytic queries on each:
+joins of up to eight tables, grouping, correlated and uncorrelated
+subqueries, EXISTS and NOT EXISTS, IN lists, CASE inside aggregates,
+LIKE, WITH and outer joins. It prints each query's best time of `--runs`
+on both engines and their ratio, and marks a query whose rows differ
+(numbers compared to a relative 1e-6); `--only Q5,Q21` runs some of them.
+
 ## The complete benchmark: everything in one run
 
 ```sh
