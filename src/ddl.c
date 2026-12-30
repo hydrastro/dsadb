@@ -232,6 +232,26 @@ static void put_include(db_sql_text_t *b, const db_table_t *t, const db_unique_t
     put_columns(b, t, u->include, u->include_count);
 }
 
+void db_exclusion_text(db_sql_text_t *b, const db_table_t *t, const db_unique_t *u, int quoted)
+{
+    static const char *const ops[] = {"", "=", "<>", "&&", "-|-"};
+    const char *name;
+    size_t j;
+    db_sql_put(b, "EXCLUDE USING ");
+    db_sql_put(b, db_index_method_name(u->exclusion - 1));
+    db_sql_put(b, " (");
+    for (j = 0; j < u->count; j++) {
+        if (j) db_sql_put(b, ", ");
+        name = ((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, u->columns[j]))->name;
+        if (quoted) put_name(b, name);
+        else db_sql_put(b, name);
+        db_sql_put(b, " WITH ");
+        db_sql_put(b, ops[u->exclude[j] <= DB_EXCLUDE_ADJACENT ? u->exclude[j] : 0]);
+    }
+    db_sql_put(b, ")");
+    if (u->include_count) put_include(b, t, u);
+}
+
 static int expression_index(const db_table_t *t, const size_t *columns, size_t count)
 {
     size_t i;
@@ -539,6 +559,11 @@ static db_status_t table_ddl(db_t *db, const char *key, const db_table_t *t, db_
         if (u->index || (i < ds_vec_size(&t->uniques)) != (u->primary != 0)) continue;
         db_sql_put(b, ",\n  CONSTRAINT ");
         put_name(b, u->name);
+        if (u->exclusion) {
+            db_sql_put(b, " ");
+            db_exclusion_text(b, t, u, 1);
+            continue;
+        }
         db_sql_put(b, u->primary ? " PRIMARY KEY " : u->nulls_not_distinct ? " UNIQUE NULLS NOT DISTINCT " : " UNIQUE ");
         if (u->overlaps && t->period_name) {
             size_t j;

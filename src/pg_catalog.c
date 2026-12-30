@@ -353,7 +353,7 @@ static void index_at(db_table_t *t, size_t k, relation_t *r)
         u = *(db_unique_t **)ds_vec_at(&t->uniques, k);
         r->u = u;
         r->index_name = u->name;
-        r->unique = 1;
+        r->unique = !u->exclusion;
         r->primary = u->primary;
         r->constraint = !u->index;
         r->columns = u->columns;
@@ -513,17 +513,23 @@ static void column_list(const db_table_t *t, const size_t *columns, size_t count
 
 /* An index's access method as PostgreSQL names it (rtree is GiST's old
  * name), and its pg_am oid. */
+static int relation_method(const relation_t *r)
+{
+    if (r->u && r->u->exclusion > 0 && r->u->exclusion <= DB_METHODS) return r->u->exclusion - 1;
+    return r->ix ? r->ix->options.method : DB_METHOD_BTREE;
+}
+
 static const char *method_name(const relation_t *r)
 {
     int method;
-    method = r->ix ? r->ix->options.method : DB_METHOD_BTREE;
+    method = relation_method(r);
     return method == DB_METHOD_RTREE ? "gist" : db_index_method_name(method);
 }
 
 static long method_oid(const relation_t *r)
 {
     static const long oids[DB_METHODS] = {403, 405, 783, 2742, 3580, 4000, 16380, 16381, 783};
-    return oids[r->ix ? r->ix->options.method : DB_METHOD_BTREE];
+    return oids[relation_method(r)];
 }
 
 /* An index's " INCLUDE (columns)", as pg_get_indexdef writes it. */
@@ -631,7 +637,7 @@ static int constraint_at(db_table_t *t, size_t k, constraint_t *c)
         index_at(t, i, &c->index);
         if (!c->index.constraint) continue;
         if (k--) continue;
-        c->type = c->index.primary ? 'p' : 'u';
+        c->type = c->index.primary ? 'p' : c->index.u && c->index.u->exclusion ? 'x' : 'u';
         c->name = c->index.index_name;
         c->oid = tagged_oid(t->name, 2, c->name);
         return 1;
@@ -686,11 +692,36 @@ static void period_suffix(char *out, const char *period, const char *after)
     strcat(out, after ? after : ")");
 }
 
+/* An EXCLUDE constraint's: EXCLUDE USING method (column WITH op, ...)
+ * with its INCLUDE columns. */
+static void exclusion_definition(const constraint_t *c, char *out)
+{
+    static const char *const ops[] = {"", "=", "<>", "&&", "-|-"};
+    const db_unique_t *u;
+    size_t j;
+    u = c->index.u;
+    strcpy(out, "EXCLUDE USING ");
+    strcat(out, method_name(&c->index));
+    strcat(out, " (");
+    for (j = 0; j < u->count; j++) {
+        if (j) strcat(out, ", ");
+        put_ident(out, column_name(c->table, u->columns[j]));
+        strcat(out, " WITH ");
+        strcat(out, ops[u->exclude[j] <= DB_EXCLUDE_ADJACENT ? u->exclude[j] : 0]);
+    }
+    strcat(out, ")");
+    if (c->index.include_count) {
+        strcat(out, " INCLUDE ");
+        column_list(c->table, c->index.include, c->index.include_count, out);
+    }
+}
+
 /* pg_get_constraintdef's text; out has room for 1,000 bytes. */
 static void constraint_definition(const constraint_t *c, char *out, size_t capacity)
 {
     out[0] = '\0';
-    if (c->type == 'p' || c->type == 'u') {
+    if (c->type == 'x') exclusion_definition(c, out);
+    else if (c->type == 'p' || c->type == 'u') {
         strcpy(out, c->type == 'p' ? "PRIMARY KEY " : "UNIQUE ");
         if (c->index.nulls_not_distinct) strcpy(out, "UNIQUE NULLS NOT DISTINCT ");
         column_list(c->table, c->index.columns, c->index.count, out);
@@ -1313,6 +1344,37 @@ static void nulls(db_value_t *v, size_t n)
 }
 
 /* An int2[] value of the columns' attnums (conkey, confkey). */
+/* An EXCLUDE constraint's operators as pg_operator's OIDs (conexclop):
+ * = and <> by the column's type, && and -|- of ranges (&& of inet). */
+static long exclusion_operator(const db_table_t *t, size_t column, int op)
+{
+    static const long pairs[][3] = {
+        {16, 91, 85}, {17, 1955, 1956}, {20, 410, 411}, {21, 94, 519}, {23, 96, 518}, {25, 98, 531},
+        {700, 620, 621}, {701, 670, 671}, {829, 1220, 1221}, {869, 1201, 1202}, {650, 1201, 1202},
+        {1042, 1054, 1057}, {1043, 98, 531}, {1082, 1093, 1094}, {1083, 1108, 1109}, {1114, 2060, 2061},
+        {1184, 1320, 1321}, {1186, 1330, 1331}, {1700, 1752, 1753}, {2950, 2972, 2973}, {3802, 3240, 3241}};
+    const db_column_t *c;
+    long oid, typmod;
+    size_t i;
+    c = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, column);
+    if (op == DB_EXCLUDE_ADJACENT) return 3897;
+    if (op == DB_EXCLUDE_OVERLAP) return c->pg_type == DB_PG_INET || c->pg_type == DB_PG_CIDR ? 3552 : 3888;
+    if (db_pg_range(c->pg_type)) return op == DB_EXCLUDE_EQ ? 3882 : 3883;
+    oid = db_pg_type_oid(c, &typmod);
+    for (i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++)
+        if (pairs[i][0] == oid) return pairs[i][op == DB_EXCLUDE_EQ ? 1 : 2];
+    return 0;
+}
+
+static db_status_t exclusion_operators(db_t *db, const db_table_t *t, const db_unique_t *u, db_value_t *out)
+{
+    db_value_t elements[DB_MAX_COLUMNS];
+    size_t i;
+    for (i = 0; i < u->count && i < DB_MAX_COLUMNS; i++)
+        elements[i] = integer(exclusion_operator(t, u->columns[i], u->exclude[i]));
+    return db_collection_pack(db, NULL, DB_ARRAY + DB_INTEGER, elements, u->count, out);
+}
+
 static db_status_t attnum_array(db_t *db, const db_table_t *t, const size_t *columns, size_t count, db_value_t *out)
 {
     db_value_t elements[DB_MAX_COLUMNS];
@@ -1575,7 +1637,7 @@ static db_status_t index_rows(db_t *db, db_table_t *view)
         v[4] = boolean(r.unique);
         v[5] = boolean(r.nulls_not_distinct);
         v[6] = boolean(r.primary);
-        v[7] = boolean(0);
+        v[7] = boolean(r.u && r.u->exclusion);
         v[8] = boolean(!(r.u && r.u->deferrable));
         v[9] = boolean(0);
         v[10] = v[12] = v[13] = boolean(1);
@@ -1614,20 +1676,21 @@ static db_status_t constraint_rows(db_t *db, db_table_t *view)
         if (r.kind != 'r' && r.kind != 'f' && r.kind != 'm') continue;
         for (k = 0; status == DB_OK && constraint_at(r.table, k, &c); k++) {
             db_value_t keys, parent_keys;
-            char codes[3][2] = {{0}};
+            char codes[3][2] = {{0}}, kind[2] = {0};
             nulls(v, 26);
             db_value_clear(&keys);
             db_value_clear(&parent_keys);
             v[0] = integer(c.oid);
             v[1] = text(c.name);
             v[2] = integer(namespace_oid(r.table->name));
-            v[3] = text(c.type == 'p' ? "p" : c.type == 'u' ? "u" : c.type == 'f' ? "f" : "c");
+            kind[0] = c.type;
+            v[3] = text(kind);
             v[4] = boolean(c.fk ? c.fk->deferrable : c.index.u && c.index.u->deferrable);
             v[5] = boolean(c.fk ? c.fk->initially_deferred : c.index.u && c.index.u->initially_deferred);
             v[6] = boolean(!c.check || db_check_enforced(c.check->text));
             v[7] = integer(r.oid);
             v[8] = integer(0);
-            v[9] = integer(c.type == 'p' || c.type == 'u' ? c.index.oid : 0);
+            v[9] = integer(c.type == 'p' || c.type == 'u' || c.type == 'x' ? c.index.oid : 0);
             v[10] = integer(0);
             v[11] = integer(c.fk && c.fk->parent ? db_pg_name_oid(c.fk->parent->name) : 0);
             v[12] = text(" ");
@@ -1656,7 +1719,9 @@ static db_status_t constraint_rows(db_t *db, db_table_t *view)
             v[15] = boolean(1);
             v[16] = integer(0);
             v[17] = boolean(0);
-            if (c.type == 'p' || c.type == 'u') status = attnum_array(db, r.table, c.index.columns, c.index.count, &keys);
+            if (c.type == 'p' || c.type == 'u' || c.type == 'x')
+                status = attnum_array(db, r.table, c.index.columns, c.index.count, &keys);
+            if (status == DB_OK && c.type == 'x') status = exclusion_operators(db, r.table, c.index.u, &v[24]);
             else if (c.fk) {
                 status = attnum_array(db, r.table, c.fk->columns, c.fk->count, &keys);
                 if (status == DB_OK && c.fk->parent)
@@ -1670,6 +1735,7 @@ static db_status_t constraint_rows(db_t *db, db_table_t *view)
             }
             if (keys.type != DB_NULL) db_free(db, (void *)keys.u.basic.text.data);
             if (parent_keys.type != DB_NULL) db_free(db, (void *)parent_keys.u.basic.text.data);
+            if (v[24].type != DB_NULL) db_free(db, (void *)v[24].u.basic.text.data);
         }
     }
     return status;

@@ -543,6 +543,21 @@ static int compare_view_bounds(int kind, const view_t *a, int ka, const view_t *
     return (x > y) - (x < y);
 }
 
+int db_range_relation(int kind, int op, const db_value_t *a, const db_value_t *b)
+{
+    view_t x, y;
+    if (!db_pg_range(kind) || !view_of(a, &x) || !view_of(b, &y) || x.empty || y.empty) return 0;
+    if (op == DB_EXCLUDE_OVERLAP)
+        return compare_view_bounds(kind, &x, 0, &y, 1) <= 0 && compare_view_bounds(kind, &y, 0, &x, 1) <= 0;
+    /* -|-: one's upper bound and the other's lower bound at one value,
+     * one of them inclusive. */
+    if (!x.infinite[1] && !y.infinite[0] && x.inclusive[1] != y.inclusive[0] &&
+        !compare_text(kind, x.text[1], x.size[1], y.text[0], y.size[0]))
+        return 1;
+    return !y.infinite[1] && !x.infinite[0] && y.inclusive[1] != x.inclusive[0] &&
+           !compare_text(kind, y.text[1], y.size[1], x.text[0], x.size[0]);
+}
+
 int db_range_compare(int kind, const db_value_t *a, const db_value_t *b)
 {
     view_t x, y;

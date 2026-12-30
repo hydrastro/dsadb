@@ -284,6 +284,15 @@ a key with INCLUDE columns: after its column positions come a count byte
 INTEGER column with INCLUDE columns is stored as a UNIQUE entry with bits
 2 and 6. Older readers reject the bit.
 
+### EXCLUDE constraints
+
+Bit 7 of a UNIQUE entry's flag byte (table records and WAL tag 13) marks
+an EXCLUDE constraint. It needs bit 3 (checked after writes, no map) and
+goes with neither bit 0 nor bit 2. After the key's column positions and
+any INCLUDE columns come one operator byte for each column (1 `=`, 2
+`<>`, 3 `&&`, 4 `-|-`) and a method byte, 1 + the index method (1 btree,
+3 gist, ...). Older readers reject the bit.
+
 ### Deferrable foreign keys (0.63.0)
 
 Bit 7 of a foreign key's action byte (in table records and WAL tag 13)

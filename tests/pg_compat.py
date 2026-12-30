@@ -3537,6 +3537,116 @@ def include_keys(dsadb, cli, work):
     db.close()
 
 
+def exclusion_constraints(dsadb, cli, work):
+    """EXCLUDE [USING method] (column WITH op, ...) with =, <>, && and -|-:
+    PostgreSQL's 23P01 for rows whose every operator holds, NULLs and
+    empty ranges conflicting with nothing, the names PostgreSQL 17 makes,
+    pg_constraint (contype x, conexclop) and pg_index, DO NOTHING's
+    arbiters, after a reopening, a checkpoint and a dump."""
+    def state(db, sql, code, text=None):
+        try:
+            db.execute(sql)
+            raise AssertionError(sql)
+        except dsadb.Error as e:
+            check(e.sqlstate, code, (sql, str(e)))
+            if text:
+                check(text in str(e), True, (sql, str(e)))
+    path = os.path.join(work, "exclusion_constraints")
+    db = dsadb.connect(live=path)
+    q = db.execute
+    q("CREATE TABLE bk (room integer, during tsrange, EXCLUDE USING gist (room WITH =, during WITH &&))")
+    q("CREATE TABLE bk3 (r int4range, x integer, EXCLUDE (x WITH =))")
+    q("CREATE TABLE bk5 (r int4range, x integer, CONSTRAINT touch EXCLUDE USING gist (r WITH -|-))")
+    q("CREATE TABLE bk6 (r int4range, x integer)")
+    q("ALTER TABLE bk6 ADD EXCLUDE USING gist (r WITH &&, x WITH <>)")
+    q("INSERT INTO bk VALUES (1, '[2020-01-01 10:00,2020-01-01 12:00)')")
+    conflict = 'conflicting key value violates exclusion constraint "bk_room_during_excl"'
+    state(db, "INSERT INTO bk VALUES (1, '[2020-01-01 11:00,2020-01-01 13:00)')", "23P01", conflict)
+    q("INSERT INTO bk VALUES (2, '[2020-01-01 11:00,2020-01-01 13:00)')")
+    q("INSERT INTO bk VALUES (1, '[2020-01-01 12:00,2020-01-01 13:00)')")
+    q("INSERT INTO bk VALUES (1, NULL), (1, NULL), (NULL, '[2020-01-01 10:00,2020-01-01 12:00)')")
+    q("INSERT INTO bk VALUES (3, 'empty'), (3, 'empty')")
+    state(db, "UPDATE bk SET room = 1 WHERE room = 2", "23P01", conflict)
+    state(db, "INSERT INTO bk VALUES (4, '[2020-01-01 10:00,2020-01-01 12:00)'), "
+              "(4, '[2020-01-01 11:00,2020-01-01 11:30)')", "23P01", conflict)
+    q("INSERT INTO bk3 VALUES ('[1,2)', 1)")
+    state(db, "INSERT INTO bk3 VALUES ('[3,4)', 1)", "23P01", "bk3_x_excl")
+    q("INSERT INTO bk5 VALUES ('[1,3)', 1), ('[4,6)', 2), ('[7,9)', 2)")
+    state(db, "INSERT INTO bk5 VALUES ('[6,7)', 3)", "23P01", '"touch"')
+    state(db, "INSERT INTO bk5 VALUES ('[3,4)', 3)", "23P01", '"touch"')
+    q("INSERT INTO bk6 VALUES ('[1,5)', 1), ('[2,3)', 1)")
+    state(db, "INSERT INTO bk6 VALUES ('[2,3)', 2)", "23P01", "bk6_r_x_excl")
+    q("INSERT INTO bk6 VALUES ('[5,7)', 2)")
+    # DO NOTHING: the constraint as its arbiter skips the row; another
+    # arbiter leaves the constraint's conflict an error.
+    q("INSERT INTO bk3 VALUES ('[5,6)', 1) ON CONFLICT DO NOTHING")
+    q("INSERT INTO bk3 VALUES ('[5,6)', 1), ('[6,7)', 2), ('[7,8)', 2) ON CONFLICT ON CONSTRAINT bk3_x_excl DO NOTHING")
+    state(db, "INSERT INTO bk3 VALUES ('[5,6)', 1) ON CONFLICT ON CONSTRAINT bk3_x_excl DO UPDATE SET x = 0", "42809")
+    state(db, "INSERT INTO bk3 VALUES ('[5,6)', 1) ON CONFLICT (x) DO NOTHING", "42P10")
+    q("CREATE TABLE u (a integer UNIQUE, b integer UNIQUE)")
+    q("INSERT INTO u VALUES (1, 1)")
+    state(db, "INSERT INTO u VALUES (2, 1) ON CONFLICT (a) DO NOTHING", "23505", "u_b_key")
+    state(db, "INSERT INTO u VALUES (1, 2) ON CONFLICT ON CONSTRAINT u_b_key DO NOTHING", "23505", "u_a_key")
+    q("INSERT INTO u VALUES (1, 2) ON CONFLICT (a) DO NOTHING")
+    q("INSERT INTO u VALUES (3, 3), (4, 3) ON CONFLICT (b) DO NOTHING")
+    case(db, "SELECT a, b FROM u ORDER BY a", [(1, 1), (3, 3)])
+    state(db, "CREATE TABLE bad (r int4range, EXCLUDE USING gist (r WITH @>))", "0A000")
+    state(db, "CREATE TABLE bad (x integer, EXCLUDE USING gist (x WITH &&))", "42883")
+    state(db, "CREATE TABLE bad (r int4range, EXCLUDE USING gist (nope WITH &&))", "42703")
+    rows = [
+        ("SELECT room, during FROM bk ORDER BY room NULLS LAST, during NULLS FIRST",
+         [(1, None), (1, None), (1, '["2020-01-01 10:00:00","2020-01-01 12:00:00")'),
+          (1, '["2020-01-01 12:00:00","2020-01-01 13:00:00")'),
+          (2, '["2020-01-01 11:00:00","2020-01-01 13:00:00")'), (3, "empty"), (3, "empty"),
+          (None, '["2020-01-01 10:00:00","2020-01-01 12:00:00")')]),
+        ("SELECT r, x FROM bk3 ORDER BY r", [("[1,2)", 1), ("[6,7)", 2)]),
+        ("SELECT r, x FROM bk6 ORDER BY r, x", [("[1,5)", 1), ("[2,3)", 1), ("[5,7)", 2)])]
+    catalogs = rows + [
+        ("SELECT conname, contype, conkey, conexclop, pg_get_constraintdef(oid) FROM pg_constraint "
+         "WHERE contype = 'x' ORDER BY conname",
+         [("bk3_x_excl", "x", [2], [96], "EXCLUDE USING btree (x WITH =)"),
+          ("bk6_r_x_excl", "x", [1, 2], [3888, 518], "EXCLUDE USING gist (r WITH &&, x WITH <>)"),
+          ("bk_room_during_excl", "x", [1, 2], [96, 3888], "EXCLUDE USING gist (room WITH =, during WITH &&)"),
+          ("touch", "x", [1], [3897], "EXCLUDE USING gist (r WITH -|-)")]),
+        ("SELECT c.relname, i.indisunique, i.indisexclusion, i.indnatts FROM pg_index i "
+         "JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indisexclusion ORDER BY 1",
+         [("bk3_x_excl", False, True, 1), ("bk6_r_x_excl", False, True, 2),
+          ("bk_room_during_excl", False, True, 2), ("touch", False, True, 1)]),
+        ("SELECT indexdef FROM pg_indexes WHERE indexname = 'bk_room_during_excl'",
+         [("CREATE INDEX bk_room_during_excl ON bk USING gist (room, during)",)]),
+        ("SELECT count(*) FROM information_schema.table_constraints WHERE table_name IN ('bk', 'bk6')", [(0,)])]
+    for sql, want in catalogs:
+        case(db, sql, want)
+    db.close()
+    # Kept by the store's log, its checkpoint and its dump.
+    db = dsadb.connect(live=path)
+    for sql, want in catalogs:
+        case(db, sql, want)
+    state(db, "INSERT INTO bk VALUES (1, '[2020-01-01 09:00,2020-01-01 10:30)')", "23P01", conflict)
+    case(db, "CHECKPOINT", [])
+    db.close()
+    db = dsadb.connect(live=path)
+    for sql, want in catalogs:
+        case(db, sql, want)
+    state(db, "INSERT INTO bk6 VALUES ('[6,8)', 1)", "23P01", "bk6_r_x_excl")
+    db.close()
+    out = subprocess.run([cli, path, "--dump"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    check(out.returncode, 0, out.stderr)
+    check('CONSTRAINT "touch" EXCLUDE USING gist ("r" WITH -|-)' in out.stdout, True, out.stdout)
+    restored = os.path.join(work, "exclusion_constraints_restored")
+    load_out = subprocess.run([cli, restored], input=out.stdout, capture_output=True, text=True)
+    check(load_out.returncode, 0, load_out.stdout + load_out.stderr)
+    db = dsadb.connect(live=restored)
+    for sql, want in catalogs:
+        case(db, sql, want)
+    state(db, "INSERT INTO bk5 VALUES ('[9,10)', 3)", "23P01", '"touch"')
+    q = db.execute
+    q("ALTER TABLE bk5 DROP CONSTRAINT touch")
+    q("INSERT INTO bk5 VALUES ('[9,10)', 3)")
+    case(db, "SELECT count(*) FROM pg_constraint WHERE conname = 'touch'", [(0,)])
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
@@ -3591,6 +3701,7 @@ def main():
         newer_functions(dsadb)
         deferrable_keys(dsadb, cli, work)
         include_keys(dsadb, cli, work)
+        exclusion_constraints(dsadb, cli, work)
         parameter_defaults(dsadb)
         drivers(dsadb)
         jdbc_keys(dsadb)

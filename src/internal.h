@@ -376,6 +376,9 @@ enum {
 db_status_t db_range_normal(db_t *db, int kind, const db_text_t *in, size_t offset, char out[DB_PG_TEXT],
                             size_t *size);
 int db_range_compare(int kind, const db_value_t *a, const db_value_t *b);
+/* Whether two ranges' texts overlap (&&, op DB_EXCLUDE_OVERLAP) or meet
+ * (-|-, DB_EXCLUDE_ADJACENT); 0 for a NULL or a text that is none. */
+int db_range_relation(int kind, int op, const db_value_t *a, const db_value_t *b);
 unsigned long db_range_hash(int kind, const db_value_t *v);
 /* A range's subtype (DB_INTEGER ... DB_TIMESTAMP_TZ), its name and the
  * subtype's, as pg_typeof writes them. */
@@ -458,6 +461,12 @@ typedef struct db_unique {
     int separate_wal;              /* Not in an earlier CREATE; written by its own journal entry. */
     int primary;                   /* The PRIMARY KEY, unless one INTEGER column (primary). */
     int overlaps;                  /* WITHOUT OVERLAPS the table's period: no map, checked after writes. */
+    /* EXCLUDE [USING method] (column WITH operator, ...), checked after
+     * writes as WITHOUT OVERLAPS is (overlaps set, no period): each key
+     * column's operator (DB_EXCLUDE_*), and 1 + the method (DB_METHOD_*)
+     * it names, 0 for another key. */
+    unsigned char exclude[DB_MAX_COLUMNS];
+    int exclusion;
     /* DEFERRABLE [INITIALLY DEFERRED]: a row whose key another row holds
      * in the map waits in extras (db_unique_extra_t), until either goes,
      * or until the key is checked: as statements end, or at COMMIT when
@@ -2044,6 +2053,9 @@ typedef struct db_unique_def {
     int nulls_not_distinct, primary;
     int deferrable, initially_deferred;
     char *overlaps;                /* period WITHOUT OVERLAPS */
+    /* EXCLUDE: each column's operator (DB_EXCLUDE_*), 1 + the method. */
+    unsigned char exclude[DB_MAX_COLUMNS];
+    int exclusion;
     /* CREATE TABLE's MySQL index definitions: 1 an INDEX or KEY (a
      * secondary index), 2 a UNIQUE INDEX or KEY (a UNIQUE index). */
     int index_kind;
@@ -3548,6 +3560,9 @@ typedef struct db_sql_text {
     int failed;
 } db_sql_text_t;
 void db_sql_add(db_sql_text_t *b, const char *text, size_t n);
+/* An EXCLUDE constraint's definition: EXCLUDE USING method (column WITH
+ * operator, ...), its names quoted when quoted (ddl.c). */
+void db_exclusion_text(db_sql_text_t *b, const db_table_t *t, const db_unique_t *u, int quoted);
 /* SHOW CREATE TABLE of partitioned tables and partitions (src/partition.c). */
 db_status_t db_partition_clause(db_t *db, const char *key, db_sql_text_t *b);
 db_status_t db_foreign_ddl(db_t *db, const char *key, db_sql_text_t *b);
@@ -4008,7 +4023,8 @@ void db_undo_constraint(db_t *db, db_change_t *change);
 void db_finish_constraint(db_t *db, db_change_t *change, int commit);
 db_status_t db_replay_constraint(db_t *db, db_table_t *t, int kind, const char *name, const char *text,
                                  const char *parent, const size_t *columns, const size_t *parent_columns,
-                                 size_t count, int flags, const db_index_options_t *options);
+                                 size_t count, int flags, const db_index_options_t *options,
+                                 const unsigned char *exclude);
 db_status_t db_replay_drop_constraint(db_t *db, db_table_t *t, int kind, const char *name);
 db_status_t db_unique_fill(db_t *db, db_table_t *t, db_unique_t *u);
 void db_unique_free(db_t *db, db_unique_t *u);
@@ -5543,6 +5559,14 @@ db_status_t db_unique_add(db_t *db, db_table_t *t, const char *name, const size_
 db_status_t db_unique_add_including(db_t *db, db_table_t *t, const char *name, const size_t *columns,
                                     size_t count, const size_t *include, size_t include_count, int flags);
 #define DB_UNIQUE_INCLUDE 64
+/* An EXCLUDE constraint's flag (with 8, WITHOUT OVERLAPS's): its
+ * operators, then its method, follow its columns where it is stored. */
+#define DB_UNIQUE_EXCLUDE 128
+/* EXCLUDE's operators: two rows conflict when every column's holds. */
+enum { DB_EXCLUDE_EQ = 1, DB_EXCLUDE_NE, DB_EXCLUDE_OVERLAP, DB_EXCLUDE_ADJACENT };
+/* An added key's exclusion (ops for its columns, method + 1), before
+ * its rows are checked. */
+void db_unique_exclusion(db_unique_t *u, const unsigned char *ops, int exclusion);
 db_unique_t *db_unique_primary(const db_table_t *t);
 size_t *db_unique_find(db_unique_t *u, const db_value_t *row);
 int db_has_overlaps(const db_table_t *t);

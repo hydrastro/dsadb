@@ -1099,7 +1099,9 @@ never conflict; `NULLS NOT DISTINCT` treats NULLs as equal. Uniqueness is
 checked when a statement finishes, so one UPDATE may swap values. A
 violation fails with `DB_CONSTRAINT` and names the constraint, and `ON
 CONFLICT DO NOTHING` skips rows that would violate any UNIQUE constraint as
-well as the primary key. Each constraint is a DSA Swiss map from the key to
+well as the primary key; with a target (`ON CONFLICT (a)`, `ON CONSTRAINT
+name`) it skips only that key's conflicts, and another key's fail, as in
+PostgreSQL. Each constraint is a DSA Swiss map from the key to
 the row position, maintained through inserts, updates, deletes, upserts,
 undo, TRUNCATE, VACUUM and column changes, rebuilt when a database opens,
 and listed in `information_schema.table_constraints` and
@@ -1113,6 +1115,41 @@ joins them too (`t_a_b_c_key`, a repeated name numbered as `b1`).
 `pg_get_indexdef` and dumps show them. As every column of a row is at
 hand, they make no read faster here; a plain index's INCLUDE columns are
 checked and not kept.
+
+### Exclusion constraints
+
+```sql
+CREATE TABLE bookings (room integer, during tstzrange,
+  EXCLUDE USING gist (room WITH =, during WITH &&));
+INSERT INTO bookings VALUES (1, '[2020-01-01 10:00,2020-01-01 12:00)');
+INSERT INTO bookings VALUES (1, '[2020-01-01 11:00,2020-01-01 13:00)');
+-- 23P01: conflicting key value violates exclusion constraint
+--        "bookings_room_during_excl"
+ALTER TABLE seats ADD CONSTRAINT one_owner EXCLUDE (owner WITH =);
+```
+
+PostgreSQL's `EXCLUDE [USING method] (column WITH operator, ...)
+[INCLUDE (columns)]`, in CREATE TABLE or ALTER TABLE ADD, refuses a row
+when every operator holds between it and another row: `=` and `<>` of
+any column, `&&` (overlaps) and `-|-` (is adjacent to) of range
+columns. NULL and an empty range conflict with nothing. The check runs
+when a statement finishes: the rows whose `=` columns agree are chained,
+one pass over the table meets the rows the statement wrote, and each
+pair is tested. A conflict fails with PostgreSQL's 23P01, and adding the
+constraint to rows that conflict fails the same way. The method (`gist`,
+or `btree` when none is named) and operator classes are kept and shown,
+and change nothing here. Unnamed constraints are named as PostgreSQL's
+(`bookings_room_during_excl`); `pg_constraint` shows contype `x`,
+`conexclop` and `pg_get_constraintdef`, `pg_index` the constraint's
+index (`indisexclusion`), and `information_schema` leaves them out, as
+PostgreSQL's does. The log, snapshots and dumps keep them.
+
+`INSERT ... ON CONFLICT DO NOTHING` with no target, or with `ON
+CONSTRAINT` naming the constraint, skips the rows it refuses, a row
+conflicting with the table's rows or with a row the statement keeps
+before it; `DO UPDATE` takes no exclusion constraint (42809), as in
+PostgreSQL. Expressions, operators other than these four, `WHERE` and
+`DEFERRABLE` are refused (0A000).
 
 ## MERGE
 

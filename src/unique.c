@@ -406,6 +406,115 @@ static int overlap_key(const db_unique_t *u, const db_value_t *row, db_value_t *
     return 1;
 }
 
+void db_unique_exclusion(db_unique_t *u, const unsigned char *ops, int exclusion)
+{
+    memcpy(u->exclude, ops, u->count);
+    u->exclusion = exclusion;
+    u->overlaps = 1;
+}
+
+/* An EXCLUDE key's = columns' cells, under the columns' collations (a
+ * range's too), as one key; 0 when one is NULL, which conflicts with
+ * nothing. */
+static int exclusion_key(const db_table_t *t, const db_unique_t *u, const db_value_t *row, db_value_t *key)
+{
+    const db_column_t *col;
+    size_t i, n;
+    for (i = n = 0; i < u->count; i++) {
+        if (u->exclude[i] != DB_EXCLUDE_EQ) continue;
+        key[n] = row[u->columns[i]];
+        if (key[n].type == DB_NULL) return 0;
+        col = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, u->columns[i]);
+        if (col->collation && key[n].type == DB_TEXT) key[n].zone = (short)(DB_COLLATE_TAG | col->collation);
+        n++;
+    }
+    return 1;
+}
+
+/* Whether two rows conflict: every column's operator holds between them
+ * (NULL holding none). */
+static int excluded(const db_table_t *t, const db_unique_t *u, const db_value_t *a, const db_value_t *b)
+{
+    const db_column_t *col;
+    size_t i, c;
+    int cmp;
+    for (i = 0; i < u->count; i++) {
+        c = u->columns[i];
+        if (a[c].type == DB_NULL || b[c].type == DB_NULL) return 0;
+        col = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, c);
+        if (u->exclude[i] == DB_EXCLUDE_EQ || u->exclude[i] == DB_EXCLUDE_NE) {
+            cmp = col->collation && a[c].type == DB_TEXT ? db_collate_compare(col->collation, &a[c], &b[c]) :
+                  db_compare_values(&a[c], &b[c]);
+            if ((cmp == 0) != (u->exclude[i] == DB_EXCLUDE_EQ)) return 0;
+        } else if (!db_range_relation(col->pg_type, u->exclude[i], &a[c], &b[c])) return 0;
+    }
+    return 1;
+}
+
+/* EXCLUDE: the rows at `written` (every row when NULL) against the rows
+ * whose = columns hold the same values, chained by them as WITHOUT
+ * OVERLAPS chains its keys (all in one chain without = columns), every
+ * pair tested with the constraint's operators (23P01). */
+static db_status_t exclusion_check(db_t *db, db_table_t *t, const db_unique_t *u, const size_t *written,
+                                   size_t count)
+{
+    db_map_t heads;
+    db_row_holder_t held;
+    db_value_t key[DB_MAX_COLUMNS];
+    const db_value_t *row, *other;
+    size_t *next, *head, single, i, w, pos, at, width;
+    db_status_t status;
+    bool inserted;
+    char message[160];
+    if (!written) count = ds_vec_size(&t->rows);
+    if (!count) return DB_OK;
+    memset(&held, 0, sizeof(held));
+    for (i = width = 0; i < u->count; i++) width += u->exclude[i] == DB_EXCLUDE_EQ;
+    status = DB_OK;
+    if (width) status = db_tuple_map_db(db, &heads, &width, sizeof(size_t), DB_MAP_ROLE_OTHER);
+    if (status != DB_OK) return status;
+    next = (size_t *)db_alloc(db, count * sizeof(*next));
+    if (!next) {
+        if (width) db_map_destroy(&heads);
+        return db_alloc_error(db);
+    }
+    single = DB_NONE;
+    for (i = 0; status == DB_OK && i < count; i++) {
+        row = db_row_get(db, t, db_slot(t, written ? written[i] : i));
+        if (!row || !exclusion_key(t, u, row, key)) continue;
+        if (width) {
+            head = (size_t *)db_map_emplace(&heads, key, &inserted);
+            if (!head) { status = db_alloc_error(db); break; }
+        } else {
+            head = &single;
+            inserted = single == DB_NONE;
+        }
+        next[i] = inserted ? DB_NONE : *head;
+        *head = i;
+    }
+    for (pos = 0; status == DB_OK && pos < ds_vec_size(&t->rows); pos++) {
+        row = db_row_peek(db, t, db_slot(t, pos), &held);
+        if (!row || !exclusion_key(t, u, row, key)) continue;
+        head = width ? (size_t *)db_map_get(&heads, key) : &single;
+        for (w = head ? *head : DB_NONE; w != DB_NONE; w = next[w]) {
+            at = written ? written[w] : w;
+            if (at == pos) continue;
+            other = db_slot(t, at)->stored;
+            if (other && excluded(t, u, row, other)) {
+                /* Every row: the constraint being added (PostgreSQL's words). */
+                sprintf(message, written ? "conflicting key value violates exclusion constraint \"%.63s\"" :
+                        "could not create exclusion constraint \"%.63s\"", u->name);
+                status = db_fail_state(db, "23P01", DB_CONSTRAINT, 0, message);
+                break;
+            }
+        }
+    }
+    db_row_holder_release(db, &held);
+    db_free(db, next);
+    if (width) db_map_destroy(&heads);
+    return status == DB_OK ? db_row_fault_check(db) : status;
+}
+
 /* WITHOUT OVERLAPS: the rows at `written` (every row when NULL) against
  * the rows with the same key, whose periods [start, end) must not
  * overlap theirs. The written rows are chained by key, then one pass over
@@ -420,6 +529,7 @@ db_status_t db_overlaps_check(db_t *db, db_table_t *t, const db_unique_t *u, con
     db_status_t status;
     bool inserted;
     char message[160];
+    if (u->exclusion) return exclusion_check(db, t, u, written, count);
     if (!written) count = ds_vec_size(&t->rows);
     if (!count) return DB_OK;
     memset(&held, 0, sizeof(held));
@@ -602,6 +712,39 @@ void db_unique_destroy(db_t *db, db_table_t *t)
 
 /* Staged INSERT rows against the stored keys and each other. With skip
  * (ON CONFLICT DO NOTHING) conflicting rows leave the batch instead. */
+/* DO NOTHING with an EXCLUDE constraint as an arbiter: a pending row it
+ * refuses beside the table's rows, or beside a pending row kept before
+ * it, is dropped. */
+static db_status_t exclusion_skip(db_t *db, db_table_t *t, const db_unique_t *u, ds_vec_t *pending)
+{
+    db_row_holder_t held;
+    db_value_t **rows;
+    const db_value_t *row;
+    size_t n, j, k, keep, pos;
+    int conflict;
+    rows = (db_value_t **)ds_vec_data(pending);
+    n = ds_vec_size(pending);
+    memset(&held, 0, sizeof(held));
+    for (j = keep = 0; j < n; j++) {
+        conflict = 0;
+        for (k = 0; !conflict && k < keep; k++) conflict = excluded(t, u, rows[j], rows[k]);
+        for (pos = 0; !conflict && pos < ds_vec_size(&t->rows); pos++) {
+            row = db_row_peek(db, t, db_slot(t, pos), &held);
+            conflict = row && excluded(t, u, rows[j], row);
+        }
+        if (conflict) db_row_destroy(db, rows[j], ds_vec_size(&t->columns));
+        else rows[keep++] = rows[j];
+    }
+    db_row_holder_release(db, &held);
+    ds_vec_resize(pending, keep, NULL);
+    return db_row_fault_check(db);
+}
+
+/* The pending rows against each key's map and against each other. skip
+ * names the arbiters of DO NOTHING, whose conflicts drop rows: 1 every
+ * key, k + 2 the k-th; the other keys' conflicts are errors, checked
+ * after the arbiters', as PostgreSQL's. An EXCLUDE constraint that is
+ * no arbiter is checked after the statement (db_check_overlaps). */
 db_status_t db_unique_check(db_t *db, db_table_t *t, ds_vec_t *pending, int skip)
 {
     db_unique_t *u;
@@ -610,33 +753,43 @@ db_status_t db_unique_check(db_t *db, db_table_t *t, ds_vec_t *pending, int skip
     size_t i, j, n, keep;
     ds_status_t rc;
     db_status_t status;
-    for (i = 0; i < ds_vec_size(&t->uniques); i++) {
-        u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
-        /* A deferrable key's duplicates wait in its extras (publish); it
-         * decides no conflict (plan.c refuses it as an arbiter). */
-        if (u->deferrable) continue;
-        status = db_tuple_map_db(db, &seen, &u->count, 0, DB_MAP_ROLE_OTHER);
-        if (status != DB_OK) return status;
-        rows = (db_value_t **)ds_vec_data(pending);
-        n = ds_vec_size(pending);
-        for (j = keep = 0; j < n; j++) {
-            rc = DS_OK;
-            if (unique_key(u, rows[j], key)) {
-                rc = db_map_contains(&u->map, key) ? DS_EXISTS : db_map_insert(&seen, key, NULL);
-                if (rc != DS_OK && rc != DS_EXISTS) {
-                    db_map_destroy(&seen);
-                    return db_alloc_error(db);
+    int pass, arbiter;
+    for (pass = skip ? 0 : 1; pass < 2; pass++) {
+        for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+            u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
+            /* A deferrable key's duplicates wait in its extras (publish); it
+             * decides no conflict (plan.c refuses it as an arbiter). */
+            if (u->deferrable) continue;
+            arbiter = skip == 1 || skip == (int)i + 2;
+            if (arbiter != !pass) continue;
+            if (u->exclusion) {
+                status = arbiter ? exclusion_skip(db, t, u, pending) : DB_OK;
+                if (status != DB_OK) return status;
+                continue;
+            }
+            status = db_tuple_map_db(db, &seen, &u->count, 0, DB_MAP_ROLE_OTHER);
+            if (status != DB_OK) return status;
+            rows = (db_value_t **)ds_vec_data(pending);
+            n = ds_vec_size(pending);
+            for (j = keep = 0; j < n; j++) {
+                rc = DS_OK;
+                if (unique_key(u, rows[j], key)) {
+                    rc = db_map_contains(&u->map, key) ? DS_EXISTS : db_map_insert(&seen, key, NULL);
+                    if (rc != DS_OK && rc != DS_EXISTS) {
+                        db_map_destroy(&seen);
+                        return db_alloc_error(db);
+                    }
                 }
+                if (rc == DS_EXISTS && !arbiter) {
+                    db_map_destroy(&seen);
+                    return db_unique_violation(db, u);
+                }
+                if (rc == DS_EXISTS) db_row_destroy(db, rows[j], ds_vec_size(&t->columns));
+                else rows[keep++] = rows[j];
             }
-            if (rc == DS_EXISTS && !skip) {
-                db_map_destroy(&seen);
-                return db_unique_violation(db, u);
-            }
-            if (rc == DS_EXISTS) db_row_destroy(db, rows[j], ds_vec_size(&t->columns));
-            else rows[keep++] = rows[j];
+            ds_vec_resize(pending, keep, NULL);
+            db_map_destroy(&seen);
         }
-        ds_vec_resize(pending, keep, NULL);
-        db_map_destroy(&seen);
     }
     return DB_OK;
 }

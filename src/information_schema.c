@@ -2167,7 +2167,7 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
                 db_unique_t *u;
                 u = *(db_unique_t **)ds_vec_at(&table->uniques, i);
                 v[3] = text_value(u->name);
-                v[4] = text_value("YES");
+                v[4] = text_value(u->exclusion ? "NO" : "YES");
                 for (j = part = 0; status == DB_OK && j < u->count; j++) {
                     if (!index_part(table, u->columns[j], &v[5])) continue;
                     v[6] = integer_value((long)++part);
@@ -2259,7 +2259,8 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
                 db_unique_t *u;
                 size_t j;
                 u = *(db_unique_t **)ds_vec_at(&table->uniques, i);
-                if (u->index) continue;
+                /* EXCLUDE is PostgreSQL's own: not a standard constraint. */
+                if (u->index || u->exclusion) continue;
                 v[2] = text_value(u->name);
                 if (view->info == INFO_CONSTRAINTS) {
                     v[6] = text_value(u->primary ? "PRIMARY KEY" : "UNIQUE");

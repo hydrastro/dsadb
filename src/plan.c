@@ -6558,6 +6558,24 @@ static int constraint_name_taken(db_stmt_t *s, const char *name, size_t uniques)
 
 /* table_col1_col2_kind in at most 59 bytes, so a counter still fits in
  * an identifier. */
+/* An EXCLUDE constraint's operators against its columns' types: && and
+ * -|- between ranges (42883 otherwise, PostgreSQL's operator not found). */
+static db_status_t exclusion_columns(db_stmt_t *s, const db_unique_def_t *u, ds_vec_t *columns)
+{
+    const db_column_t *c;
+    size_t j;
+    char message[160];
+    for (j = 0; u->exclusion && j < u->count; j++) {
+        if (u->exclude[j] != DB_EXCLUDE_OVERLAP && u->exclude[j] != DB_EXCLUDE_ADJACENT) continue;
+        c = (const db_column_t *)ds_vec_at(columns, u->index[j]);
+        if (c->type == DB_TEXT && db_pg_range(c->pg_type)) continue;
+        sprintf(message, "operator %s does not exist for column \"%.63s\"",
+                u->exclude[j] == DB_EXCLUDE_OVERLAP ? "&&" : "-|-", c->name);
+        return db_fail_state(s->db, "42883", DB_TYPE, u->offset, message);
+    }
+    return DB_OK;
+}
+
 static void default_constraint_name(char *base, const char *table, char **columns, size_t count,
                                     const char *kind)
 {
@@ -6603,7 +6621,11 @@ static db_status_t conflict_constraint(db_stmt_t *s, const char *name)
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
         if (u->index || strcmp(u->name, name)) continue;
-        if (u->overlaps)
+        /* An EXCLUDE constraint is DO NOTHING's arbiter (db_unique_check). */
+        if (u->exclusion && s->upsert)
+            return db_fail_state(s->db, "42809", DB_CONSTRAINT, 0,
+                                 "ON CONFLICT DO UPDATE not supported with exclusion constraints");
+        if (u->overlaps && !u->exclusion)
             return db_fail_state(s->db, "0A000", DB_CONSTRAINT, 0,
                                  "ON CONFLICT is not supported with a WITHOUT OVERLAPS constraint");
         if (u->deferrable) return deferrable_arbiter(s);
@@ -6762,6 +6784,7 @@ static db_status_t create_uniques(db_stmt_t *s)
             u->index[j] = k;
         }
         status = include_columns(s, u, &s->columns, 1);
+        if (status == DB_OK) status = exclusion_columns(s, u, &s->columns);
         if (status != DB_OK) return status;
         parts_count = key_name_parts(s, u, parts);
         if (u->index_kind) {
@@ -6791,7 +6814,8 @@ static db_status_t create_uniques(db_stmt_t *s)
                 return db_fail(s->db, DB_CONSTRAINT, u->offset, "duplicate constraint name");
             continue;
         }
-        default_constraint_name(base, s->table_name, parts, parts_count, u->primary ? "pk" : "key");
+        default_constraint_name(base, s->table_name, parts, parts_count, u->primary ? "pk" :
+                                u->exclusion ? "excl" : "key");
         n = strlen(base);
         strcpy(name, base);
         for (suffix = 1; constraint_name_taken(s, name, ds_vec_size(&s->unique_defs)); suffix++) {
@@ -7033,13 +7057,15 @@ static db_status_t compile_constraint(db_stmt_t *s)
         if (u->overlaps && !u->count)
             return db_fail(s->db, DB_CONSTRAINT, u->offset, "WITHOUT OVERLAPS needs another key column");
         status = alter_columns_index(s, u->columns, u->index, u->count, u->offset,
-                                     u->primary ? "PRIMARY KEY" : "UNIQUE");
+                                     u->primary ? "PRIMARY KEY" : u->exclusion ? "EXCLUDE" : "UNIQUE");
         if (status == DB_OK) status = include_columns(s, u, &t->columns, 1);
+        if (status == DB_OK) status = exclusion_columns(s, u, &t->columns);
         if (status == DB_OK) {
             char *parts[DB_MAX_COLUMNS];
             size_t n;
             n = key_name_parts(s, u, parts);
-            status = alter_constraint_name(s, &u->name, parts, n, u->primary ? "pk" : "key", u->offset);
+            status = alter_constraint_name(s, &u->name, parts, n, u->primary ? "pk" : u->exclusion ? "excl" : "key",
+                                           u->offset);
         }
         return status;
     }

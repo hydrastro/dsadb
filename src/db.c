@@ -3094,7 +3094,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
                 status = db_paged_conflict(stmt, row, &found);
                 if (status != DB_OK) goto done;
                 if (found) {
-                    if (stmt->skip_conflict) {
+                    if (stmt->skip_conflict && (!stmt->conflict_count || !stmt->conflict_unique)) {
                         ds_vec_pop(&pending, NULL);
                         db_row_destroy(db, row, width);
                         continue;
@@ -3104,7 +3104,8 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
                 }
             }
             if (db_keymap_contains(&table->index, &key) || (!single && ds_rh_map_contains(&keys, &key))) {
-                if (stmt->skip_conflict) {
+                /* DO NOTHING skips the row when the key is its arbiter. */
+                if (stmt->skip_conflict && (!stmt->conflict_count || !stmt->conflict_unique)) {
                     ds_vec_pop(&pending, NULL);
                     db_row_destroy(db, row, width);
                     continue;
@@ -3132,7 +3133,8 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
     }
     if (ds_vec_size(&table->uniques)) {
         status = db->writer && table->disk ? db_paged_check_uniques(stmt, &pending) :
-                 db_unique_check(db, table, &pending, stmt->skip_conflict);
+                 db_unique_check(db, table, &pending, !stmt->skip_conflict ? 0 : !stmt->conflict_count ? 1 :
+                                 stmt->conflict_unique ? (int)stmt->conflict_unique + 1 : 0);
         if (status != DB_OK) goto done;
     }
     count = ds_vec_size(&pending);
@@ -3291,8 +3293,10 @@ static db_status_t journal_create(db_stmt_t *s, db_change_t *change, int journal
         } else
         status = db_unique_add_including(s->db, change->table, u->name, u->index, u->count, u->include_index,
                                          u->include_count, u->nulls_not_distinct | (u->primary << 2) |
-                                         (u->overlaps ? 8 : 0) | (u->index_kind == 2 ? 2 : 0) |
+                                         (u->overlaps || u->exclusion ? 8 : 0) | (u->index_kind == 2 ? 2 : 0) |
                                          (u->deferrable << 4) | (u->initially_deferred << 5));
+        if (status == DB_OK && u->exclusion)
+            db_unique_exclusion(*(db_unique_t **)ds_vec_back(&change->table->uniques), u->exclude, u->exclusion);
         if (status != DB_OK && !s->insert_source) {
             ds_rh_map_remove(&s->db->catalog, &change->table->name, NULL);
             db_table_destroy(s->db, change->table);

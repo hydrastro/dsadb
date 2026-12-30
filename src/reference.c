@@ -166,7 +166,7 @@ static db_unique_t *temporal_unique(const db_foreign_key_t *fk, const db_table_t
     size_t i, j, k;
     for (i = 0; i < ds_vec_size(&parent->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&parent->uniques, i);
-        if (u->count != fk->count || !u->overlaps) continue;
+        if (u->count != fk->count || !u->overlaps || u->exclusion) continue;
         for (j = 0; j < u->count; j++) {
             for (k = 0; k < fk->count && fk->parent_columns[k] != u->columns[j]; k++) {}
             if (k == fk->count) break;

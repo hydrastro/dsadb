@@ -11143,6 +11143,7 @@ static int identity_alteration(parser_t *p)
 }
 
 static void unique_constraint(parser_t *p, char *name, char *column);
+static void exclude_constraint(parser_t *p, char *name);
 static void primary_key(parser_t *p, char *name, char **columns, size_t count, size_t offset, char *overlaps,
                         int deferral, char **include, size_t include_count);
 
@@ -11600,6 +11601,7 @@ static void add_constraint(parser_t *p)
     checked = keyword(p, "check") || keyword(p, "foreign");
     if (take_keyword(p, "check")) check_constraint(p, name, NULL);
     else if (take_keyword(p, "unique")) unique_constraint(p, name, NULL);
+    else if (take_keyword(p, "exclude")) exclude_constraint(p, name);
     else if (take_keyword(p, "foreign")) foreign_key(p, name, NULL);
     else if (keyword(p, "primary")) {
         char *columns[DB_MAX_COLUMNS], *overlaps, *include[DB_MAX_COLUMNS];
@@ -11615,7 +11617,7 @@ static void add_constraint(parser_t *p)
         deferral_clause(p, &deferrable, &deferred);
         if (p->status == DB_OK)
             primary_key(p, name, columns, count, offset, overlaps, deferrable | deferred << 1, include, included);
-    } else parse_fail(p, DB_SYNTAX, "expected CHECK, UNIQUE, PRIMARY KEY or FOREIGN KEY");
+    } else parse_fail(p, DB_SYNTAX, "expected CHECK, UNIQUE, PRIMARY KEY, FOREIGN KEY or EXCLUDE");
     if (p->status == DB_OK && keyword(p, "not") && followed_by(p, TK_END, "valid")) {
         if (!checked) {
             p->status = db_fail_state(p->stmt->db, "0A000", DB_UNSUPPORTED, p->start,
@@ -11768,7 +11770,8 @@ static void alter_columns(parser_t *p)
             return;
         }
         if (keyword(p, "constraint") || keyword(p, "check") || keyword(p, "unique") ||
-            keyword(p, "foreign") || keyword(p, "primary")) {
+            keyword(p, "foreign") || keyword(p, "primary") ||
+            (keyword(p, "exclude") && (followed_by(p, TK_LPAREN, NULL) || followed_by(p, TK_NAME, "using")))) {
             add_constraint(p);
             return;
         }
@@ -12282,6 +12285,64 @@ static void unique_constraint(parser_t *p, char *name, char *column)
     if (p->status != DB_OK) return;
     unique_tail(p, &def);
     if (p->status != DB_OK) return;
+    if (ds_vec_size(&p->stmt->unique_defs) == DB_MAX_UNIQUES) {
+        parse_fail(p, DB_LIMIT, "too many UNIQUE constraints"); return;
+    }
+    if (ds_vec_push(&p->stmt->unique_defs, &def) != DS_OK) p->status = db_alloc_error(p->stmt->db);
+}
+
+/* EXCLUDE [USING method] (column [opclass] WITH operator, ...) [INCLUDE
+ * (columns)] [DEFERRABLE ...]: PostgreSQL's exclusion constraint, two
+ * rows conflicting when every operator holds between their columns: =,
+ * <>, && and -|- (the latter two of ranges, plan.c checks). */
+static void exclude_constraint(parser_t *p, char *name)
+{
+    db_unique_def_t def;
+    int method;
+    memset(&def, 0, sizeof(def));
+    def.name = name;
+    def.offset = p->start;
+    method = DB_METHOD_BTREE;
+    if (take_keyword(p, "using")) method = index_method(p);
+    expect(p, TK_LPAREN);
+    while (p->status == DB_OK) {
+        if (def.count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many EXCLUDE columns"); return; }
+        if (p->token == TK_LPAREN) {
+            p->status = db_fail_state(p->stmt->db, "0A000", DB_UNSUPPORTED, p->start,
+                                      "EXCLUDE takes columns, not expressions");
+            return;
+        }
+        def.columns[def.count] = identifier(p);
+        /* An operator class, an order: as an index's, of no meaning here. */
+        while (p->status == DB_OK && p->token == TK_NAME && !keyword(p, "with")) advance(p);
+        expect_keyword(p, "with");
+        if (p->status != DB_OK) return;
+        def.exclude[def.count] = (unsigned char)(p->token == TK_EQ ? DB_EXCLUDE_EQ : p->token == TK_NE ? DB_EXCLUDE_NE :
+                                                 p->token == TK_OVERLAP ? DB_EXCLUDE_OVERLAP :
+                                                 p->token == TK_ADJACENT ? DB_EXCLUDE_ADJACENT : 0);
+        if (!def.exclude[def.count]) {
+            p->status = db_fail_state(p->stmt->db, "0A000", DB_UNSUPPORTED, p->start,
+                                      "EXCLUDE takes the operators =, <>, && and -|-");
+            return;
+        }
+        advance(p);
+        def.count++;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+    def.include_count = include_list(p, def.include);
+    if (p->status == DB_OK && keyword(p, "where")) {
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_UNSUPPORTED, p->start,
+                                  "EXCLUDE ... WHERE is not supported");
+        return;
+    }
+    deferral_clause(p, &def.deferrable, &def.initially_deferred);
+    if (p->status == DB_OK && def.deferrable)
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_UNSUPPORTED, def.offset,
+                                  "an EXCLUDE constraint cannot be DEFERRABLE here");
+    if (p->status != DB_OK) return;
+    def.exclusion = method + 1;
     if (ds_vec_size(&p->stmt->unique_defs) == DB_MAX_UNIQUES) {
         parse_fail(p, DB_LIMIT, "too many UNIQUE constraints"); return;
     }
@@ -13148,6 +13209,15 @@ static void create_table(parser_t *p)
                 def.index_kind = 2;
                 if (ds_vec_push(&p->stmt->unique_defs, &def) != DS_OK) { p->status = db_alloc_error(p->stmt->db); return; }
             } else unique_constraint(p, constraint, NULL);
+            if (p->token != TK_COMMA) break;
+            advance(p);
+            continue;
+        }
+        if (keyword(p, "exclude") && (followed_by(p, TK_LPAREN, NULL) || followed_by(p, TK_NAME, "using"))) {
+            /* EXCLUDE (...), a constraint; a column so named is followed
+             * by its type. */
+            advance(p);
+            exclude_constraint(p, constraint);
             if (p->token != TK_COMMA) break;
             advance(p);
             continue;
