@@ -1157,6 +1157,24 @@ order they are written in does not matter (8 ms either way, where one
 index per equality took 40 ms or 9 ms). EXPLAIN takes PostgreSQL's options in parentheses (`EXPLAIN
 (ANALYZE, BUFFERS) SELECT ...`), and VACUUM its tables and options.
 
+## JSON documents in, and json values read once
+
+```sql
+SELECT CAST($1 AS jsonb);                         -- 15 MB of objects
+SELECT value FROM json_array_elements($1::json);  -- each read once
+INSERT INTO items SELECT * FROM json_populate_recordset(NULL::items, $1);
+```
+
+Turning JSON text into a jsonb document parses it into a tree of 32-byte
+nodes kept in chunks that are never copied as the tree grows, so a
+document needs about a third of the memory it used to (a 1.8 MB array of
+objects within the embedded default of 16 MB, where 0.45 MB was the
+most), and parses in less than half the time: 15 MB of objects in 0.13 s
+here, 0.39 s for PostgreSQL 17 on the same machine. The json spellings of
+`json_each` and its kin, and the recordset functions, read a json value's
+items once into such a document and then by position: 16,000 elements in
+13 ms, where reading each from the start of the text took 26 s.
+
 ## Run the benchmarks on NixOS
 
 ```sh

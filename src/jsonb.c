@@ -23,11 +23,13 @@
  * are UTF-8 (no surrogates, nothing past U+10FFFF, no longer form than
  * needed); numbers are JSON's grammar.
  *
- * Encoding parses the text into a tree of nodes, sizes each container
- * once its children are known (an object's keys sorted then, the earlier
- * of equal keys dropped), and writes the tree out. */
+ * Encoding parses the text into a tree of nodes (32 bytes each, in
+ * chunks that are never copied), sizes each container once its children
+ * are known (an object's keys sorted then, the earlier of equal keys
+ * dropped), and writes the tree out. */
 #include "jsonb.h"
 
+#include <limits.h>
 #include <string.h>
 
 enum { T_NULL, T_FALSE, T_TRUE, T_NUMBER, T_STRING, T_ARRAY, T_OBJECT, T_ARRAY_LARGE, T_OBJECT_LARGE };
@@ -162,28 +164,57 @@ static int key_order(const unsigned char *a, size_t an, const unsigned char *b, 
 
 /* ---- encoding ------------------------------------------------------------- */
 
+/* The parse's sizes, positions and node numbers: 32 bits, as a document
+ * is at most 4 GB (an unsigned int where it holds them). */
+#if UINT_MAX >= 0xFFFFFFFFUL
+typedef unsigned int jsize_t;
+#else
+typedef unsigned long jsize_t;
+#endif
+#define JNONE ((jsize_t)0xFFFFFFFFUL)
+#define JLIMIT 0xFFFFFFFEUL
+
 typedef struct jnode {
     unsigned char tag;
-    int dropped;                    /* A member a later one of its key replaced. */
-    size_t size;                    /* Encoded bytes, tag included. */
-    size_t text, length;            /* A number's spelling (input) or a string's bytes (arena). */
-    size_t key, key_length;         /* As a member: its key's bytes (arena). */
-    size_t first, last, next;       /* Children; the next sibling. */
-    size_t count;                   /* Children kept. */
-    size_t order;                   /* An object's key order, in the pool. */
-    size_t slot;                    /* As a kept member: its place among them. */
+    unsigned char dropped;          /* A member a later one of its key replaced. */
+    jsize_t size;                   /* Encoded bytes, tag included. */
+    jsize_t next;                   /* The next sibling. */
+    jsize_t key, key_length;        /* As a member: its key's bytes (arena). */
+    union {
+        /* A number's spelling (input) or a string's bytes (arena). */
+        struct { jsize_t text, length; } scalar;
+        /* The first child, the children kept, an object's key order (in
+         * the pool). */
+        struct { jsize_t first, count, order; } box;
+    } u;
 } jnode_t;
+
+/* An object's member while its keys are sorted: its node and its place
+ * among the members. */
+typedef struct jpair {
+    jsize_t node, at;
+} jpair_t;
+
+/* Nodes live in chunks of JCHUNK, so a long document's are never copied
+ * as they grow (the first chunk grows to its size, a short document's
+ * staying short). */
+#define JCHUNK_BITS 10
+#define JCHUNK ((jsize_t)1 << JCHUNK_BITS)
+#define NODE(p, i) (&(p)->chunks[(i) >> JCHUNK_BITS][(i) & (JCHUNK - 1)])
 
 typedef struct jparse {
     db_t *db;
     const unsigned char *s;
     size_t n, pos;
-    jnode_t *nodes;
-    size_t used, cap;
+    jnode_t **chunks;
+    size_t chunk_count, chunk_cap, first_cap;
+    jsize_t used;
     unsigned char *arena;           /* Strings and keys decoded: no longer than their text. */
     size_t arena_used;
-    size_t *pool, pool_used, pool_cap;
-    size_t *sort, *merge, sort_cap;
+    jsize_t *pool, *kept;
+    size_t pool_used, pool_cap, kept_cap;
+    jpair_t *sort, *merge;
+    size_t sort_cap, merge_cap;
     db_status_t status;
     size_t error_at;
 } jparse_t;
@@ -218,14 +249,35 @@ static int grow(jparse_t *p, void **array, size_t *cap, size_t need, size_t widt
     return 1;
 }
 
-static size_t new_node(jparse_t *p, unsigned char tag)
+static jsize_t new_node(jparse_t *p, unsigned char tag)
 {
     jnode_t *v;
-    if (!grow(p, (void **)&p->nodes, &p->cap, p->used + 1, sizeof(jnode_t))) return NONE;
-    v = &p->nodes[p->used];
+    if (p->used >= JLIMIT) {
+        (void)fail(p, DB_RANGE);
+        return JNONE;
+    }
+    if (p->used < JCHUNK) {
+        /* The first chunk: as long as the nodes yet. */
+        if (!p->chunk_count) {
+            if (!grow(p, (void **)&p->chunks, &p->chunk_cap, 1, sizeof(jnode_t *))) return JNONE;
+            p->chunks[0] = NULL;
+            p->chunk_count = 1;
+        }
+        if (!grow(p, (void **)&p->chunks[0], &p->first_cap, (size_t)p->used + 1, sizeof(jnode_t))) return JNONE;
+    } else if (!(p->used & (JCHUNK - 1))) {
+        if (!grow(p, (void **)&p->chunks, &p->chunk_cap, p->chunk_count + 1, sizeof(jnode_t *))) return JNONE;
+        p->chunks[p->chunk_count] = (jnode_t *)db_alloc(p->db, (size_t)JCHUNK * sizeof(jnode_t));
+        if (!p->chunks[p->chunk_count]) {
+            (void)fail(p, DB_NOMEM);
+            return JNONE;
+        }
+        p->chunk_count++;
+    }
+    v = NODE(p, p->used);
     memset(v, 0, sizeof(*v));
     v->tag = tag;
-    v->first = v->last = v->next = NONE;
+    v->next = JNONE;
+    if (tag == T_ARRAY || tag == T_OBJECT) v->u.box.first = JNONE;
     return p->used++;
 }
 
@@ -330,10 +382,10 @@ static int string(jparse_t *p, size_t *at, size_t *length)
     return 1;
 }
 
-static int value(jparse_t *p, size_t *out, int depth);
+static int value(jparse_t *p, jsize_t *out, int depth);
 
-/* Stable merge sort of an object's members (node indexes) by key. */
-static void sort_keys(jparse_t *p, size_t *a, size_t *t, size_t n)
+/* Stable merge sort of an object's members by key. */
+static void sort_keys(jparse_t *p, jpair_t *a, jpair_t *t, size_t n)
 {
     size_t width, lo, mid, hi, i, j, k;
     for (width = 1; width < n; width *= 2) {
@@ -345,94 +397,106 @@ static void sort_keys(jparse_t *p, size_t *a, size_t *t, size_t n)
             k = lo;
             while (i < mid && j < hi) {
                 const jnode_t *x, *y;
-                x = &p->nodes[a[i]];
-                y = &p->nodes[a[j]];
+                x = NODE(p, a[i].node);
+                y = NODE(p, a[j].node);
                 if (key_order(p->arena + y->key, y->key_length, p->arena + x->key, x->key_length) < 0) t[k++] = a[j++];
                 else t[k++] = a[i++];
             }
             while (i < mid) t[k++] = a[i++];
             while (j < hi) t[k++] = a[j++];
         }
-        memcpy(a, t, n * sizeof(size_t));
+        memcpy(a, t, n * sizeof(jpair_t));
     }
 }
 
 /* A container's size, once its children are: an object's keys sorted, the
- * earlier of equal keys dropped. */
-static int close_box(jparse_t *p, size_t at)
+ * earlier of equal keys dropped, and the pool given each kept member's
+ * place among the kept ones, in key order. */
+static int close_box(jparse_t *p, jsize_t at)
 {
     jnode_t *box;
-    size_t i, n, kept, c, content, w, small, large;
+    size_t i, n, kept, content, w, small, large;
+    jsize_t c;
     int object;
-    box = &p->nodes[at];
+    box = NODE(p, at);
     object = box->tag == T_OBJECT;
     n = 0;
-    for (c = box->first; c != NONE; c = p->nodes[c].next) n++;
+    for (c = box->u.box.first; c != JNONE; c = NODE(p, c)->next) n++;
     kept = n;
     if (object && n) {
-        if (!grow(p, (void **)&p->sort, &p->sort_cap, n, sizeof(size_t))) return 0;
-        if (p->merge) db_free(p->db, p->merge);
-        p->merge = (size_t *)db_alloc(p->db, p->sort_cap * sizeof(size_t));
-        if (!p->merge) return fail(p, DB_NOMEM);
+        if (!grow(p, (void **)&p->sort, &p->sort_cap, n, sizeof(jpair_t)) ||
+            !grow(p, (void **)&p->merge, &p->merge_cap, n, sizeof(jpair_t)) ||
+            !grow(p, (void **)&p->kept, &p->kept_cap, n, sizeof(jsize_t)))
+            return 0;
         i = 0;
-        for (c = box->first; c != NONE; c = p->nodes[c].next) p->sort[i++] = c;
+        for (c = box->u.box.first; c != JNONE; c = NODE(p, c)->next) {
+            p->sort[i].node = c;
+            p->sort[i].at = (jsize_t)i;
+            i++;
+        }
         sort_keys(p, p->sort, p->merge, n);
         for (i = 0; i + 1 < n; i++) {
             const jnode_t *x, *y;
-            x = &p->nodes[p->sort[i]];
-            y = &p->nodes[p->sort[i + 1]];
+            x = NODE(p, p->sort[i].node);
+            y = NODE(p, p->sort[i + 1].node);
             if (!key_order(p->arena + x->key, x->key_length, p->arena + y->key, y->key_length)) {
-                p->nodes[p->sort[i]].dropped = 1;
+                NODE(p, p->sort[i].node)->dropped = 1;
                 kept--;
             }
         }
+        /* Each member's place among the kept ones, in document order. */
         i = 0;
-        for (c = box->first; c != NONE; c = p->nodes[c].next)
-            if (!p->nodes[c].dropped) p->nodes[c].slot = i++;
-        if (!grow(p, (void **)&p->pool, &p->pool_cap, p->pool_used + kept, sizeof(size_t))) return 0;
-        box = &p->nodes[at];
-        box->order = p->pool_used;
+        n = 0;
+        for (c = box->u.box.first; c != JNONE; c = NODE(p, c)->next)
+            p->kept[n++] = NODE(p, c)->dropped ? JNONE : (jsize_t)i++;
+        if (p->pool_used > JLIMIT - kept) return fail(p, DB_RANGE);
+        if (!grow(p, (void **)&p->pool, &p->pool_cap, p->pool_used + kept, sizeof(jsize_t))) return 0;
+        box = NODE(p, at);
+        box->u.box.order = (jsize_t)p->pool_used;
         for (i = 0; i < n; i++)
-            if (!p->nodes[p->sort[i]].dropped) p->pool[p->pool_used++] = p->nodes[p->sort[i]].slot;
+            if (!NODE(p, p->sort[i].node)->dropped) p->pool[p->pool_used++] = p->kept[p->sort[i].at];
     }
     content = 0;
-    for (c = box->first; c != NONE; c = p->nodes[c].next) {
+    for (c = box->u.box.first; c != JNONE; c = NODE(p, c)->next) {
         const jnode_t *v;
-        v = &p->nodes[c];
+        v = NODE(p, c);
         if (v->dropped) continue;
         if (object) content += varint_size((unsigned long)v->key_length) + v->key_length;
         content += v->size;
         if (content > 0xFFFFFFFFUL) return fail(p, DB_RANGE);
     }
-    box->count = kept;
+    box->u.box.count = (jsize_t)kept;
     w = object ? 2 : 1;
     small = 4 + 2 * w * kept + content;
     if (kept <= SMALL_LIMIT && small <= SMALL_LIMIT) {
-        box->size = 1 + small;
+        box->size = (jsize_t)(1 + small);
         return 1;
     }
     large = 8 + 4 * w * kept + content;
-    if (large > 0xFFFFFFFFUL || large < content) return fail(p, DB_RANGE);
+    if (large > JLIMIT - 1 || large < content) return fail(p, DB_RANGE);
     box->tag = (unsigned char)(object ? T_OBJECT_LARGE : T_ARRAY_LARGE);
-    box->size = 1 + large;
+    box->size = (jsize_t)(1 + large);
     return 1;
 }
 
-static void add_child(jparse_t *p, size_t box, size_t child)
+/* A child after last (JNONE for the first). */
+static void add_child(jparse_t *p, jsize_t box, jsize_t *last, jsize_t child)
 {
-    if (p->nodes[box].last == NONE) p->nodes[box].first = child;
-    else p->nodes[p->nodes[box].last].next = child;
-    p->nodes[box].last = child;
+    if (*last == JNONE) NODE(p, box)->u.box.first = child;
+    else NODE(p, *last)->next = child;
+    *last = child;
 }
 
-static int container(jparse_t *p, size_t *out, int depth)
+static int container(jparse_t *p, jsize_t *out, int depth)
 {
-    size_t at, child, key, key_length;
+    size_t key, key_length;
+    jsize_t at, child, last;
     int object;
     object = p->s[p->pos] == '{';
     if (depth >= DB_JSONB_MAX_DEPTH) return fail(p, DB_FORMAT);
     at = new_node(p, (unsigned char)(object ? T_OBJECT : T_ARRAY));
-    if (at == NONE) return 0;
+    if (at == JNONE) return 0;
+    last = JNONE;
     p->pos++;
     space(p);
     if (p->pos < p->n && p->s[p->pos] == (object ? '}' : ']')) p->pos++;
@@ -448,9 +512,9 @@ static int container(jparse_t *p, size_t *out, int depth)
                 space(p);
             }
             if (!value(p, &child, depth + 1)) return 0;
-            p->nodes[child].key = key;
-            p->nodes[child].key_length = key_length;
-            add_child(p, at, child);
+            NODE(p, child)->key = (jsize_t)key;
+            NODE(p, child)->key_length = (jsize_t)key_length;
+            add_child(p, at, &last, child);
             space(p);
             if (p->pos < p->n && p->s[p->pos] == ',') {
                 p->pos++;
@@ -468,21 +532,22 @@ static int container(jparse_t *p, size_t *out, int depth)
     return close_box(p, at);
 }
 
-static int word(jparse_t *p, const char *w, unsigned char tag, size_t *out)
+static int word(jparse_t *p, const char *w, unsigned char tag, jsize_t *out)
 {
     size_t n;
     n = strlen(w);
     if (p->n - p->pos < n || memcmp(p->s + p->pos, w, n)) return fail(p, DB_FORMAT);
     p->pos += n;
     *out = new_node(p, tag);
-    if (*out == NONE) return 0;
-    p->nodes[*out].size = 1;
+    if (*out == JNONE) return 0;
+    NODE(p, *out)->size = 1;
     return 1;
 }
 
-static int value(jparse_t *p, size_t *out, int depth)
+static int value(jparse_t *p, jsize_t *out, int depth)
 {
     size_t at, length;
+    jnode_t *v;
     int c;
     if (p->pos >= p->n) return fail(p, DB_FORMAT);
     c = p->s[p->pos];
@@ -501,39 +566,43 @@ static int value(jparse_t *p, size_t *out, int depth)
         p->pos += length;
         *out = new_node(p, T_NUMBER);
     }
-    if (*out == NONE) return 0;
-    p->nodes[*out].text = at;
-    p->nodes[*out].length = length;
-    p->nodes[*out].size = 1 + varint_size((unsigned long)length) + length;
+    if (*out == JNONE) return 0;
+    if (1 + varint_size((unsigned long)length) + length > JLIMIT) return fail(p, DB_RANGE);
+    v = NODE(p, *out);
+    v->u.scalar.text = (jsize_t)at;
+    v->u.scalar.length = (jsize_t)length;
+    v->size = (jsize_t)(1 + varint_size((unsigned long)length) + length);
     return 1;
 }
 
 static unsigned char *write_value(const jparse_t *p, const jnode_t *v, unsigned char *o)
 {
     unsigned char *start, *offsets, *order;
-    size_t w, i, c, at;
+    size_t w, i, at;
+    jsize_t c;
     int object;
     *o = v->tag;
     if (v->tag <= T_TRUE) return o + 1;
     if (v->tag == T_NUMBER || v->tag == T_STRING) {
-        o = put_varint(o + 1, (unsigned long)v->length);
-        memcpy(o, v->tag == T_NUMBER ? p->s + v->text : p->arena + v->text, v->length);
-        return o + v->length;
+        o = put_varint(o + 1, (unsigned long)v->u.scalar.length);
+        memcpy(o, (v->tag == T_NUMBER ? p->s : p->arena) + v->u.scalar.text, v->u.scalar.length);
+        return o + v->u.scalar.length;
     }
     start = o;
     object = v->tag == T_OBJECT || v->tag == T_OBJECT_LARGE;
     w = v->tag >= T_ARRAY_LARGE ? 4 : 2;
     o = put_w(o + 1, (unsigned long)(v->size - 1), w);
-    o = put_w(o, (unsigned long)v->count, w);
+    o = put_w(o, (unsigned long)v->u.box.count, w);
     offsets = o;
-    order = offsets + w * v->count;
-    o = object ? order + w * v->count : order;
+    order = offsets + w * v->u.box.count;
+    o = object ? order + w * v->u.box.count : order;
     if (object)
-        for (i = 0; i < v->count; i++) put_w(order + w * i, (unsigned long)p->pool[v->order + i], w);
+        for (i = 0; i < v->u.box.count; i++)
+            put_w(order + w * i, (unsigned long)p->pool[v->u.box.order + i], w);
     i = 0;
-    for (c = v->first; c != NONE; c = p->nodes[c].next) {
+    for (c = v->u.box.first; c != JNONE; c = NODE(p, c)->next) {
         const jnode_t *m;
-        m = &p->nodes[c];
+        m = NODE(p, c);
         if (m->dropped) continue;
         at = (size_t)(o - start);
         put_w(offsets + w * i++, (unsigned long)at, w);
@@ -551,11 +620,13 @@ db_status_t db_jsonb_encode(db_t *db, const char *text, size_t n, unsigned char 
                             size_t *error_at)
 {
     jparse_t p;
-    size_t root;
+    jsize_t root;
     unsigned char *doc;
+    size_t i;
     *out = NULL;
     *size = 0;
     if (error_at) *error_at = 0;
+    if (n > JLIMIT) return db_fail(db, DB_RANGE, 0, "a document is limited to 4 GB");
     memset(&p, 0, sizeof(p));
     p.db = db;
     p.s = (const unsigned char *)text;
@@ -570,18 +641,20 @@ db_status_t db_jsonb_encode(db_t *db, const char *text, size_t n, unsigned char 
     }
     doc = NULL;
     if (p.status == DB_OK) {
-        doc = (unsigned char *)db_alloc(db, 1 + p.nodes[root].size);
+        doc = (unsigned char *)db_alloc(db, 1 + (size_t)NODE(&p, root)->size);
         if (!doc) p.status = DB_NOMEM;
         else {
             doc[0] = DB_JSONB_VERSION;
-            (void)write_value(&p, &p.nodes[root], doc + 1);
+            (void)write_value(&p, NODE(&p, root), doc + 1);
             *out = doc;
-            *size = 1 + p.nodes[root].size;
+            *size = 1 + (size_t)NODE(&p, root)->size;
         }
     }
     db_free(db, p.arena);
-    db_free(db, p.nodes);
+    for (i = 0; i < p.chunk_count; i++) db_free(db, p.chunks[i]);
+    db_free(db, p.chunks);
     db_free(db, p.pool);
+    db_free(db, p.kept);
     db_free(db, p.sort);
     db_free(db, p.merge);
     if (p.status == DB_OK) return DB_OK;
