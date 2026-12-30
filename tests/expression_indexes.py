@@ -82,7 +82,10 @@ def generated_columns(dsadb):
     case(db, "ALTER TABLE t ADD COLUMN k INTEGER GENERATED ALWAYS AS (nope + 1)", "unknown column")
     case(db, "ALTER TABLE t ADD COLUMN k INTEGER GENERATED ALWAYS AS (a / 0)", "division by zero")
     case(db, "ALTER TABLE t ADD COLUMN k INTEGER DEFAULT 1 GENERATED ALWAYS AS (a)", "takes no DEFAULT")
-    case(db, "ALTER TABLE t ADD COLUMN k INTEGER GENERATED ALWAYS AS IDENTITY", "ADD GENERATED ... AS IDENTITY")
+    # An identity column numbers the rows there (ADD COLUMN's fill).
+    case(db, "ALTER TABLE t ADD COLUMN k INTEGER GENERATED ALWAYS AS IDENTITY", [])
+    case(db, "SELECT count(DISTINCT k), min(k), max(k) FROM t", [(3, 1, 3)])
+    case(db, "ALTER TABLE t DROP COLUMN k", [])
     case(db, "SELECT column_name FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position",
          [("id",), ("a",), ("b",), ("g",), ("h",)])
     case(db, "BEGIN", [])
