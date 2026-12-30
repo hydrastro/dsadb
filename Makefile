@@ -532,6 +532,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/hybrid/analytics.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/candidates.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/pushdown.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/view_merge.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/vector_index.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/named_parameters.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/period_index.py $(abspath $(PYTHON_MODULE))

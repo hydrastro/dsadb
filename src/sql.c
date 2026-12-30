@@ -15979,6 +15979,28 @@ static void view_targets(parser_t *p)
     }
 }
 
+int db_view_merge(db_stmt_t *s, const db_table_t *view, char **base, char **names, db_expr_t **where)
+{
+    parser_t p;
+    view_shape_t shape;
+    size_t i;
+    memset(&p, 0, sizeof(p));
+    p.stmt = s;
+    if (!view_shape(&p, view->name, view->view_text, &view->columns, &shape, 0) || p.status != DB_OK) {
+        if (p.status != DB_OK) db_clear_error(s->db);
+        return 0;
+    }
+    for (i = 0; i < ds_vec_size(&view->columns); i++) {
+        const db_expr_t *e;
+        e = shape.columns[i].expr;
+        if (!e || e->op != OP_COLUMN || !e->name || e->qualifier || e->period_part) return 0;
+        names[i] = e->name;
+    }
+    *base = shape.base;
+    *where = shape.where;
+    return shape.base != NULL;
+}
+
 db_status_t db_view_updatable(db_t *db, const db_table_t *view, int *updatable)
 {
     parser_t p;

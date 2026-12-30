@@ -1,0 +1,250 @@
+"""A SELECT whose only FROM item is a view of plain columns of one table
+(or of such a view) reads the base table in the view's place, as
+PostgreSQL pulls a simple view up into its query: the base table's keys,
+indexes and order serve it, LIMIT stops its scan, and no rows are made
+first. Random views (subsets of
+columns, renamed and repeated ones, qualified stars, conditions, up to
+three levels) and queries over them (stars, whole rows, aggregates,
+GROUP BY and HAVING, DISTINCT, windows, ORDER BY with LIMIT and OFFSET)
+are compared with the same queries over derived tables of the views'
+text, which are made first; privileges stay the view's, and views of
+other shapes are made as before.
+
+Usage: view_merge.py MODULE"""
+import importlib.util
+import random
+import sys
+
+spec = importlib.util.spec_from_file_location("dsadb", sys.argv[1])
+dsadb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(dsadb)
+CHECKS = [0]
+KINDS = {"id": "int", "a": "int", "b": "text", "c": "num", "d": "date"}
+
+
+def check(got, want, context):
+    CHECKS[0] += 1
+    assert got == want, (context, got, want)
+
+
+def run(db, sql):
+    try:
+        return ("ok", db.execute(sql))
+    except dsadb.Error as e:
+        return ("error", e.sqlstate)
+
+
+def condition(rng, cols, q="", depth=0):
+    name, kind = rng.choice(cols)
+    if q and rng.random() < 0.3:
+        name = q + "." + name
+    k = rng.randint(0, 9)
+    if depth < 2 and k == 0:
+        return "(%s AND %s)" % (condition(rng, cols, q, depth + 1), condition(rng, cols, q, depth + 1))
+    if depth < 2 and k == 1:
+        return "(%s OR %s)" % (condition(rng, cols, q, depth + 1), condition(rng, cols, q, depth + 1))
+    if depth < 2 and k == 2:
+        return "NOT %s" % condition(rng, cols, q, depth + 1)
+    if k == 3:
+        return "%s IS %sNULL" % (name, rng.choice(["", "NOT "]))
+    if kind == "int":
+        if k == 4:
+            return "%s IN (%d, %d, %d)" % (name, rng.randint(-5, 20), rng.randint(-5, 20), rng.randint(-5, 20))
+        if k == 5:
+            low = rng.randint(-5, 15)
+            return "%s BETWEEN %d AND %d" % (name, low, low + rng.randint(0, 8))
+        return "%s %s %d" % (name, rng.choice(["=", "<>", "<", ">", "<=", ">="]), rng.randint(-5, 25))
+    if kind == "text":
+        if k in (4, 5):
+            return "%s LIKE '%s%%'" % (name, rng.choice(["a", "x", "z", ""]))
+        return "%s %s '%s'" % (name, rng.choice(["=", "<>", "<", ">"]), rng.choice(["x", "y", "ab", "zz"]))
+    if kind == "num":
+        return "%s %s %d.5" % (name, rng.choice(["<", ">", "<=", ">="]), rng.randint(-50, 50))
+    return "%s %s DATE '2020-%02d-15'" % (name, rng.choice(["<", ">", "=", "<>"]), rng.randint(1, 12))
+
+
+def view_text(rng, over):
+    """A view's text, {src} its FROM item, and its columns (name, kind)."""
+    q = "q" if rng.random() < 0.3 else None
+    if rng.random() < 0.2:
+        select = "q.*" if q and rng.random() < 0.5 else "*"
+        cols = list(over)
+    else:
+        picked = rng.sample(over, rng.randint(1, len(over)))
+        if rng.random() < 0.2:
+            picked.append(rng.choice(picked))
+        items, cols, used = [], [], set()
+        for (c, kind) in picked:
+            out = c if rng.random() >= 0.3 and c not in used else c + "_" + str(len(cols))
+            used.add(out)
+            src = ("q." + c) if q and rng.random() < 0.5 else c
+            items.append(src if out == c else "%s AS %s" % (src, out))
+            cols.append((out, kind))
+        select = ", ".join(items)
+    text = "SELECT %s FROM {src}%s" % (select, " AS q" if q else "")
+    if rng.random() < 0.7:
+        text += " WHERE " + condition(rng, over, q or "")
+    return text, cols
+
+
+def query(rng, cols):
+    """A query over {item} (named {name} where unaliased), and whether
+    its rows come in a set order."""
+    names = [c for c, _ in cols]
+    alias = rng.choice(["", " v", " AS w"])
+    q = alias.split()[-1] if alias else None
+    ref = lambda c: ((q or "{name}") + "." + c) if rng.random() < 0.3 else c
+    where = (" WHERE " + condition(rng, cols, q or "")) if rng.random() < 0.6 else ""
+    item = "{item}" + alias
+    shape = rng.randint(0, 10)
+    if shape == 0:
+        return "SELECT * FROM %s%s" % (item, where), False
+    if shape == 1:
+        picked = ", ".join(ref(c) for c in rng.sample(names, rng.randint(1, len(names))))
+        return "SELECT %s FROM %s%s" % (picked, item, where), False
+    if shape == 2:
+        return "SELECT count(*) FROM %s%s" % (item, where), False
+    if shape == 3:
+        g = ref(rng.choice(names))
+        return "SELECT %s, count(*) FROM %s%s GROUP BY %s" % (g, item, where, g), False
+    if shape == 4:
+        return ("SELECT %s FROM %s%s ORDER BY %s NULLS FIRST, %s LIMIT %d OFFSET %d" %
+                (", ".join(names), item, where, ref(rng.choice(names)), ", ".join(names), rng.randint(0, 6),
+                 rng.randint(0, 3))), True
+    if shape == 5:
+        return "SELECT DISTINCT %s FROM %s%s" % (ref(rng.choice(names)), item, where), False
+    if shape == 6:
+        c = rng.choice([c for c, k in cols if k in ("int", "num")] or names[:1])
+        return "SELECT min(%s), max(%s), count(%s) FROM %s%s" % (c, c, c, item, where), False
+    if shape == 7:
+        return "SELECT CAST(to_json(%s) AS TEXT) FROM %s%s" % (q or "{name}", item, where), False
+    if shape == 8:
+        return "SELECT %s.* FROM %s%s" % (q or "{name}", item, where), False
+    if shape == 9:
+        return "SELECT %s, count(*) OVER () FROM %s%s" % (ref(rng.choice(names)), item, where), False
+    g = ref(rng.choice(names))
+    return ("SELECT %s FROM %s%s GROUP BY %s HAVING count(*) > 1 ORDER BY 1 NULLS LAST" % (g, item, where, g)), True
+
+
+def rows_key(rows):
+    return [tuple("\x00" if v is None else str(v) for v in row) for row in rows]
+
+
+def random_views(seed, rounds):
+    """Merged views against derived tables of their text."""
+    rng = random.Random(seed)
+    db = dsadb.connect()
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c DECIMAL(6,2), d DATE)")
+    db.execute("CREATE INDEX t_a ON t (a)")
+    values = []
+    for i in range(1, 121):
+        a = rng.choice([None, rng.randint(-5, 20)])
+        b = rng.choice([None, "x", "y", "zz", "ab", "abc", ""])
+        c = rng.choice([None, "%d.%02d" % (rng.randint(-50, 50), rng.randint(0, 99))])
+        d = rng.choice([None, "2020-%02d-%02d" % (rng.randint(1, 12), rng.randint(1, 28))])
+        values.append("(%d, %s, %s, %s, %s)" % (i, "NULL" if a is None else a, "NULL" if b is None else "'%s'" % b,
+                                                "NULL" if c is None else c, "NULL" if d is None else "DATE '%s'" % d))
+    db.execute("INSERT INTO t VALUES " + ", ".join(values))
+    merged = 0
+    for n in range(rounds):
+        over = [(c, KINDS[c]) for c in ["id", "a", "b", "c", "d"]]
+        source, inner, previous, names = "t", None, "t", []
+        for level in range(rng.randint(1, 3)):
+            name = "v%d_%d" % (n, level)
+            text, cols = view_text(rng, over)
+            db.execute("CREATE VIEW %s AS %s" % (name, text.format(src=source)))
+            names.append(name)
+            # The same rows as a derived table, which is made first.
+            derived = "t" if inner is None else "(%s)" % inner + ("" if " AS q" in text else " AS " + previous)
+            inner = text.format(src=derived)
+            source = previous = name
+            over = cols
+        name = names[-1]
+        for k in range(5):
+            sql, ordered = query(rng, over)
+            aliased = sql.split("{item}", 1)[1][:5]
+            view_sql = sql.replace("{item}", name).replace("{name}", name)
+            if aliased[:2] == " v" or aliased.startswith(" AS w"):
+                derived_sql = sql.replace("{item}", "(%s)" % inner).replace("{name}", name)
+            else:
+                derived_sql = sql.replace("{item}", "(%s) AS %s" % (inner, name)).replace("{name}", name)
+            plan = db.execute("EXPLAIN " + view_sql)[0][0]
+            merged += "MATERIALIZE" not in plan
+            a, b = run(db, view_sql), run(db, derived_sql)
+            if a[0] == "ok" and b[0] == "ok":
+                a = ("ok", rows_key(a[1]) if ordered else sorted(rows_key(a[1])))
+                b = ("ok", rows_key(b[1]) if ordered else sorted(rows_key(b[1])))
+            check(a, b, (view_sql, derived_sql))
+        for v in reversed(names):
+            db.execute("DROP VIEW %s" % v)
+    db.close()
+    return merged
+
+
+def plans():
+    """The base table's access serves the view."""
+    db = dsadb.connect(memory_limit=256 << 20)
+    db.execute("CREATE TABLE big (id INTEGER PRIMARY KEY, g INTEGER, label TEXT)")
+    db.execute("INSERT INTO big SELECT n, n % 7, 'row ' || n FROM generate_series(1, 300000) AS s(n)")
+    db.execute("CREATE INDEX big_g ON big (g)")
+    db.execute("CREATE VIEW open AS SELECT id, g, label AS name FROM big WHERE g <> 3")
+    db.execute("CREATE VIEW open_ids AS SELECT id, name FROM open")
+    check(db.execute("EXPLAIN SELECT * FROM open WHERE id = 10")[0][0], "SEARCH USING INTEGER PRIMARY KEY",
+          "a view's key is its table's")
+    check(db.execute("SELECT * FROM open WHERE id = 11"), [(11, 4, "row 11")], "a key's row")
+    check(db.execute("SELECT * FROM open WHERE id = 3"), [], "a row the view leaves out")
+    plan = db.execute("EXPLAIN SELECT id FROM open_ids ORDER BY id LIMIT 3")[0][0]
+    check("MATERIALIZE" not in plan and "PRIMARY KEY ORDER" in plan, True, "a view of a view in key order: " + plan)
+    check(db.execute("SELECT id FROM open_ids ORDER BY id LIMIT 3"), [(1,), (2,), (4,)], "the first rows")
+    kept = [n for n in range(1, 300001) if n % 7 != 3]
+    check(db.execute("SELECT count(*), count(DISTINCT g) FROM open"), [(len(kept), 6)], "every row counted")
+    check(db.execute("SELECT g, count(*) FROM open GROUP BY g ORDER BY g LIMIT 2"),
+          [(0, sum(1 for n in kept if n % 7 == 0)), (1, sum(1 for n in kept if n % 7 == 1))], "grouped")
+    check(db.execute("SELECT max(name) FROM open_ids"), [("row 99999",)], "a text aggregate")
+    # Views of other shapes are made first, as before.
+    db.execute("CREATE VIEW counts AS SELECT g, count(*) AS n FROM big GROUP BY g")
+    db.execute("CREATE VIEW labelled AS SELECT id, upper(label) AS label FROM big WHERE id < 5")
+    for sql in ("SELECT * FROM counts", "SELECT * FROM labelled", "SELECT o.id FROM open o JOIN big b ON b.id = o.id"):
+        check("MATERIALIZE" in db.execute("EXPLAIN " + sql)[0][0], True, "not merged: " + sql)
+    check(db.execute("SELECT * FROM labelled ORDER BY id"), [(1, "ROW 1"), (2, "ROW 2"), (3, "ROW 3"), (4, "ROW 4")],
+          "a computed column")
+    check(run(db, "SELECT label FROM open"), ("error", "42703"), "a base column the view leaves out")
+    db.close()
+
+
+def privileges():
+    """The user reads the view's columns; the view's owner, its table's."""
+    db = dsadb.connect()
+    for sql in ("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, secret TEXT)",
+                "INSERT INTO t VALUES (1, 10, 20, 's1'), (2, 30, 40, 's2')",
+                "CREATE VIEW v AS SELECT id, a, b FROM t WHERE id > 1", "CREATE VIEW vv AS SELECT a AS aa FROM v",
+                "CREATE ROLE alice", "CREATE ROLE bob", "GRANT SELECT ON v TO alice",
+                "GRANT SELECT (a) ON v TO bob", "GRANT SELECT ON vv TO bob"):
+        db.execute(sql)
+    db.execute("SET SESSION AUTHORIZATION 'alice'")
+    check(db.execute("SELECT * FROM v"), [(2, 30, 40)], "alice reads the view")
+    check(run(db, "SELECT * FROM t"), ("error", "42501"), "alice does not read the table")
+    check(run(db, "SELECT * FROM vv"), ("error", "42501"), "nor a view she has no grant on")
+    db.execute("RESET SESSION AUTHORIZATION")
+    db.execute("SET SESSION AUTHORIZATION 'bob'")
+    check(db.execute("SELECT a FROM v"), [(30,)], "bob reads his column")
+    for sql in ("SELECT b FROM v", "SELECT * FROM v", "SELECT a FROM v WHERE b > 0",
+                "SELECT CAST(to_json(v) AS TEXT) FROM v"):
+        check(run(db, sql), ("error", "42501"), "bob's other columns: " + sql)
+    check(db.execute("SELECT * FROM vv"), [(30,)], "a view over the view, its owner reading the view")
+    db.execute("RESET SESSION AUTHORIZATION")
+    db.close()
+
+
+def main():
+    merged = 0
+    for seed in range(1, 4):
+        merged += random_views(seed, 60)
+    check(merged > 800, True, "the random views are merged: %d" % merged)
+    plans()
+    privileges()
+    print("view merge: %d checks passed (%d queries over merged views)" % (CHECKS[0], merged))
+
+
+if __name__ == "__main__":
+    main()

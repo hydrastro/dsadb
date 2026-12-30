@@ -5216,7 +5216,7 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offs
     db_page_scan_stats_t pages;
     const db_batch_t *batch;
     db_derived_sink_t sink;
-    if (d->ready) return DB_OK;
+    if (d->ready || d->merged) return DB_OK;
     if (d->recursive) return materialize_recursive(s, d);
     if (d->match) return db_match_materialize(s, d);
     if (d->reach) return db_reach_materialize(s, d);

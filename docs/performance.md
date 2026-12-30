@@ -1048,7 +1048,9 @@ SELECT balance FROM account FOR SYSTEM_TIME AS OF ? WHERE id = ?;
 ```
 
 A view, a subquery in FROM and `FOR SYSTEM_TIME` are derived tables:
-their rows are computed before the outer query reads them. When the
+their rows are computed before the outer query reads them (a view of
+plain columns of one table read alone is not: the query reads its table
+instead, see [views](sql.md#views)). When the
 outer WHERE has a conjunct `col = value` or `col IN (values)` with
 literals or parameters, the values go to each arm of the derived query
 that reads `col` unchanged from its table under the table's primary key

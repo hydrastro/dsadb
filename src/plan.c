@@ -1,6 +1,9 @@
 #include "internal.h"
 #include <stdio.h>
 
+/* The view a SELECT reads the base table of in its place (merge_view). */
+#define MERGED_VIEW(s) ((s)->rare && (s)->rare->merged_view)
+
 /* A period name: the start or end column (period_part 1 or 2) of the
  * period of a FROM item the qualifier allows. 0 when none has it. */
 static int find_period(db_stmt_t *s, db_expr_t *expr, int bind)
@@ -17,7 +20,7 @@ static int find_period(db_stmt_t *s, db_expr_t *expr, int bind)
     start = 0;
     for (source = 0; table; source++) {
         if (alias && (!expr->qualifier || !strcmp(expr->qualifier, alias)) && table->period_name &&
-            !strcmp(table->period_name, expr->name)) {
+            !strcmp(table->period_name, expr->name) && !(!source && MERGED_VIEW(s) && !expr->base)) {
             found++;
             column = expr->period_part == 1 ? table->period_start : table->period_end;
             if (bind) {
@@ -161,8 +164,13 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
             }
         }
         if (inside || (alias && (!expr->qualifier || strcmp(expr->qualifier, alias) == 0))) {
-            for (i = 0; i < ds_vec_size(&table->columns); i++) {
-                column = (db_column_t *)ds_vec_at(&table->columns, i);
+            const db_table_t *names;
+            size_t slot;
+            /* A merged view's names, each its base column (its condition's
+             * own columns, base-marked, are the base table's). */
+            names = !source && MERGED_VIEW(s) && !expr->base ? s->rare->merged_view : table;
+            for (i = 0; i < ds_vec_size(&names->columns); i++) {
+                column = (db_column_t *)ds_vec_at((ds_vec_t *)&names->columns, i);
                 if (inside && (i < first || i - first >= count)) continue;
                 if (strcmp(column->name, expr->name) != 0) continue;
                 if (expr->star_column && (size_t)expr->star_column != i + 1) continue;
@@ -171,8 +179,17 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
                     sprintf(message, "column reference \"%.60s\" is ambiguous", expr->name);
                     return db_fail_state(s->db, "42702", DB_TYPE, expr->offset, message);
                 }
+                slot = i;
+                if (names != table) {
+                    /* The user reads the view's column, the view's owner
+                     * the base column (the view's query records it). */
+                    if (!(s->binding_row && !s->binding_returning) && !s->db->internal_auth)
+                        db_require(s, s->rare->merged_key, column->name, PRIV_SELECT);
+                    slot = s->rare->merged_map[i];
+                    column = (db_column_t *)ds_vec_at(&table->columns, slot);
+                }
                 found = 1;
-                expr->index = start + i;
+                expr->index = start + slot;
                 expr->value.type = column->type;
                 expr->collation = column->type == DB_TEXT ? column->collation : 0;
                 expr->labels = column->type != DB_TEXT ? NULL : column->labels ? column->labels :
@@ -612,6 +629,7 @@ static void require_column(db_stmt_t *s, const db_expr_t *expr)
      * OPTION) reads nothing for the user; RETURNING does. */
     if ((s->binding_row && !s->binding_returning) || s->db->internal_auth || s->info || s->series) return;
     slot = expr->index;
+    if (MERGED_VIEW(s) && slot < s->left_width) return;    /* bind_column required the view's column. */
     table = s->table;
     derived = s->left_derived;
     start = 0;
@@ -1301,6 +1319,7 @@ static int whole_row(db_stmt_t *s, db_expr_t *expr)
         start = join->start;
     }
     if (!table) return 0;
+    if (!source && MERGED_VIEW(s)) table = (db_table_t *)s->rare->merged_view;
     tail = &expr->left;
     *tail = NULL;
     for (i = count = 0; i < ds_vec_size(&table->columns); i++) {
@@ -1309,7 +1328,9 @@ static int whole_row(db_stmt_t *s, db_expr_t *expr)
         /* Each column by its slot, bound already: names may repeat. */
         field = new_node(s, OP_COLUMN, expr);
         if (!field) return -1;
-        field->index = start + i;
+        field->index = !source && MERGED_VIEW(s) ? s->rare->merged_map[i] : start + i;
+        if (!source && MERGED_VIEW(s))
+            db_require(s, s->rare->merged_key, c->name, PRIV_SELECT);
         field->value.type = c->type;
         field->collation = c->type == DB_TEXT ? c->collation : 0;
         field->labels = c->type != DB_TEXT ? NULL : c->labels ? c->labels :
@@ -2294,7 +2315,8 @@ static db_status_t expand_star(db_stmt_t *s)
                 }
             } else if (!name || strcmp(s->alias, name) == 0) {
                 qualifier_found = 1;
-                status = append_columns(s, &out, s->table, s->alias, p->star_edits);
+                status = append_columns(s, &out, MERGED_VIEW(s) ? (db_table_t *)s->rare->merged_view : s->table,
+                                        s->alias, p->star_edits);
             } else if (s->left_derived && s->left_derived->transparent &&
                        transparent_item(s->left_derived, name, &first, &count) == 1) {
                 /* b.* of a parenthesized join: b's columns of its rows. */
@@ -4283,6 +4305,7 @@ static db_status_t describe_plan(db_stmt_t *s)
     if (s->pushdown) strcat(s->plan, PUSHED_PLAN);
     if (keyed) strcat(s->plan, KEYED_PLAN);
     for (source = s->sources; source; source = source->next) {
+        if (source->merged) continue;  /* Its base table's access is the plan's own. */
         strcat(s->plan, source->arm_label ? " | " : source->call_arguments ? " | ARGUMENTS" :
                         source->query->function_name ? " | CALL " :
                         source->match ? " | MATCH_RECOGNIZE " : source->query->delta ? " | DATA CHANGE " :
@@ -8146,6 +8169,92 @@ void db_series_settle(db_stmt_t *s)
 }
 
 
+/* Whether d is a view whose query reads a table, or a view of the same
+ * kind (merged into that query or not), and nothing else: no subquery,
+ * no row security's derived table. */
+static int plain_view_chain(const db_derived_t *d, size_t depth)
+{
+    const db_derived_t *x;
+    if (depth > 32 || !d->view_key || !d->query || d->query->kind != ST_SELECT) return 0;
+    for (x = d->query->sources; x; x = x->next)
+        if ((!x->merged && x != d->query->left_derived) || !plain_view_chain(x, depth + 1)) return 0;
+    return 1;
+}
+
+/* SELECT ... FROM v, v a view of plain columns of one table (or of such
+ * a view) and the query's only FROM item: the query reads the base table
+ * in v's place, as PostgreSQL pulls a simple view up into the query that
+ * reads it, so that the base table's keys and indexes serve it and no
+ * rows are made first. The view's names read its columns (bind_column,
+ * whole_row, expand_star), its condition joins the WHERE, and its query,
+ * never run, keeps the privileges it records for the view's owner; the
+ * user's are the view's. 1 merged, 0 not, -1 an error. */
+static int merge_view(db_stmt_t *s)
+{
+    db_derived_t *d;
+    db_table_t **found, *view, *base;
+    db_stmt_rare_t *rare;
+    db_expr_t *where;
+    db_column_t *column, *shown;
+    char *names[DB_MAX_COLUMNS], *key;
+    const char *view_key;
+    size_t i, j, count, *map;
+    db_status_t status;
+    d = s->left_derived;
+    if (s->kind != ST_SELECT || ds_vec_size(&s->joins) || s->left_refs || s->left_programs || s->lock_mode ||
+        s->info || s->series || s->has_named_joins || s->compound || s->db->ivm_shadows ||
+        db_rls_present(s->db) || !d->view_key || d->kind != SOURCE_TABLE || d->merged || d->recursive || d->match ||
+        d->reach || d->file || d->call || d->time_arm || d->system_time || d->changes || d->search ||
+        d->transparent || d->lazy || d->loop_column || d->arm_label || d->correlated || d->readers > 1 ||
+        !d->table || !plain_view_chain(d, 0))
+        return 0;
+    view_key = d->view_key;
+    found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &view_key);
+    if (!found || !(*found)->view_text) return 0;
+    view = *found;
+    count = ds_vec_size(&view->columns);
+    if (!count || count > DB_MAX_COLUMNS || count != ds_vec_size(&d->table->columns)) return 0;
+    if (!db_view_merge(s, view, &key, names, &where)) return s->db->error.code == DB_NOMEM ? -1 : 0;
+    if (db_foreign_present(s->db) && db_is_foreign_table(s->db, key)) return 0;
+    found = (db_table_t **)ds_rh_map_get(&s->db->catalog, (const char **)&key);
+    if (!found) return 0;
+    base = *found;
+    if (base->view_text || base->sequence || base->info || db_is_function(base) || db_is_trigger(base) ||
+        db_is_domain(base) || db_is_assertion(base) || db_is_schema(base) || db_is_module(base) ||
+        (base->temporary && s->db->defining) || db_transition_table(s->db, key))
+        return 0;
+    map = (size_t *)db_arena_alloc(s, count * sizeof(*map));
+    rare = map ? stmt_rare(s) : NULL;
+    if (!rare) return (void)db_alloc_error(s->db), -1;
+    for (i = 0; i < count; i++) {
+        shown = (db_column_t *)ds_vec_at(&d->table->columns, i);
+        column = NULL;
+        for (j = 0; j < ds_vec_size(&base->columns); j++) {
+            column = (db_column_t *)ds_vec_at(&base->columns, j);
+            if (!db_hidden_column(column) && !strcmp(column->name, names[i])) break;
+        }
+        /* A column of the view's own type (a domain's, a cast's) is not
+         * the base column's. */
+        if (!column || j == ds_vec_size(&base->columns) || column->type != shown->type) return 0;
+        map[i] = j;
+    }
+    status = bind_table(s, key, s->alias, INFO_NONE, &s->table, &s->left_width);
+    if (status != DB_OK) return -1;
+    rare->merged_view = view;
+    rare->merged_map = map;
+    rare->merged_key = view_key;
+    d->merged = 1;
+    d->ready = 1;
+    s->left_derived = NULL;
+    s->table_name = key;
+    if (where && s->where) {
+        s->where = and_node(s, where, s->where);
+        if (!s->where) return (void)db_alloc_error(s->db), -1;
+        s->nodes++;
+    } else if (where) s->where = where;
+    return 1;
+}
+
 db_status_t db_compile(db_stmt_t *s)
 {
     db_projection_t *p;
@@ -8254,8 +8363,13 @@ db_status_t db_compile(db_stmt_t *s)
                 s->left_width=2;
             }
         } else if (s->left_derived) {
-            s->table = s->left_derived->table;
-            s->left_width = ds_vec_size(&s->table->columns);
+            int merged;
+            merged = merge_view(s);
+            if (merged < 0) return s->db->error.code;
+            if (!merged) {
+                s->table = s->left_derived->table;
+                s->left_width = ds_vec_size(&s->table->columns);
+            }
         } else if (s->instead) {
             /* INSERT through INSTEAD OF triggers builds rows of the view. */
             s->table = s->view_table;
@@ -8276,7 +8390,7 @@ db_status_t db_compile(db_stmt_t *s)
     /* Reading a FROM item needs SELECT on some column of it. */
     if (s->kind == ST_SELECT && s->table) {
         const char *key;
-        key = source_key(s, s->left_derived ? NULL : s->table, s->left_derived);
+        key = MERGED_VIEW(s) ? s->rare->merged_key : source_key(s, s->left_derived ? NULL : s->table, s->left_derived);
         if (key && !s->info && !s->series) db_require(s, key, NULL, PRIV_SELECT);
     }
     /* FOR PORTION OF inserts what is left of the rows: DELETE checks them too. */

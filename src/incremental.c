@@ -648,6 +648,8 @@ static db_status_t read_plan(db_t *db, view_t *v, const shape_t *sh, db_stmt_t *
     int aggregates;
     db_status_t status;
     if (s->kind != ST_SELECT || !s->table) return refuse(db, "a query without tables");
+    /* A view read through its base table (plan.c, merge_view) is a view. */
+    if (s->rare && s->rare->merged_view) return refuse(db, "a FROM item other than a table or materialized view");
     if (s->uses_clock) return refuse(db, "functions whose values change from one run to the next");
     if (s->uses_sample) return refuse(db, "TABLESAMPLE");
     status = add_base(db, v, s->table, s->alias);

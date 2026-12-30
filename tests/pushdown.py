@@ -360,8 +360,9 @@ def randomized(seed):
         keyed(db, rng, 'keyed in transaction')
         db.execute("ROLLBACK")
         compare(db, rng, 'rolled back', 3)
+        # A view of one table is read through it: its key is the table's.
         plan = db.execute("EXPLAIN SELECT * FROM cheap d WHERE d.id = 3")[0][0]
-        check('KEY PUSHED' in plan, True, 'view plan')
+        check(plan, 'SEARCH USING INTEGER PRIMARY KEY', 'view plan')
         plan = db.execute("EXPLAIN SELECT * FROM grouped d WHERE d.grp = 3")[0][0]
         check('KEY PUSHED' in plan, False, 'grouped view not pushed')
 
