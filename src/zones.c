@@ -562,6 +562,52 @@ const db_zone_t *db_zone_find(db_t *db, const char *name, size_t size)
     return zone_find(db, name, size, 0);
 }
 
+/* Time zone abbreviations as PostgreSQL's default set reads them: each a
+ * fixed displacement in minutes east of UTC, daylight saving time's
+ * included (CEST is +02:00 all year). Where one names several zones,
+ * PostgreSQL's choice: CST is America's central, IST Israel's, BST
+ * British summer time. Sorted, for the search. */
+static const struct { const char *name; int minutes; } abbreviations[] = {
+    {"ACDT", 630}, {"ACST", 570}, {"ADT", -180}, {"AEDT", 660}, {"AEST", 600}, {"AKDT", -480}, {"AKST", -540},
+    {"AMT", -240}, {"ART", -180}, {"AST", -240}, {"AWST", 480}, {"BOT", -240}, {"BRT", -180}, {"BST", 60},
+    {"CCT", 480}, {"CDT", -300}, {"CEST", 120}, {"CET", 60}, {"CETDST", 120}, {"COT", -300}, {"CST", -360},
+    {"EAT", 180}, {"EDT", -240}, {"EEST", 180}, {"EET", 120}, {"EETDST", 180}, {"EST", -300}, {"GMT", 0},
+    {"HKT", 480}, {"HST", -600}, {"ICT", 420}, {"IDT", 180}, {"IST", 120}, {"JST", 540}, {"KST", 540},
+    {"MDT", -360}, {"MEST", 120}, {"MESZ", 120}, {"MET", 60}, {"MEZ", 60}, {"MSD", 240}, {"MSK", 180},
+    {"MST", -420}, {"MYT", 480}, {"NDT", -150}, {"NPT", 345}, {"NST", -210}, {"NZDT", 780}, {"NZST", 720},
+    {"PDT", -420}, {"PET", -300}, {"PHT", 480}, {"PKT", 300}, {"PST", -480}, {"PYT", -180}, {"SAST", 120},
+    {"SGT", 480}, {"UT", 0}, {"UTC", 0}, {"UYT", -180}, {"VET", -240}, {"WAT", 60}, {"WET", 0}, {"Z", 0},
+    {"ZULU", 0}
+};
+
+int db_abbreviation_minutes(const char *text, size_t size, int *minutes)
+{
+    char word[8];
+    size_t i, lo, hi;
+    if (!size || size >= sizeof(word)) return 0;
+    for (i = 0; i < size; i++) {
+        char c;
+        c = text[i];
+        word[i] = c >= 'a' && c <= 'z' ? (char)(c - 'a' + 'A') : c;
+    }
+    word[size] = '\0';
+    lo = 0;
+    hi = sizeof(abbreviations) / sizeof(abbreviations[0]);
+    while (lo < hi) {
+        size_t mid;
+        int c;
+        mid = lo + (hi - lo) / 2;
+        c = strcmp(abbreviations[mid].name, word);
+        if (!c) {
+            *minutes = abbreviations[mid].minutes;
+            return 1;
+        }
+        if (c < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return 0;
+}
+
 /* A zone's name read as PostgreSQL reads one: a POSIX TZ string's
  * abbreviation may be short or empty, so '-05:30' is five and a half
  * hours east of Greenwich. */

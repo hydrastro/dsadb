@@ -3316,6 +3316,25 @@ def zone_fields(dsadb):
         case(db, "SELECT " + sql, want)
     case(db, "SET TIME ZONE INTERVAL '+01:00' HOUR TO MINUTE", [])
     text("extract(julian FROM TIMESTAMPTZ '2020-01-01 12:00:00+00')", "2458850.54166666666666666667")
+    # Abbreviations: fixed displacements before zones' names (CET is
+    # +01:00 in July too); make_timestamptz's digits are ISO's.
+    case(db, "SET TIME ZONE 'UTC'", [])
+    july = "TIMESTAMPTZ '2020-07-01 12:00:00+00'"
+    for sql, want in (
+            (july + " AT TIME ZONE 'CET'", "2020-07-01 13:00:00"),
+            (july + " AT TIME ZONE 'pst'", "2020-07-01 04:00:00"),
+            ("TIMESTAMP '2020-07-01 12:00:00' AT TIME ZONE 'PDT'", "2020-07-01 19:00:00+00"),
+            ("timezone('JST', " + july + ")", "2020-07-01 21:00:00"),
+            ("make_timestamptz(2020, 7, 1, 12, 0, 0, 'PST')", "2020-07-01 20:00:00+00"),
+            ("make_timestamptz(2020, 7, 1, 12, 0, 0, 'cet')", "2020-07-01 11:00:00+00"),
+            ("make_timestamptz(2020, 7, 1, 12, 0, 0, '+03')", "2020-07-01 09:00:00+00"),
+            ("make_timestamptz(2020, 7, 1, 12, 0, 0, 'UTC+3')", "2020-07-01 15:00:00+00"),
+            ("date_trunc('day', TIMESTAMPTZ '2020-07-01 03:00:00+00', 'PST')", "2020-06-30 08:00:00+00"),
+            ("TIMESTAMPTZ '2020-07-01 12:00:00 CEST'", "2020-07-01 10:00:00+00"),
+            ("TIMESTAMPTZ '2020-01-01 12:00:00 PDT'", "2020-01-01 19:00:00+00"),
+            ("TIMESTAMPTZ '2020-07-01 12:00:00 zulu'", "2020-07-01 12:00:00+00"),
+            ("CAST('2020-07-01 12:00:00 PST' AS TIMESTAMP)", "2020-07-01 12:00:00")):
+        text(sql, want)
     # Named zones' abbreviations, where the tz database is installed.
     if run(db, "SET TIME ZONE 'Europe/Rome'") != []:
         db.close()

@@ -4508,13 +4508,19 @@ prepares statements again. Time literals may omit seconds
 
 `postgresql` also reads zone texts as PostgreSQL does. In `AT TIME
 ZONE`, `timezone(z, value)` and `date_trunc(unit, value, z)` (always
-PostgreSQL's), z is UTC, GMT or Z in any case, a zone's name, or a POSIX
-TZ string, whose hours are west of Greenwich and whose abbreviation may
-be empty: `'+03'` is three hours behind UTC, `'-05:30'` five and a half
-ahead, `'UTC+3'` three behind. `SET TIME ZONE` takes a plain number as
-hours east (`'+3'`, `'-7'`, `'5.5'`), shown as PostgreSQL shows the
-fixed zone it makes (`<+03>-03`), and any other text as a zone's name or
-POSIX TZ string (`'+03:30'` three and a half hours west). `standard`
-reads `'+03:30'` and its kin as ISO's, east, everywhere. Displacements
-are kept to the minute, so a local mean time of seconds (Rome's +00:49:56
-before 1893) shows as +00:49 where PostgreSQL keeps the seconds.
+PostgreSQL's), z is UTC, GMT or Z in any case, an abbreviation, a zone's
+name, or a POSIX TZ string, whose hours are west of Greenwich and whose
+abbreviation may be empty: `'+03'` is three hours behind UTC, `'-05:30'`
+five and a half ahead, `'UTC+3'` three behind. Abbreviations are
+PostgreSQL's default set's (PST, PDT, EST, CET, CEST, JST, AEST and some
+sixty more), each a fixed displacement, so `'CET'` is +01:00 in July
+too; they come before zones' names in literals (`'2024-07-01 12:00
+PDT'`) and make_timestamptz's zone as well, and after them under
+`standard`, where `'CET'` follows the zone's daylight saving time. `SET
+TIME ZONE` takes a plain number as hours east (`'+3'`, `'-7'`, `'5.5'`),
+shown as PostgreSQL shows the fixed zone it makes (`<+03>-03`), and any
+other text as a zone's name or POSIX TZ string (`'+03:30'` three and a
+half hours west). `standard` reads `'+03:30'` and its kin as ISO's,
+east, everywhere. Displacements are kept to the minute, so a local mean
+time of seconds (Rome's +00:49:56 before 1893) shows as +00:49 where
+PostgreSQL keeps the seconds.

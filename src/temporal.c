@@ -365,12 +365,25 @@ int db_pg_zone(db_t *db, const char *text, size_t size, int *minutes, const db_z
     *named = NULL;
     *minutes = 0;
     if (same_word(text, size, "UTC") || same_word(text, size, "GMT") || same_word(text, size, "Z")) return 1;
+    if (db_abbreviation_minutes(text, size, minutes)) return 1;
     if ((size == 3 || (size == 6 && text[3] == ':')) && parse_zone(text, size, &zone)) {
         *minutes = -zone;
         return 1;
     }
     *named = db_zone_find_lenient(db, text, size);
     return *named != NULL;
+}
+
+/* A zone's name (a literal's, make_timestamptz's): under at_time_zone =
+ * postgresql an abbreviation first (CET is +01:00 all year), then a
+ * zone's or POSIX TZ string's; else those, then an abbreviation. 1 when
+ * it is one: a displacement (*named NULL) or a named zone. */
+int db_zone_name_text(db_t *db, const char *text, size_t size, int *minutes, const db_zone_t **named)
+{
+    *named = NULL;
+    if (db->settings[DB_SETTING_AT_TIME_ZONE] && db_abbreviation_minutes(text, size, minutes)) return 1;
+    if ((*named = db_zone_find(db, text, size)) != NULL) return 1;
+    return db_abbreviation_minutes(text, size, minutes);
 }
 
 /* SET TIME ZONE's text as PostgreSQL reads a plain number: hours east of
@@ -556,11 +569,11 @@ db_status_t db_parse_temporal(db_t *db, const char *str, size_t size,
         at = zone_name_start(str, size, type == DB_TIMESTAMP_TZ);
         if (at < size) {
             if (db_zone_text(str + at, size - at, &zone)) given = 1;
-            else if (!(named = db_zone_find(db, str + at, size - at))) {
+            else if (!db_zone_name_text(db, str + at, size - at, &zone, &named)) {
                 char message[160];
                 sprintf(message, "time zone \"%.*s\" not recognized", (int)(size - at < 100 ? size - at : 100), str + at);
                 return db_fail_state(db, "22023", DB_RANGE, offset, message);
-            }
+            } else given = named == NULL;
         } else {
             at = zone_start(str, size, type == DB_TIMESTAMP_TZ);
             if (at < size) {
@@ -582,7 +595,8 @@ db_status_t db_parse_temporal(db_t *db, const char *str, size_t size,
         int zone;
         at = zone_name_start(str, size, type == DB_TIMESTAMP);
         if (at < size) {
-            if (!db_zone_text(str + at, size - at, &zone) && !db_zone_find(db, str + at, size - at)) {
+            const db_zone_t *any;
+            if (!db_zone_text(str + at, size - at, &zone) && !db_zone_name_text(db, str + at, size - at, &zone, &any)) {
                 /* An area/location name not known; another word is text
                  * that is no datetime. */
                 if (memchr(str + at, '/', size - at)) {
@@ -1291,7 +1305,7 @@ static db_status_t at_zone(db_t *db, const db_instruction_t *ins, const db_value
         text = args[1].u.basic.text.data;
         size = args[1].u.basic.text.size;
         if (ins->value.u.basic.integer ? !db_pg_zone(db, text, size, &zone, &named) :
-            !db_zone_text(text, size, &zone) && !(named = db_zone_find(db, text, size))) {
+            !db_zone_text(text, size, &zone) && !db_zone_name_text(db, text, size, &zone, &named)) {
             char message[160];
             sprintf(message, "time zone \"%.*s\" not recognized", (int)(size < 100 ? size : 100), text);
             return db_fail_state(db, "22023", DB_RANGE, ins->offset, message);
@@ -1551,7 +1565,7 @@ static db_status_t make_timestamp(db_t *db, const db_instruction_t *ins, const d
         size_t size;
         text = args[6].u.basic.text.data;
         size = args[6].u.basic.text.size;
-        if (!db_zone_text(text, size, &zone) && !(named = db_zone_find(db, text, size))) {
+        if (!db_zone_text(text, size, &zone) && !db_zone_name_text(db, text, size, &zone, &named)) {
             char message[160];
             sprintf(message, "time zone \"%.*s\" not recognized", (int)(size < 100 ? size : 100), text);
             return db_fail_state(db, "22023", DB_RANGE, ins->offset, message);

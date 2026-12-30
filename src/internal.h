@@ -6070,6 +6070,8 @@ void db_archive_keys_changed(db_t *db);
 typedef struct db_zone db_zone_t;
 const db_zone_t *db_zone_find(db_t *db, const char *name, size_t size);
 const db_zone_t *db_zone_find_lenient(db_t *db, const char *name, size_t size);
+int db_abbreviation_minutes(const char *text, size_t size, int *minutes);
+int db_zone_name_text(db_t *db, const char *text, size_t size, int *minutes, const db_zone_t **named);
 const char *db_zone_name(const db_zone_t *z);
 const char *db_zone_abbreviation(const db_zone_t *z, double utc);
 int db_pg_zone(db_t *db, const char *text, size_t size, int *minutes, const db_zone_t **named);
