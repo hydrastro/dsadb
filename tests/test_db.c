@@ -4407,7 +4407,7 @@ static void test_returning_and_checks(void)
     expect_error(db, "SELECT 1 FROM bad", DB_NOT_FOUND);
     execute(db, "CREATE TABLE ok(a INT CHECK (a > 0), CHECK (a < 10), CONSTRAINT ok_check1 CHECK (a <> 5))");
     CHECK(row_count(db, "SELECT constraint_name FROM information_schema.check_constraints "
-                        "WHERE constraint_name IN ('ok_a_check', 'ok_check', 'ok_check1')") == 3);
+                        "WHERE constraint_name IN ('ok_a_check', 'ok_a_check1', 'ok_check1')") == 3);
     expect_error(db, "INSERT INTO ok VALUES (5)", DB_CONSTRAINT);
     expect_error(db, "UPDATE ok SET a = 1 RETURNING SUM(a)", DB_TYPE);
     expect_error(db, "DELETE FROM ok RETURNING RANK() OVER (ORDER BY a)", DB_TYPE);

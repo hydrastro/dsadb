@@ -6456,6 +6456,22 @@ static int check_name_taken(db_stmt_t *s, const char *name, size_t count)
     return 0;
 }
 
+/* The one column a CHECK's program reads, which PostgreSQL's name of it
+ * takes (table_column_check); NULL when it reads none or several. */
+static const char *check_column(const db_program_t *program, const ds_vec_t *columns)
+{
+    const db_instruction_t *ins;
+    size_t i, found;
+    found = DB_NONE;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&program->code); i++) {
+        ins = (const db_instruction_t *)ds_vec_at((ds_vec_t *)&program->code, i);
+        if (ins->op != OP_COLUMN || ins->index >= ds_vec_size((ds_vec_t *)columns)) continue;
+        if (found != DB_NONE && found != ins->index) return NULL;
+        found = ins->index;
+    }
+    return found == DB_NONE ? NULL : ((const db_column_t *)ds_vec_at((ds_vec_t *)columns, found))->name;
+}
+
 /* PostgreSQL style: table_column_check or table_check, then a counter. */
 static db_status_t name_check(db_stmt_t *s, size_t index)
 {
@@ -6526,6 +6542,8 @@ static db_status_t create_checks(db_stmt_t *s)
         s->check_subqueries = def->subquery;
         if (def->subquery) s->db->has_assertions = 1;
         status = check_program(s, def->expr, &program);
+        /* Named by the one column it reads, wherever it was written. */
+        if (status == DB_OK) def->column = check_column(program, &s->columns);
     }
     for (i = 0; status == DB_OK && i < ds_vec_size(&s->generated_defs); i++) {
         gen = (db_generated_def_t *)ds_vec_at(&s->generated_defs, i);
@@ -6764,9 +6782,19 @@ static db_status_t create_uniques(db_stmt_t *s)
     db_unique_def_t *u;
     db_column_t *column;
     char base[64], name[64], *parts[DB_MAX_COLUMNS];
-    size_t i, j, k, n, parts_count;
+    size_t i, j, k, n, parts_count, primaries;
     unsigned long suffix;
     db_status_t status;
+    /* One primary key, however written (LIKE ... INCLUDING INDEXES too). */
+    for (k = primaries = 0; k < ds_vec_size(&s->columns); k++)
+        primaries += ((db_column_t *)ds_vec_at(&s->columns, k))->primary != 0;
+    for (i = 0; i < ds_vec_size(&s->unique_defs); i++)
+        primaries += ((db_unique_def_t *)ds_vec_at(&s->unique_defs, i))->primary != 0;
+    if (primaries > 1) {
+        char message[128];
+        sprintf(message, "multiple primary keys for table \"%.63s\" are not allowed", db_bare_name(s->table_name));
+        return db_fail_state(s->db, "42P16", DB_CONSTRAINT, 0, message);
+    }
     for (i = 0; i < ds_vec_size(&s->unique_defs); i++) {
         u = (db_unique_def_t *)ds_vec_at(&s->unique_defs, i);
         for (j = 0; j < u->count; j++) {
@@ -6792,7 +6820,8 @@ static db_status_t create_uniques(db_stmt_t *s)
              * share one name space, so a taken name gets a number. */
             if (u->name && !index_name_taken(s, u->name) && !constraint_name_taken(s, u->name, i)) continue;
             if (u->name) sprintf(base, "%.28s_%.28s", db_bare_name(s->table_name), u->name);
-            else default_constraint_name(base, s->table_name, u->columns, u->count, u->index_kind == 1 ? "idx" : "key");
+            else default_constraint_name(base, s->table_name, u->columns, u->count,
+                                         u->index_kind == 1 || u->cloned ? "idx" : "key");
             n = strlen(base);
             strcpy(name, base);
             for (suffix = 2; index_name_taken(s, name) || constraint_name_taken(s, name, ds_vec_size(&s->unique_defs));
@@ -7042,11 +7071,17 @@ static db_status_t compile_constraint(db_stmt_t *s)
         s->check_subqueries = check->subquery;
         if (check->subquery) s->db->has_assertions = 1;
         status = check_program(s, check->expr, &program);
+        if (status == DB_OK) check->column = check_column(program, &t->columns);
         for (i = mark; i < ds_vec_size(&s->programs); i++)
             ds_vec_destroy(&(*(db_program_t **)ds_vec_at(&s->programs, i))->code);
         ds_vec_resize(&s->programs, mark, NULL);
         if (status != DB_OK) return status;
-        return alter_constraint_name(s, &check->name, NULL, 0, "check", check->offset);
+        {
+            char *only;
+            only = (char *)check->column;
+            return alter_constraint_name(s, &check->name, only ? &only : NULL, only ? 1 : 0, "check",
+                                         check->offset);
+        }
     }
     if (ds_vec_size(&s->unique_defs)) {
         u = (db_unique_def_t *)ds_vec_at(&s->unique_defs, 0);

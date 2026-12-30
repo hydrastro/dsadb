@@ -12428,10 +12428,123 @@ static void identity_column(parser_t *p, db_column_t *column)
     identity_generator(p, column, always);
 }
 
+/* PostgreSQL's 42P16 for a second PRIMARY KEY. */
+static void multiple_primary_keys(parser_t *p)
+{
+    char message[120];
+    if (p->status != DB_OK) return;
+    sprintf(message, "multiple primary keys for table \"%.63s\" are not allowed",
+            p->stmt->table_name ? db_bare_name(p->stmt->table_name) : "");
+    p->status = db_fail_state(p->stmt->db, "42P16", DB_CONSTRAINT, p->start, message);
+}
+
+/* A copy of a source table's column names into the statement: count
+ * positions from columns; 0 when one is a hidden column (an expression
+ * or a condition of the source's key, not copied). */
+static int like_names(parser_t *p, const db_table_t *t, const size_t *columns, size_t count, char **out)
+{
+    const db_column_t *c;
+    size_t i;
+    for (i = 0; i < count; i++) {
+        c = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, columns[i]);
+        if (db_hidden_column(c)) return 0;
+        out[i] = db_arena_copy(p->stmt, c->name, strlen(c->name));
+        if (!out[i]) { p->status = db_alloc_error(p->stmt->db); return 0; }
+    }
+    return 1;
+}
+
+static void like_key(parser_t *p, db_unique_def_t *def)
+{
+    if (ds_vec_size(&p->stmt->unique_defs) == DB_MAX_UNIQUES) {
+        parse_fail(p, DB_LIMIT, "too many UNIQUE constraints"); return;
+    }
+    if (ds_vec_push(&p->stmt->unique_defs, def) != DS_OK) p->status = db_alloc_error(p->stmt->db);
+}
+
+/* INCLUDING INDEXES: the source's primary key, UNIQUE and EXCLUDE
+ * constraints and indexes on its columns, under the names PostgreSQL
+ * gives copies (the new table's: b_pkey, b_x_key, b_x_y_idx). Indexes on
+ * expressions or with a condition, and WITHOUT OVERLAPS keys, whose
+ * period LIKE does not copy, are left out. */
+static void like_indexes(parser_t *p, const db_table_t *t)
+{
+    db_unique_def_t def;
+    const db_unique_t *u;
+    const db_index_t *ix;
+    size_t i;
+    if (t->primary != DB_NONE) {
+        memset(&def, 0, sizeof(def));
+        def.offset = p->start;
+        def.primary = 1;
+        def.count = 1;
+        if (like_names(p, t, &t->primary, 1, def.columns)) like_key(p, &def);
+    }
+    for (i = 0; p->status == DB_OK && i < ds_vec_size((ds_vec_t *)&t->uniques); i++) {
+        u = *(const db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        if (u->overlaps && !u->exclusion) continue;
+        memset(&def, 0, sizeof(def));
+        def.offset = p->start;
+        def.count = u->count;
+        def.include_count = u->include_count;
+        def.primary = u->primary;
+        def.nulls_not_distinct = u->nulls_not_distinct;
+        def.deferrable = u->deferrable;
+        def.initially_deferred = u->initially_deferred;
+        def.index_kind = u->index ? 2 : 0;
+        def.cloned = 1;
+        if (u->exclusion) {
+            memcpy(def.exclude, u->exclude, u->count);
+            def.exclusion = u->exclusion;
+        }
+        if (like_names(p, t, u->columns, u->count, def.columns) &&
+            like_names(p, t, u->include, u->include_count, def.include))
+            like_key(p, &def);
+    }
+    for (i = 0; p->status == DB_OK && i < ds_vec_size((ds_vec_t *)&t->indexes); i++) {
+        ix = *(const db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i);
+        memset(&def, 0, sizeof(def));
+        def.offset = p->start;
+        def.count = ix->count;
+        def.index_kind = 1;
+        def.method = ix->options.method;
+        def.cloned = 1;
+        def.options = ix->options;
+        if (like_names(p, t, ix->columns, ix->count, def.columns)) like_key(p, &def);
+    }
+}
+
+/* INCLUDING IDENTITY: the source's identity column, its generator a new
+ * one with the source's options (PostgreSQL's copy). */
+static void like_identity(parser_t *p, const db_table_t *t, size_t column)
+{
+    db_sequence_def_t *def;
+    const db_sequence_t *g;
+    if (p->stmt->sequence_def) { parse_fail(p, DB_CONSTRAINT, "a table has at most one identity column"); return; }
+    def = new_sequence_def(p);
+    if (!def) return;
+    memset(def, 0, sizeof(*def));
+    g = t->identity;
+    def->has_type = def->has_start = def->has_increment = def->has_min = def->has_max = def->has_cycle = 1;
+    def->type = g->type;
+    def->smallint = g->smallint;
+    def->start = g->start;
+    def->increment = g->increment;
+    def->minimum = g->minimum;
+    def->maximum = g->maximum;
+    def->cycle = g->cycle;
+    p->stmt->sequence_def = def;
+    p->stmt->identity_always = t->identity_always;
+    p->stmt->identity_column = column;
+}
+
 /* LIKE source [{INCLUDING | EXCLUDING} {DEFAULTS | CONSTRAINTS | GENERATED
- * | ALL}] ... (T171, T173): the source's columns with their types, domains
- * and NOT NULL, and optionally its own defaults, CHECK constraints and
- * generation expressions. Read now, as the statement is prepared. */
+ * | IDENTITY | INDEXES | COMMENTS | STATISTICS | STORAGE | COMPRESSION |
+ * ALL}] ... (T171, T173): the source's columns with their types, domains
+ * and NOT NULL, and optionally its own defaults, CHECK constraints,
+ * generation expressions, identity, keys and indexes (like_indexes) and
+ * column comments (comment.c); statistics, storage and compression mean
+ * nothing here. Read now, as the statement is prepared. */
 static void like_clause(parser_t *p)
 {
     db_table_t **found;
@@ -12440,8 +12553,8 @@ static void like_clause(parser_t *p)
     db_generated_def_t gen;
     const char *key;
     char *name;
-    size_t i, first;
-    int defaults, constraints, generated, including;
+    size_t i, at[DB_MAX_COLUMNS];
+    int defaults, constraints, generated, identity, indexes, comments, including;
     name = relation_name(p, NULL);
     if (p->status != DB_OK) return;
     key = name;
@@ -12450,20 +12563,29 @@ static void like_clause(parser_t *p)
         db_is_domain(*found) || db_is_assertion(*found)) {
         parse_fail(p, DB_NOT_FOUND, "LIKE needs a table or view"); return;
     }
-    defaults = constraints = generated = 0;
+    defaults = constraints = generated = identity = indexes = comments = 0;
     while (keyword(p, "including") || keyword(p, "excluding")) {
         including = keyword(p, "including");
         advance(p);
         if (take_keyword(p, "defaults")) defaults = including;
         else if (take_keyword(p, "constraints")) constraints = including;
         else if (take_keyword(p, "generated")) generated = including;
-        else if (take_keyword(p, "all")) defaults = constraints = generated = including;
-        else { parse_fail(p, DB_SYNTAX, "expected DEFAULTS, CONSTRAINTS, GENERATED or ALL"); return; }
+        else if (take_keyword(p, "identity")) identity = including;
+        else if (take_keyword(p, "indexes")) indexes = including;
+        else if (take_keyword(p, "comments")) comments = including;
+        else if (take_keyword(p, "statistics") || take_keyword(p, "storage") || take_keyword(p, "compression")) {}
+        else if (take_keyword(p, "all")) defaults = constraints = generated = identity = indexes = comments = including;
+        else {
+            parse_fail(p, DB_SYNTAX, "expected DEFAULTS, CONSTRAINTS, GENERATED, IDENTITY, INDEXES, COMMENTS, "
+                       "STATISTICS, STORAGE, COMPRESSION or ALL");
+            return;
+        }
     }
-    first = ds_vec_size(&p->stmt->columns);
     for (i = 0; p->status == DB_OK && i < ds_vec_size(&(*found)->columns); i++) {
         from = (db_column_t *)ds_vec_at(&(*found)->columns, i);
+        at[i] = DB_NONE;
         if (db_hidden_column(from)) continue;
+        at[i] = ds_vec_size(&p->stmt->columns);
         column = *from;
         column.primary = 0;
         column.name = db_arena_copy(p->stmt, from->name, strlen(from->name));
@@ -12479,6 +12601,8 @@ static void like_clause(parser_t *p)
         }
         add_column(p, &column);
     }
+    if (p->status == DB_OK && identity && (*found)->identity && at[(*found)->identity_column] != DB_NONE)
+        like_identity(p, *found, at[(*found)->identity_column]);
     for (i = 0; constraints && p->status == DB_OK && i < ds_vec_size(&(*found)->checks); i++) {
         db_check_t *source;
         source = (db_check_t *)ds_vec_at(&(*found)->checks, i);
@@ -12496,10 +12620,12 @@ static void like_clause(parser_t *p)
     for (i = 0; generated && p->status == DB_OK && i < ds_vec_size(&(*found)->generated); i++) {
         db_generated_t *source;
         source = (db_generated_t *)ds_vec_at(&(*found)->generated, i);
-        /* System versioning is not copied: the columns become plain. */
+        /* System versioning is not copied: the columns become plain; nor
+         * are the hidden columns of the source's expression indexes. */
         if (!strcmp(source->text, "ROW START") || !strcmp(source->text, "ROW END")) continue;
+        if (source->column >= ds_vec_size(&(*found)->columns) || at[source->column] == DB_NONE) continue;
         memset(&gen, 0, sizeof(gen));
-        gen.column = first + source->column;
+        gen.column = at[source->column];
         gen.offset = p->start;
         gen.text = db_arena_copy(p->stmt, source->text, strlen(source->text));
         if (!gen.text) { p->status = db_alloc_error(p->stmt->db); return; }
@@ -12507,6 +12633,8 @@ static void like_clause(parser_t *p)
         if (p->status == DB_OK && ds_vec_push(&p->stmt->generated_defs, &gen) != DS_OK)
             p->status = db_alloc_error(p->stmt->db);
     }
+    if (p->status == DB_OK && indexes) like_indexes(p, *found);
+    if (p->status == DB_OK && comments) db_like_comments(p->stmt, (*found)->name);
 }
 
 /* WITH SYSTEM VERSIONING needs PERIOD FOR SYSTEM_TIME over a ROW START
@@ -13234,7 +13362,7 @@ static void create_table(parser_t *p)
             if (take_keyword(&look, "key")) {
                 primary_offset = p->start;
                 *p = look;
-                if (primary) { parse_fail(p, DB_CONSTRAINT, "multiple primary keys"); return; }
+                if (primary) { multiple_primary_keys(p); return; }
                 primary = 1;
                 primary_constraint = constraint;
                 primary_count = name_list(p, primary_columns, "PRIMARY KEY", &primary_overlaps);
@@ -13388,7 +13516,7 @@ static void create_table(parser_t *p)
                 offset = p->start;
                 advance(p);
                 expect_keyword(p, "key");
-                if (primary) parse_fail(p, DB_CONSTRAINT, "multiple primary keys");
+                if (primary) multiple_primary_keys(p);
                 primary = column.not_null = 1;
                 deferrable = deferred = 0;
                 deferral_clause(p, &deferrable, &deferred);

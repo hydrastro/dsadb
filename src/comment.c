@@ -132,12 +132,37 @@ db_status_t db_comment(db_stmt_t *s)
     return status;
 }
 
+/* LIKE source INCLUDING COMMENTS: the source's column comments go to the
+ * table the statement makes (db_comment_follow). */
+void db_like_comments(db_stmt_t *s, const char *source)
+{
+    if (!s->rare) s->rare = (db_stmt_rare_t *)db_arena_alloc(s, sizeof(db_stmt_rare_t));
+    if (!s->rare || s->rare->like_comment_count == 4) return;
+    s->rare->like_comments[s->rare->like_comment_count] = db_arena_copy(s, source, strlen(source));
+    if (s->rare->like_comments[s->rare->like_comment_count]) s->rare->like_comment_count++;
+}
+
+/* Whether the statement makes its table with LIKE's comments to copy: not
+ * when IF NOT EXISTS finds the table there. */
+static int like_comments_due(db_stmt_t *s)
+{
+    const char *key;
+    if (s->kind != ST_CREATE || !s->rare || !s->rare->like_comment_count || !s->table_name) return 0;
+    if (s->db->internal_auth || !present(s->db)) return 0;
+    key = s->table_name;
+    return !ds_rh_map_contains(&s->db->catalog, &key);
+}
+
 int db_comment_need(db_stmt_t *s)
 {
     s->follow_storage = db_storage_need(s);
     s->follow_layout = db_key_layout_need(s) | (db_write_times_need(s) << 1) | (db_replica_identity_need(s) << 2);
     s->follow_ledger = db_ledger_need(s);
     if (s->follow_storage || s->follow_layout || s->follow_ledger || db_history_index_need(s)) return 1;
+    if (s->rare && s->rare->like_comment_count) {
+        s->rare->like_comment_count = like_comments_due(s) ? s->rare->like_comment_count : 0;
+        if (s->rare->like_comment_count) return 1;
+    }
     /* The kind first: a row's change looks nothing up. */
     switch (s->kind) {
     case ST_DROP: case ST_RENAME_TABLE: case ST_RENAME_COLUMN: case ST_DROP_COLUMN: case ST_DROP_INDEX:
@@ -226,6 +251,21 @@ db_status_t db_comment_follow(db_stmt_t *s)
     if (!present(db) || db->internal_auth) return DB_OK;
     memset(&b, 0, sizeof(b));
     b.db = db;
+    if (s->rare && s->rare->like_comment_count && s->table_name) {
+        size_t i;
+        status = DB_OK;
+        for (i = 0; status == DB_OK && i < s->rare->like_comment_count; i++) {
+            b.size = 0;
+            db_sql_put(&b, "INSERT INTO " HIDDEN_COMMENTS " SELECT kind, ");
+            db_sql_quoted(&b, s->table_name, '\'');
+            db_sql_put(&b, ", col, comment FROM " HIDDEN_COMMENTS " WHERE kind = 'OBJECT' AND col <> '' AND object = ");
+            db_sql_quoted(&b, s->rare->like_comments[i], '\'');
+            db_sql_put(&b, " ON CONFLICT DO NOTHING");
+            status = db_sql_run_text(db, &b, 1, NULL, NULL);
+        }
+        db_free(db, b.data);
+        return status;
+    }
     switch (s->kind) {
     case ST_DROP:
         if (!s->table_name) return DB_OK;

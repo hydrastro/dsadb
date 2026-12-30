@@ -3285,7 +3285,8 @@ static db_status_t journal_create(db_stmt_t *s, db_change_t *change, int journal
             /* A MySQL INDEX or KEY: a secondary index. */
             db_index_t *ix;
             db_index_options_t options;
-            db_index_default_options(s->db, u->method, &options);
+            if (u->cloned) options = u->options;
+            else db_index_default_options(s->db, u->method, &options);
             status = ds_vec_reserve(&change->table->indexes, ds_vec_size(&change->table->indexes) + 1) == DS_OK ?
                      db_index_new(s->db, change->table, u->name, u->index, u->count, &options, &ix) :
                      db_alloc_error(s->db);

@@ -2065,6 +2065,10 @@ typedef struct db_unique_def {
     char *include[DB_MAX_COLUMNS];
     size_t include_index[DB_MAX_COLUMNS];
     size_t include_count;
+    /* LIKE ... INCLUDING INDEXES: a copy of the source's index, named as
+     * PostgreSQL names copies (an index's _idx), with its structures. */
+    int cloned;
+    db_index_options_t options;
 } db_unique_def_t;
 
 /* MERGE runs one query, `source LEFT JOIN target ON condition`, whose
@@ -2951,6 +2955,10 @@ typedef struct db_stmt_rare {
      * column; NULL for a column without one. */
     struct db_expr **default_trees;
     struct db_program **default_programs;
+    /* CREATE TABLE's LIKE ... INCLUDING COMMENTS: the sources' catalog
+     * keys, whose column comments the new table takes (comment.c). */
+    char *like_comments[4];
+    size_t like_comment_count;
 } db_stmt_rare_t;
 
 #define DB_PERIOD_INDEX(s) ((s)->rare ? (s)->rare->period_index : (db_index_t *)NULL)
@@ -3720,6 +3728,7 @@ db_status_t db_collation_statement(db_stmt_t *s);
 size_t db_collation_count(db_t *db);
 int db_collation_entry(db_t *db, size_t i, const char **name, size_t *size, int *collation);
 int db_comment_need(db_stmt_t *s);
+void db_like_comments(db_stmt_t *s, const char *source);
 db_status_t db_comment_follow(db_stmt_t *s);
 db_status_t db_comment_forget_schema(db_t *db, const char *schema_key);
 db_status_t db_comment_each(db_t *db, db_comment_row_t row, void *user);

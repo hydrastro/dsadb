@@ -3647,6 +3647,75 @@ def exclusion_constraints(dsadb, cli, work):
     db.close()
 
 
+def like_copies(dsadb):
+    """CREATE TABLE (LIKE source INCLUDING ...): INDEXES copies the primary
+    key, UNIQUE and EXCLUDE constraints and plain indexes under the names
+    PostgreSQL 17 gives copies, IDENTITY the identity with its options,
+    COMMENTS the column comments, ALL all of them; a copied key holds in
+    the copy, a second primary key is 42P16, and CHECKs are named by the
+    one column they read, as PostgreSQL names them."""
+    def state(db, sql, code, text=None):
+        try:
+            db.execute(sql)
+            raise AssertionError(sql)
+        except dsadb.Error as e:
+            check(e.sqlstate, code, (sql, str(e)))
+            if text:
+                check(text in str(e), True, (sql, str(e)))
+    db = dsadb.connect()
+    q = db.execute
+    q("CREATE TABLE a (id integer PRIMARY KEY, x integer, y text, z int4range, g integer GENERATED ALWAYS AS "
+      "(x * 2) STORED, CONSTRAINT myname UNIQUE (x), UNIQUE (y) INCLUDE (x), CHECK (x > 0), "
+      "EXCLUDE USING gist (z WITH &&))")
+    q("CREATE INDEX a_y_lower ON a (lower(y))")
+    q("CREATE INDEX ON a (x, y)")
+    q("COMMENT ON COLUMN a.x IS 'the x'")
+    q("CREATE TABLE b (LIKE a INCLUDING ALL)")
+    q("CREATE TABLE c (LIKE a INCLUDING INDEXES)")
+    q("CREATE TABLE d (LIKE a INCLUDING CONSTRAINTS INCLUDING IDENTITY INCLUDING STORAGE INCLUDING COMMENTS "
+      "INCLUDING STATISTICS INCLUDING COMPRESSION)")
+    case(db, "SELECT conrelid::regclass::text, conname, contype FROM pg_constraint "
+             "WHERE conrelid IN ('b'::regclass, 'c'::regclass, 'd'::regclass) ORDER BY 1, 2",
+         [("b", "a_x_check", "c"), ("b", "b_pkey", "p"), ("b", "b_x_key", "u"), ("b", "b_y_x_key", "u"),
+          ("b", "b_z_excl", "x"), ("c", "c_pkey", "p"), ("c", "c_x_key", "u"), ("c", "c_y_x_key", "u"),
+          ("c", "c_z_excl", "x"), ("d", "a_x_check", "c")])
+    case(db, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'b'::regclass AND contype <> 'c' "
+             "ORDER BY conname",
+         [("PRIMARY KEY (id)",), ("UNIQUE (x)",), ("UNIQUE (y) INCLUDE (x)",), ("EXCLUDE USING gist (z WITH &&)",)])
+    # Indexes on expressions are not copied here (PostgreSQL's b_lower_idx).
+    case(db, "SELECT indexname FROM pg_indexes WHERE tablename = 'b' ORDER BY 1",
+         [("b_pkey",), ("b_x_key",), ("b_x_y_idx",), ("b_y_x_key",), ("b_z_excl",)])
+    case(db, "SELECT col_description('b'::regclass, 2), col_description('c'::regclass, 2), "
+             "col_description('d'::regclass, 2)", [("the x", None, "the x")])
+    q("INSERT INTO b (id, x, y, z) VALUES (1, 1, 'p', '[1,5)')")
+    case(db, "SELECT g FROM b", [(2,)])
+    state(db, "INSERT INTO b (id, x, y, z) VALUES (2, 1, 'q', '[6,7)')", "23505", "b_x_key")
+    state(db, "INSERT INTO b (id, x, y, z) VALUES (1, 2, 'q', '[6,7)')", "23505")
+    state(db, "INSERT INTO b (id, x, y, z) VALUES (2, 2, 'q', '[2,3)')", "23P01", "b_z_excl")
+    state(db, "INSERT INTO b (id, x, y, z) VALUES (2, 0, 'q', '[6,7)')", "23514", "a_x_check")
+    q("INSERT INTO d (id, x, y, z) VALUES (1, 1, 'p', '[1,5)'), (2, 1, 'p', '[1,5)')")
+    state(db, "CREATE TABLE h (k integer, LIKE a INCLUDING INDEXES, PRIMARY KEY (k))", "42P16",
+          'multiple primary keys for table "h" are not allowed')
+    state(db, "CREATE TABLE h (a integer PRIMARY KEY, b integer PRIMARY KEY)", "42P16")
+    q("CREATE TABLE e (id integer GENERATED ALWAYS AS IDENTITY (START WITH 10 INCREMENT BY 5), v text)")
+    q("CREATE TABLE f (LIKE e INCLUDING IDENTITY)")
+    q("CREATE TABLE g (LIKE e)")
+    case(db, "INSERT INTO f (v) VALUES ('q'), ('r') RETURNING id", [(10,), (15,)])
+    state(db, "INSERT INTO f (id, v) VALUES (1, 'q')", "428C9")
+    state(db, "INSERT INTO g (v) VALUES ('q')", "23502")
+    q("CREATE TABLE t4 (a integer, b integer, CHECK (a > 0), CHECK (a > b), CHECK (b > 0), CONSTRAINT named "
+      "CHECK (b < 100), CHECK (a < 100), CHECK (true))")
+    q("CREATE TABLE t5 (a integer CHECK (a > 0), b integer CHECK (b > a))")
+    q("ALTER TABLE t5 ADD CHECK (a < 50)")
+    q("ALTER TABLE t5 ADD CHECK (a < 60)")
+    case(db, "SELECT conrelid::regclass::text, conname FROM pg_constraint WHERE conrelid IN ('t4'::regclass, "
+             "'t5'::regclass) ORDER BY 1, 2",
+         [("t4", "named"), ("t4", "t4_a_check"), ("t4", "t4_a_check1"), ("t4", "t4_b_check"), ("t4", "t4_check"),
+          ("t4", "t4_check1"), ("t5", "t5_a_check"), ("t5", "t5_a_check1"), ("t5", "t5_a_check2"),
+          ("t5", "t5_check")])
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
@@ -3702,6 +3771,7 @@ def main():
         deferrable_keys(dsadb, cli, work)
         include_keys(dsadb, cli, work)
         exclusion_constraints(dsadb, cli, work)
+        like_copies(dsadb)
         parameter_defaults(dsadb)
         drivers(dsadb)
         jdbc_keys(dsadb)

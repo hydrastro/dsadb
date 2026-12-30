@@ -96,7 +96,7 @@ def fixed(e):
         ("CREATE TABLE c7 (like INTEGER)", []),
         ("CREATE TABLE c8 (LIKE nothing)", "LIKE needs a table or view"),
         ("CREATE TABLE c8 (LIKE pos)", "LIKE needs a table or view"),
-        ("CREATE TABLE c8 (LIKE src INCLUDING NOTHING)", "expected DEFAULTS, CONSTRAINTS, GENERATED or ALL"),
+        ("CREATE TABLE c8 (LIKE src INCLUDING NOTHING)", "expected DEFAULTS, CONSTRAINTS, GENERATED, IDENTITY"),
         ("CREATE TABLE c8 (id INTEGER, LIKE src)", "duplicate column name"),
         ("CREATE TABLE big (v INTEGER, %s)" % ", ".join("CHECK (v <> %d)" % i for i in range(64)), []),
         ("CREATE TABLE c8 (CHECK (TRUE), LIKE big INCLUDING CONSTRAINTS)", "too many CHECK constraints"),

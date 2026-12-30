@@ -827,8 +827,10 @@ SELECT * FROM information_schema.check_constraints;
 ```
 
 Column and table CHECK constraints may be named with `CONSTRAINT name`;
-others are named like PostgreSQL (`stock_sku_check`, `stock_check`,
-then a counter). A row violates a constraint only when the expression is
+others are named as PostgreSQL names them: by the one column the
+expression reads, wherever the constraint is written (`stock_sku_check`),
+`stock_check` when it reads none or several, then a counter. A row
+violates a constraint only when the expression is
 FALSE: NULL passes. INSERT checks every proposed row, including rows that
 `ON CONFLICT` then skips or turns into an update; UPDATE and `DO UPDATE`
 check the new row. The error is `DB_CONSTRAINT` with
@@ -2270,10 +2272,22 @@ DROP TABLE scratch RESTRICT;
 `LIKE source` in CREATE TABLE (T171) copies the columns of a table or
 view, with their types, domains and NOT NULL, at the point where it
 appears among other column and constraint definitions; `{INCLUDING |
-EXCLUDING} {DEFAULTS | CONSTRAINTS | GENERATED | ALL}` (T173) also copies
-the columns' own defaults, the CHECK constraints and the generation
-expressions. Primary keys, UNIQUE, foreign keys, indexes and identity are
-not copied. The source is read when the statement is prepared.
+EXCLUDING} {DEFAULTS | CONSTRAINTS | GENERATED | IDENTITY | INDEXES |
+COMMENTS | STATISTICS | STORAGE | COMPRESSION | ALL}` (T173 and
+PostgreSQL's) also copies the columns' own defaults, the CHECK
+constraints (with their names), the generation expressions, the identity
+column (a new generator with the source's options), the keys and
+indexes, and the column comments; STATISTICS, STORAGE and COMPRESSION
+change nothing here. INDEXES copies the primary key, UNIQUE and EXCLUDE
+constraints, UNIQUE indexes and plain indexes on columns, with their
+INCLUDE columns, methods and structures, under the names PostgreSQL
+gives copies (`b_pkey`, `b_x_key`, `b_z_excl`, an index's `b_x_y_idx`);
+indexes on expressions or with a WHERE condition and WITHOUT OVERLAPS
+keys are not copied. A second primary key is PostgreSQL's 42P16. Foreign
+keys are not copied, as in PostgreSQL. A SERIAL column is an identity
+column here, so IDENTITY gives the copy a generator of its own where
+PostgreSQL's copy shares the serial's sequence through its default. The
+source is read when the statement is prepared.
 
 `COMMIT` and `ROLLBACK` take `AND [NO] CHAIN` (T261): with CHAIN a new
 transaction starts at once with the same access mode, and SET CONSTRAINTS
