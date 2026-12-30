@@ -16171,7 +16171,7 @@ static db_expr_t *subquery(parser_t *p, db_source_kind_t kind, db_expr_t *arg,
     db_derived_t *d;
     db_expr_t *expr;
     char *label, **names;
-    size_t width, fields, columns;
+    size_t width, fields, columns, begin;
     if (p->in_conflict) {
         parse_fail(p, DB_SYNTAX, "subqueries in ON CONFLICT actions are unsupported");
         return NULL;
@@ -16181,9 +16181,14 @@ static db_expr_t *subquery(parser_t *p, db_source_kind_t kind, db_expr_t *arg,
     fields = p->pending_fields;
     p->pending_fields = 0;
     p->correlate = 1;
+    begin = p->start;
     d = child_source(p, 0);
     p->correlate = 0;
     if (!d) return NULL;
+    if (p->start > begin && p->start <= p->size) {
+        d->text = p->sql + begin;
+        d->text_size = p->start - begin;
+    }
     d->kind = kind;
     d->comparison = comparison;
     d->row_width = width;

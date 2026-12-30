@@ -73,7 +73,10 @@ GROUP BY accepts scalar expressions, one-based select-list positions and
 output aliases. For a bare name, an input column takes precedence over an
 output alias. A projected, sorted or HAVING expression can use a complete
 grouping expression or build on it. For example, grouping by `amount/10`
-allows `(amount/10)*10` in the output. Each aggregate can have its own
+allows `(amount/10)*10` in the output. A grouping expression may hold a
+subquery (`GROUP BY (SELECT max(v) FROM s WHERE s.k = t.id)`): the same
+subquery elsewhere, written alike but for its spaces, is that key. Each
+aggregate can have its own
 `FILTER (WHERE predicate)`. Only TRUE rows contribute, and the engine
 evaluates the argument and applies DISTINCT after the filter. COUNT(*) counts
 rows. Aggregates with an argument skip NULL. Empty global input gives

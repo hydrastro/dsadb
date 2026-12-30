@@ -3267,8 +3267,15 @@ def json_populate(dsadb):
 
 def group_keys(dsadb):
     """GROUP BY a unique key under a WHERE that rejects the last rows (a
-    group for each row it keeps, none of a rejected one), as PostgreSQL 17
-    groups them."""
+    group for each row it keeps, none of a rejected one), and GROUP BY an
+    expression holding a subquery that the select list repeats, as
+    PostgreSQL 17 groups them."""
+    def state(db, sql, code):
+        try:
+            db.execute(sql)
+            raise AssertionError(sql)
+        except dsadb.Error as e:
+            check(e.sqlstate, code, sql)
     db = dsadb.connect()
     case(db, "CREATE TABLE gk (id int PRIMARY KEY, b int)", [])
     case(db, "INSERT INTO gk VALUES (1, NULL), (2, 5), (3, 6)", [])
@@ -3280,6 +3287,19 @@ def group_keys(dsadb):
          [])
     case(db, "SELECT id, count(*) FROM gk WHERE b IS NULL AND id > 290 GROUP BY id", [(294, 1)])
     case(db, "SELECT count(*), sum(id) FROM (SELECT id FROM gk WHERE b IS NULL GROUP BY id) AS s", [(43, 6322)])
+    case(db, "CREATE TABLE gs (k int, v int)", [])
+    case(db, "INSERT INTO gs VALUES (1, 10), (1, 11), (2, 20), (5, 50)", [])
+    case(db, ("SELECT (SELECT max(v) FROM gs WHERE gs.k = gk.id) AS m, count(*) FROM gk WHERE id <= 5 GROUP BY "
+              "(SELECT max(v) FROM gs WHERE gs.k = gk.id) ORDER BY m NULLS LAST"),
+         [(11, 1), (20, 1), (50, 1), (None, 2)])
+    case(db, ("SELECT coalesce((SELECT max(v) FROM gs WHERE gs.k = gk.id), 0) + 1, count(*) FROM gk WHERE id <= 5 "
+              "GROUP BY coalesce((SELECT max(v)  FROM gs\n WHERE gs.k = gk.id), 0) ORDER BY 1"),
+         [(1, 2), (12, 1), (21, 1), (51, 1)])
+    case(db, ("SELECT EXISTS (SELECT 1 FROM gs WHERE gs.k = gk.id) AS e, count(*) FROM gk GROUP BY EXISTS "
+              "(SELECT 1 FROM gs WHERE gs.k = gk.id) ORDER BY e"),
+         [(False, 297), (True, 3)])
+    state(db, ("SELECT (SELECT max(v) FROM gs WHERE gs.k = gk.b), count(*) FROM gk GROUP BY (SELECT max(v) FROM gs "
+               "WHERE gs.k = gk.id)"), "42803")
     db.close()
 
 

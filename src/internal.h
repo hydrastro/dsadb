@@ -1707,6 +1707,10 @@ typedef struct db_derived {
      * changes; ran once this execution ran it (execute_delta runs it
      * after the statement when nothing read it). */
     int changes, ran;
+    /* A subquery in an expression: its text as written, which a GROUP BY
+     * key's same subquery matches (plan.c); NULL for others. */
+    const char *text;
+    size_t text_size;
     const char *view_key;          /* The view this derived table reads, if one. */
     struct db_match *match;        /* MATCH_RECOGNIZE over the query's rows. */
     db_reach_t *reach;             /* MATCH ANY's native search (graph_reach.c). */

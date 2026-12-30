@@ -316,6 +316,38 @@ static int same_json_options(const db_value_t *a, const db_value_t *b)
            a->u.cast.char_limit == b->u.cast.char_limit;
 }
 
+/* Two subqueries in expressions of one query that are the same: of one
+ * kind, written alike but for the spaces between their words. */
+static int same_subquery(const db_derived_t *a, const db_derived_t *b)
+{
+    const char *x, *y, *xe, *ye;
+    char quote;
+    if (a == b) return 1;
+    if (!a->text || !b->text || a->kind != b->kind || a->comparison != b->comparison ||
+        a->row_width != b->row_width || a->field != b->field || a->correlated != b->correlated)
+        return 0;
+    x = a->text;
+    y = b->text;
+    xe = x + a->text_size;
+    ye = y + b->text_size;
+    quote = 0;
+    for (;;) {
+        if (!quote) {
+            /* A run of spaces is one space. */
+            int sx, sy;
+            for (sx = 0; x < xe && (*x == ' ' || *x == '\t' || *x == '\n' || *x == '\r'); x++) sx = 1;
+            for (sy = 0; y < ye && (*y == ' ' || *y == '\t' || *y == '\n' || *y == '\r'); y++) sy = 1;
+            if (sx != sy && x < xe && y < ye) return 0;
+        }
+        if (x == xe || y == ye) return x == xe && y == ye;
+        if (*x != *y) return 0;
+        if (quote && *x == quote) quote = 0;
+        else if (!quote && (*x == '\'' || *x == '"')) quote = *x;
+        x++;
+        y++;
+    }
+}
+
 static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
 {
     size_t i;
@@ -337,7 +369,7 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
              x->op == OP_RTRIM || x->op == OP_POSITION || x->op == OP_SUBSTRING || x->op == OP_OVERLAY) &&
             x->value.u.basic.integer != y->value.u.basic.integer) return 0;
         if (DB_JSON_OP(x->op) && !same_json_options(&x->value, &y->value)) return 0;
-        if (x->op == OP_SUBQUERY && x->value.u.query != y->value.u.query) return 0;
+        if (x->op == OP_SUBQUERY && !same_subquery(x->value.u.query, y->value.u.query)) return 0;
         /* Call sites have their own bodies: compare the functions. */
         if (x->op == OP_CALL && x->value.u.call != y->value.u.call &&
             strcmp(x->value.u.call->name, y->value.u.call->name)) return 0;
