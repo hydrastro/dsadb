@@ -1884,7 +1884,14 @@ db_status_t db_plan_costs(db_stmt_t *s)
         } else {
             const db_join_t *j;
             j = &joins[source[i] - 1];
-            if (j->hash_column != DB_NONE) {
+            if (j->unique || j->index_probe) {
+                /* A probe of the key's map or the index's chains a row before. */
+                engine = j->unique ? "unique key" : j->index_probe->options.method == DB_METHOD_HASH ?
+                         "hash index" : "btree index";
+                cost = probe + (j->unique ? 1 : rows / distinct_of(it, j->index_probe->columns[0])) * fetched;
+                total = before * cost;
+                unit = " a row before";
+            } else if (j->hash_column != DB_NONE) {
                 engine = "hash join";
                 cost = rows * row;
                 total = cost + before * row;

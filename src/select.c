@@ -276,6 +276,50 @@ static db_value_t *right_candidate(db_stmt_t *s, db_join_t *join, const db_value
         join->unique_scanning = 1;
         join->position = 0;
     }
+    if (join->index_probe && !join->unique_scanning) {
+        /* The chain of the prefix's key in the right table's index (plan.c,
+         * plan_index_probe): position is 1 + the next slot to read, DB_NONE
+         * once the chain is read. */
+        const db_index_t *ix;
+        db_value_t probe[DB_MAX_COLUMNS];
+        size_t k, pos;
+        ix = join->index_probe;
+        if (join->position == DB_NONE) return NULL;
+        for (k = 0; k < ix->count; k++) {
+            probe[k] = row[join->unique_left[k]];
+            if (probe[k].type == DB_NULL) return NULL;
+        }
+        pos = DB_NONE;
+        if (join->position) pos = join->position - 1;
+        else if (db_index_key_usable(join->table, ix->columns, ix->count, probe)) {
+            unsigned long h;
+            const size_t *head;
+            join->stats.hash_probes++;
+            h = db_tuple_hash(probe, ix->count);
+            head = (const size_t *)db_map_get(&ix->chains.heads, &h);
+            if (head) pos = *head;
+        } else join->unique_scanning = 1;  /* Values the chains cannot find: every row, ON deciding. */
+        while (!join->unique_scanning && pos != DB_NONE) {
+            size_t next;
+            next = ix->chains.next[pos];
+            right = (db_value_t *)db_row_peek(s->db, join->table, db_slot(join->table, pos), &join->held);
+            if (right) {
+                /* A chain holds the keys of one hash: this key's rows. */
+                for (k = 0; k < ix->count && !db_compare_values(&right[ix->columns[k]], &probe[k]); k++) {}
+                if (k == ix->count) {
+                    join->position = next == DB_NONE ? DB_NONE : next + 1;
+                    *slot = pos;
+                    db_row_mark(join->table, pos);
+                    return right;
+                }
+            }
+            pos = next;
+        }
+        if (!join->unique_scanning) {
+            join->position = DB_NONE;
+            return NULL;
+        }
+    }
     if (join->hash) {
         if (join->position == DB_NONE) return NULL;
         i = join->position;
@@ -799,7 +843,7 @@ static db_status_t next_candidate(db_stmt_t *s, db_join_t *join,
         if (join->streaming)
             return db_disk_join_next(s, join, block, row, slot);
     }
-    if (join->hash_column != DB_NONE && !join->hash && !join->scan_only && !join->unique) {
+    if (join->hash_column != DB_NONE && !join->hash && !join->scan_only && !join->unique && !join->index_probe) {
         status = build_join_hash(s, join);
         if (status == DB_LIMIT) {
             drop_join_hash(s->db, join);

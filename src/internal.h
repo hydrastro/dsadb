@@ -2037,9 +2037,12 @@ typedef struct db_join {
     /* ON equates every column of a UNIQUE key (a composite primary key)
      * with earlier columns: each prefix probes the key's map with
      * unique_left's values, in the key's column order, instead of a hash
-     * table built over the right table. unique_scanning: this prefix's
-     * values cannot probe the map (their types), so every row is read. */
+     * table built over the right table. Or of an index (index_probe):
+     * the prefix's key's chain of rows, the values in the index's column
+     * order. unique_scanning: this prefix's values cannot probe the map
+     * or the chains (their types), so every row is read. */
     const struct db_unique *unique;
+    const struct db_index *index_probe;
     size_t unique_left[DB_MAX_COLUMNS];
     int unique_scanning;
     size_t written;                /* Its place in the FROM list as written, once reordered. */

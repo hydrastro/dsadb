@@ -86,6 +86,21 @@ def condition(rng):
     return text
 
 
+def hash_leading(dsadb):
+    """A USING hash index keeps no ordered view: no term reads a range of
+    its first column from it."""
+    db = dsadb.connect()
+    for sql in ("CREATE TABLE h (k INTEGER, s TEXT)", "INSERT INTO h VALUES (1, 'a'), (8, 'b'), (NULL, 'b'), (3, 'c')",
+                "CREATE INDEX h_k ON h (k)", "CREATE INDEX h_sk ON h USING hash (s, k)"):
+        db.execute(sql)
+    for where in ("k = 8 OR s = 'b'", "k = 1 OR s > 'c'", "k > 5 OR s = 'a'"):
+        check(db.execute("SELECT k, s FROM h WHERE %s ORDER BY k, s" % where),
+              db.execute("SELECT k, s FROM h WHERE (%s) IS TRUE ORDER BY k, s" % where), where)
+        db.execute("DELETE FROM h WHERE %s" % where)
+    check(db.execute("SELECT k, s FROM h ORDER BY k"), [(3, "c")], "the rows the deletes left")
+    db.close()
+
+
 def main():
     module = sys.argv[1]
     rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 6
@@ -121,6 +136,7 @@ def main():
         db.close()
         twin.close()
     check(bitmaps > rounds * 10, True, "bitmap plans (%d)" % bitmaps)
+    hash_leading(dsadb)
     print("bitmaps: %d checks passed, %d queries read by bitmap OR" % (CHECKS[0], bitmaps))
 
 

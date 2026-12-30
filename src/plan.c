@@ -3414,9 +3414,10 @@ static void place_computed_keys(db_stmt_t *s)
             if (key->left >= low && key->left != DB_NONE) key->left = s->input_width + (DB_NONE - 1 - key->left);
         if (join->probe >= low && join->probe != DB_NONE)
             join->probe = s->input_width + (DB_NONE - 1 - join->probe);
-        if (join->unique) {
-            size_t k;
-            for (k = 0; k < join->unique->count; k++)
+        if (join->unique || join->index_probe) {
+            size_t k, n;
+            n = join->unique ? join->unique->count : join->index_probe->count;
+            for (k = 0; k < n; k++)
                 if (join->unique_left[k] >= low && join->unique_left[k] != DB_NONE)
                     join->unique_left[k] = s->input_width + (DB_NONE - 1 - join->unique_left[k]);
         }
@@ -3496,6 +3497,48 @@ static void plan_unique_probe(db_stmt_t *s, db_join_t *join)
         }
     }
 }
+
+/* Equalities on every column of a resident table's index (CREATE INDEX)
+ * with earlier columns: probe the chain of the prefix's key (select.c)
+ * rather than hash the whole table, for the joins a UNIQUE key's map
+ * serves. The index holds values as they are, so only under the default
+ * collation; among several, the one of the most columns. */
+static void plan_index_probe(db_stmt_t *s, db_join_t *join)
+{
+    size_t i, k, best, left[DB_MAX_COLUMNS];
+    join->index_probe = NULL;
+    if (join->unique || join->hash_column == DB_NONE || join->lateral_refs || join->table->disk ||
+        join->derived || join->kind == JOIN_RIGHT || join->kind == JOIN_FULL || s->db->ssi ||
+        join->table->view_text || s->kind != ST_SELECT)
+        return;
+    best = 0;
+    for (i = 0; i < ds_vec_size(&join->table->indexes); i++) {
+        const db_index_t *ix;
+        int covered;
+        ix = *(const db_index_t *const *)ds_vec_at(&join->table->indexes, i);
+        if (ix->count <= best || (ix->options.method != DB_METHOD_BTREE && ix->options.method != DB_METHOD_HASH))
+            continue;
+        covered = 1;
+        for (k = 0; covered && k < ix->count; k++) {
+            const db_join_key_t *key;
+            const db_column_t *column;
+            column = (const db_column_t *)ds_vec_at(&join->table->columns, ix->columns[k]);
+            if (column->type == DB_TEXT && column->collation) covered = 0;
+            for (key = join->keys; covered && key; key = key->next)
+                if (key->right == ix->columns[k] && !key->nulls_match && !key->collation && key->merged == DB_NONE &&
+                    !key->approx)
+                    break;
+            if (!key) covered = 0;
+            else left[k] = key->left;
+        }
+        if (covered) {
+            join->index_probe = ix;
+            memcpy(join->unique_left, left, ix->count * sizeof(*left));
+            best = ix->count;
+        }
+    }
+}
+
 static db_status_t bind_join_condition(db_stmt_t *s, size_t i)
 {
     db_join_t *join;
@@ -3516,6 +3559,7 @@ static db_status_t bind_join_condition(db_stmt_t *s, size_t i)
     status = plan_equality(s, join, join->on);
     if (status != DB_OK) return status;
     plan_unique_probe(s, join);
+    plan_index_probe(s, join);
     /* A hash or key probe of INTEGERs finds exactly the rows a lone
      * equality accepts (joined_next checks the types). */
     join->keys_decide = join->on && join->on->op == OP_EQ && join->key_count == 1 && !join->natural &&
@@ -3709,7 +3753,12 @@ static const char *join_description(db_join_t *j)
         "", " | INNER JOIN USING UNIQUE KEY", " | LEFT JOIN USING UNIQUE KEY", "", "", "",
         " | SEMI JOIN USING UNIQUE KEY", " | ANTI JOIN USING UNIQUE KEY"
     };
+    static const char *const index_plans[] = {
+        "", " | INNER JOIN USING INDEX", " | LEFT JOIN USING INDEX", "", "", "",
+        " | SEMI JOIN USING INDEX", " | ANTI JOIN USING INDEX"
+    };
     if (j->unique && unique_plans[j->kind][0]) return unique_plans[j->kind];
+    if (j->index_probe && index_plans[j->kind][0]) return index_plans[j->kind];
     return plans[j->kind][j->hash_column != DB_NONE ? (j->key_count > 1 ? 3 : 2) : j->probe != DB_NONE ? 1 : 0];
 }
 
@@ -5544,13 +5593,15 @@ static int like_column(const db_stmt_t *s, size_t column)
  * is checked again. Without it such a WHERE scans every row. */
 #define BITMAP_TERMS 64
 
+/* An index on column alone, whose chains find its values (single), or
+ * one led by column whose ordered view reads a range of them. */
 static db_index_t *leading_index(const db_table_t *t, size_t column, int single)
 {
     size_t i;
     db_index_t *ix;
     for (i = 0; i < ds_vec_size((ds_vec_t *)&t->indexes); i++) {
         ix = *(db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i);
-        if (ix->count && ix->columns[0] == column && (!single || ix->count == 1)) return ix;
+        if (ix->count && ix->columns[0] == column && (single ? ix->count == 1 : ordered_index(ix))) return ix;
     }
     return NULL;
 }

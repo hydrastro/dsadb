@@ -879,6 +879,30 @@ from 7 ms (building the hash table) to 1.3 µs, and a one-row MERGE from
 7 ms to 4.4 µs. `tests/unique_join.py` compares every kind of join with
 the same tables without the key, and checks that a probe reads one row.
 
+An index (`CREATE INDEX`) serves a join the same way when ON equates every
+one of its columns with columns or expressions of the tables before it:
+for each row before, the join reads the rows of that key from the index's
+chains instead of hashing the right table first. Among several such
+indexes the one of the most columns is read:
+
+```sql
+CREATE INDEX items_order ON items (order_id);
+EXPLAIN SELECT sum(i.qty) FROM orders o JOIN items i ON i.order_id = o.id WHERE o.id = 7;
+-- SEARCH USING INTEGER PRIMARY KEY | FILTER LEFT INPUT | INNER JOIN USING INDEX | AGGREGATE
+```
+
+The same joins use it as a UNIQUE key's map, in SELECT; the index holds
+its values as they are, so a key under another collation than the
+default, or of a type its values are not found as (a DECIMAL beside an
+INTEGER column), reads every row for that prefix, ON deciding. Over a
+million items, four for each of 250,000 orders, the join of one order
+went from 51 ms to about a microsecond, the join of the orders a scan of
+250,000 keeps ten of from 53 ms to 1 ms, and the join of every order to
+its items from 129 ms to 108 ms: the table is no longer hashed first.
+`tests/index_joins.py` compares random joins over a table with indexes
+with the same joins over a copy without them, as rows change between
+them.
+
 ## Streaming groups
 
 GROUP BY a stored left primary key or ROW_ID can use the order in which the
