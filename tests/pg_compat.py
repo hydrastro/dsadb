@@ -3716,6 +3716,94 @@ def like_copies(dsadb):
     db.close()
 
 
+def drop_dependents(dsadb, work):
+    """DROP COLUMN as PostgreSQL 17's: the table's own CHECKs that read
+    the column, keys (primary, UNIQUE, EXCLUDE), indexes and foreign keys
+    on it go with it; another table's foreign key, a view or a generated
+    column needs CASCADE (2BP01 without), which drops it too. DROP
+    CONSTRAINT ... CASCADE drops the foreign keys that need the key. All
+    of it rolls back."""
+    def state(db, sql, code, text=None):
+        try:
+            db.execute(sql)
+            raise AssertionError(sql)
+        except dsadb.Error as e:
+            check(e.sqlstate, code, (sql, str(e)))
+            if text:
+                check(text in str(e), True, (sql, str(e)))
+    db = dsadb.connect()
+    q = db.execute
+    q("CREATE TABLE t (id integer PRIMARY KEY, a integer, b integer, c text, d integer, r int4range, "
+      "UNIQUE (a, b), CHECK (b > 0), CHECK (c <> ''), CHECK (a < d), EXCLUDE USING gist (r WITH &&))")
+    q("CREATE INDEX t_c ON t (c)")
+    q("CREATE INDEX t_cd ON t (c, d)")
+    q("INSERT INTO t VALUES (1, 1, 1, 'x', 2, '[1,2)')")
+    q("BEGIN")
+    q("ALTER TABLE t DROP COLUMN b")
+    q("ALTER TABLE t DROP COLUMN c")
+    case(db, "SELECT conname, contype FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY 1",
+         [("t_check", "c"), ("t_pkey", "p"), ("t_r_excl", "x")])
+    q("ROLLBACK")
+    case(db, "SELECT count(*) FROM pg_constraint WHERE conrelid = 't'::regclass", [(6,)])
+    q("ALTER TABLE t DROP COLUMN b")
+    q("ALTER TABLE t DROP COLUMN c")
+    q("ALTER TABLE t DROP COLUMN r")
+    case(db, "SELECT conname, contype FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY 1",
+         [("t_check", "c"), ("t_pkey", "p")])
+    case(db, "SELECT indexname FROM pg_indexes WHERE tablename = 't' ORDER BY 1", [("t_pkey",)])
+    q("INSERT INTO t VALUES (2, 1, 3)")
+    q("ALTER TABLE t DROP COLUMN id")
+    q("INSERT INTO t VALUES (1, 5), (1, 5)")
+    case(db, "SELECT count(*) FROM pg_constraint WHERE conrelid = 't'::regclass", [(1,)])
+    q("CREATE TABLE p (k integer PRIMARY KEY, u integer UNIQUE, w integer)")
+    q("CREATE TABLE ch (x integer REFERENCES p (u), y integer REFERENCES p, z integer)")
+    message = "cannot drop column u of table p because other objects depend on it"
+    state(db, "ALTER TABLE p DROP COLUMN u", "2BP01", message)
+    q("ALTER TABLE p DROP COLUMN u CASCADE")
+    case(db, "SELECT conname FROM pg_constraint WHERE conrelid = 'ch'::regclass ORDER BY 1", [("ch_y_fkey",)])
+    q("ALTER TABLE ch DROP COLUMN y")
+    case(db, "SELECT count(*) FROM pg_constraint WHERE conrelid = 'ch'::regclass", [(0,)])
+    q("CREATE TABLE c2 (x integer REFERENCES p)")
+    state(db, "ALTER TABLE p DROP CONSTRAINT p_pkey", "2BP01",
+          "cannot drop constraint p_pkey on table p because other objects depend on it")
+    q("ALTER TABLE p DROP CONSTRAINT p_pkey CASCADE")
+    case(db, "SELECT count(*) FROM pg_constraint WHERE conrelid IN ('p'::regclass, 'c2'::regclass)", [(0,)])
+    q("CREATE TABLE gg (id integer, a integer, g integer GENERATED ALWAYS AS (a * 2) STORED, "
+      "h integer GENERATED ALWAYS AS (a + 1) STORED UNIQUE, CHECK (g > 0))")
+    q("INSERT INTO gg (id, a) VALUES (1, 1), (2, 2)")
+    state(db, "ALTER TABLE gg DROP COLUMN a", "2BP01", "cannot drop column a of table gg because other objects")
+    q("ALTER TABLE gg DROP COLUMN a CASCADE")
+    case(db, "SELECT * FROM gg ORDER BY id", [(1,), (2,)])
+    case(db, "SELECT count(*) FROM pg_constraint WHERE conrelid = 'gg'::regclass", [(0,)])
+    q("CREATE TABLE vv (a integer, b integer, c integer)")
+    q("CREATE VIEW vview AS SELECT a FROM vv")
+    q("ALTER TABLE vv DROP COLUMN b")
+    state(db, "ALTER TABLE vv DROP COLUMN a", "2BP01", "cannot drop column a of table vv because other objects")
+    q("ALTER TABLE vv DROP COLUMN a CASCADE")
+    case(db, "SELECT count(*) FROM information_schema.views WHERE table_name = 'vview'", [(0,)])
+    db.close()
+    # A table made, constrained and cut down in one transaction: the log
+    # keeps it as it ends, without the constraints that went.
+    path = os.path.join(work, "drop_dependents")
+    db = dsadb.connect(live=path)
+    q = db.execute
+    q("BEGIN")
+    q("CREATE TABLE t7 (a integer, b integer, c integer, id integer PRIMARY KEY)")
+    q("ALTER TABLE t7 ADD UNIQUE (c)")
+    q("ALTER TABLE t7 ADD CHECK (c > 0)")
+    q("ALTER TABLE t7 ADD UNIQUE (a)")
+    q("ALTER TABLE t7 ADD FOREIGN KEY (b) REFERENCES t7 (id)")
+    q("ALTER TABLE t7 DROP COLUMN b")
+    q("ALTER TABLE t7 DROP COLUMN c")
+    q("COMMIT")
+    db.close()
+    db = dsadb.connect(live=path)
+    case(db, "SELECT conname FROM pg_constraint WHERE conrelid = 't7'::regclass ORDER BY 1",
+         [("t7_a_key",), ("t7_pkey",)])
+    state(db, "INSERT INTO t7 VALUES (1, 1), (1, 2)", "23505", "t7_a_key")
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
@@ -3772,6 +3860,7 @@ def main():
         include_keys(dsadb, cli, work)
         exclusion_constraints(dsadb, cli, work)
         like_copies(dsadb)
+        drop_dependents(dsadb, work)
         parameter_defaults(dsadb)
         drivers(dsadb)
         jdbc_keys(dsadb)

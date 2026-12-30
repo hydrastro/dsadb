@@ -4040,6 +4040,7 @@ void db_unique_free(db_t *db, db_unique_t *u);
 void db_foreign_key_free(db_t *db, db_foreign_key_t *fk);
 int db_unique_referenced(db_t *db, const db_table_t *t, const db_unique_t *u);
 int db_primary_referenced(db_t *db, const db_table_t *t);
+int db_key_dependent(db_t *db, const db_table_t *t, const db_unique_t *u, db_table_t **child, size_t *index);
 /* Foreign keys (src/reference.c) */
 int db_references_involved(db_t *db, const db_table_t *t);
 db_status_t db_enforce_references(db_t *db, size_t mark);

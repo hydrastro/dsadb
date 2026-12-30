@@ -1107,7 +1107,8 @@ PostgreSQL. Each constraint is a DSA Swiss map from the key to
 the row position, maintained through inserts, updates, deletes, upserts,
 undo, TRUNCATE, VACUUM and column changes, rebuilt when a database opens,
 and listed in `information_schema.table_constraints` and
-`key_column_usage`. Columns in a UNIQUE constraint cannot be dropped.
+`key_column_usage`. Dropping a column drops the UNIQUE constraints that
+hold it (see [Changing columns](#changing-columns)).
 
 As in PostgreSQL, a table's UNIQUE or PRIMARY KEY constraint, and a
 UNIQUE index, may name covering columns, `UNIQUE (a) INCLUDE (b, c)`:
@@ -1404,9 +1405,10 @@ columns of its row by every INSERT, UPDATE, upsert and MERGE, before CHECK
 constraints run. Its expression follows the CHECK rules (no subqueries,
 parameters, aggregates, clock, sequences or ROW_ID) and cannot read
 generated columns. Writes may give it only `DEFAULT`. The expression
-source is stored with the table; columns it reads cannot be dropped,
-renamed or change their type, and the generated column itself cannot be
-dropped, be the primary key, or take a DEFAULT.
+source is stored with the table; columns it reads cannot be renamed or
+change their type, or be dropped but with CASCADE, which drops the
+generated column too, as PostgreSQL's does; the generated column itself
+cannot be the primary key or take a DEFAULT.
 
 As in PostgreSQL, an UPDATE, upsert or MERGE that assigns none of the
 columns an expression reads keeps the column's value rather than
@@ -1473,7 +1475,10 @@ their CHECK constraints, NOT NULL, UNIQUE and recomputed generated
 columns. Any failure undoes the whole statement, with its actions.
 
 Referenced tables cannot be dropped or truncated while another table
-references them, and referencing or referenced columns cannot be dropped.
+references them. Dropping a referencing column drops its foreign key;
+a referenced column, and a referenced key, can be dropped only with
+CASCADE, which drops the foreign keys of other tables that need it
+(2BP01 otherwise, as in PostgreSQL).
 Parent and child column types must compare: exact numbers with exact
 numbers, DATE with TIMESTAMP, otherwise the same type. A referential
 action cannot change a generated column. Constraints are stored with the
@@ -1497,8 +1502,9 @@ ALTER TABLE orders DROP CONSTRAINT IF EXISTS positive_total;
 KEY constraint with the same syntax and default names as CREATE TABLE,
 and first checks every row the table holds: a CHECK that some row fails,
 a repeated UNIQUE key or a row without its parent refuses the statement.
-`DROP CONSTRAINT [IF EXISTS] name [RESTRICT]` removes one; a UNIQUE
-constraint that a foreign key references and the primary key stay. Both
+`DROP CONSTRAINT [IF EXISTS] name [RESTRICT | CASCADE]` removes one; a
+UNIQUE constraint or primary key that a foreign key references is
+refused (2BP01) but with CASCADE, which drops those foreign keys. Both
 are transactional and logged, so later references, cycles between tables
 and constraints on existing data are possible. Prepared statements that
 write the table are prepared again after a CHECK or UNIQUE change. A
@@ -2908,13 +2914,16 @@ must still hold. A column that keys a primary key, UNIQUE constraint,
 index or foreign key, an identity column, a generated column and a period
 column keep their types. `ALTER COLUMN c DROP EXPRESSION [IF EXISTS]`
 turns a generated column into an ordinary one that keeps its values. `DROP
-COLUMN c RESTRICT` (the default) also refuses a column that a view or
-trigger needs (a view's `*` counts every column it had when created), and
-`DROP COLUMN c CASCADE` drops the CHECK and UNIQUE constraints, indexes,
-foreign keys (here and in referencing tables), views and triggers that use
-the column. All three are journaled: ROLLBACK undoes them, and the live
-log replays them. A transaction may drop constraints and indexes of a
-table before changing its columns.
+COLUMN c`, as PostgreSQL's, drops with the column the table's own CHECK
+constraints that read it, its primary key, UNIQUE and EXCLUDE
+constraints and indexes that hold it, and its foreign keys on it. `DROP
+COLUMN c RESTRICT` (the default) refuses (2BP01) a column that something
+else needs: another table's foreign key, a view or trigger (a view's `*`
+counts every column it had when created) or a generated column; `DROP
+COLUMN c CASCADE` drops those too. A column that an index on an
+expression reads cannot be dropped. All three are journaled: ROLLBACK
+undoes them, and the live log replays them. A transaction may drop
+constraints and indexes of a table before changing its columns.
 
 `CHECK (...) NOT ENFORCED` keeps a condition in the catalog (and in
 `information_schema.check_constraints`) without evaluating it;

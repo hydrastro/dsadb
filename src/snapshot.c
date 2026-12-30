@@ -7830,12 +7830,54 @@ static int added_unique_expression_index(const db_change_t *entry)
     return u->index && !u->separate_wal;
 }
 
+/* The object a constraint change adds or drops; NULL for none. */
+static const void *changed_constraint(const db_change_t *entry)
+{
+    const ds_vec_t *items;
+    items = &entry->items;
+    if ((entry->kind != ST_ADD_CONSTRAINT && entry->kind != ST_DROP_CONSTRAINT) || !ds_vec_size((ds_vec_t *)items))
+        return NULL;
+    switch (entry->constraint) {
+    case DB_CONSTRAINT_CHECK: return ((const db_check_t *)ds_vec_at((ds_vec_t *)items, 0))->text;
+    case DB_CONSTRAINT_UNIQUE: case DB_CONSTRAINT_FOREIGN: return *(void **)ds_vec_at((ds_vec_t *)items, 0);
+    default: return NULL;
+    }
+}
+
+/* A constraint the transaction added to a table it created, then dropped
+ * (as DROP COLUMN does with the column's): neither record is written, as
+ * the CREATE holds the table as it ends and the added constraint's
+ * column places are no longer the table's. */
+static int added_and_dropped(db_t *db, size_t at)
+{
+    const db_change_t *entry, *other;
+    const void *object;
+    size_t i, n;
+    entry = (const db_change_t *)ds_vec_at(&db->journal, at);
+    object = changed_constraint(entry);
+    if (!object) return 0;
+    n = ds_vec_size(&db->journal);
+    for (i = 0; i < n; i++) {
+        other = (const db_change_t *)ds_vec_at(&db->journal, i);
+        if (i < at && other->kind == ST_CREATE && other->table == entry->table) break;
+    }
+    if (i == n) return 0;
+    for (i = entry->kind == ST_ADD_CONSTRAINT ? at + 1 : 0; i < (entry->kind == ST_ADD_CONSTRAINT ? n : at); i++) {
+        other = (const db_change_t *)ds_vec_at(&db->journal, i);
+        if (other->kind != entry->kind && other->table == entry->table && other->constraint == entry->constraint &&
+            changed_constraint(other) == object)
+            return 1;
+    }
+    return 0;
+}
+
 static int folded(db_t *db, size_t at)
 {
     db_change_t *entry, *other;
     size_t i;
     entry = (db_change_t *)ds_vec_at(&db->journal, at);
     if (!db_persistent_change(entry)) return 1;
+    if (added_and_dropped(db, at)) return 1;
     /* A table the transaction created is written with its columns as it
      * ends (write_table): their changes and renames are in it. */
     if (!((entry->kind == ST_ADD_CONSTRAINT || entry->kind == ST_DROP_CONSTRAINT) &&

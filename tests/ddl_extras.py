@@ -399,10 +399,10 @@ def drop_column_behavior(folder):
     db.execute("CREATE VIEW vstar AS SELECT * FROM t")
     db.execute("CREATE VIEW vv AS SELECT * FROM vb")
     for sql in ("ALTER TABLE t DROP COLUMN b", "ALTER TABLE t DROP COLUMN b RESTRICT"):
-        expect_error(db, sql, "CONSTRAINT", "view vb depends on column b")
+        expect_error(db, sql, "CONSTRAINT", "cannot drop column b of table t because other objects depend on it")
         checks += 1
     # A view's * stands for the columns it had when it was created.
-    expect_error(db, "ALTER TABLE t DROP COLUMN c RESTRICT", "CONSTRAINT", "view vstar depends on column c")
+    expect_error(db, "ALTER TABLE t DROP COLUMN c RESTRICT", "CONSTRAINT", "cannot drop column c of table t")
     db.execute("BEGIN")
     db.execute("ALTER TABLE t DROP COLUMN b CASCADE")
     assert db.execute("SELECT table_name FROM information_schema.views ORDER BY 1") == [("va",)]
@@ -411,7 +411,7 @@ def drop_column_behavior(folder):
         [("va",), ("vb",), ("vstar",), ("vv",)]
     db.execute("CREATE TRIGGER tr AFTER UPDATE ON t FOR EACH ROW BEGIN ATOMIC "
                "UPDATE t SET a = 0 WHERE FALSE; END")
-    expect_error(db, "ALTER TABLE t DROP COLUMN a RESTRICT", "CONSTRAINT", "depends on column a")
+    expect_error(db, "ALTER TABLE t DROP COLUMN a RESTRICT", "CONSTRAINT", "cannot drop column a of table t")
     db.close()
     checks += 4
     # Rows changed earlier in the transaction keep the columns as they are;
@@ -457,7 +457,7 @@ def drop_column_behavior(folder):
     constraints = db.execute("SELECT constraint_name, constraint_type FROM information_schema.table_constraints "
                              "ORDER BY 1")
     # p's key, w's CHECK and the child's key to p's id remain.
-    assert [kind for _, kind in constraints] == ["FOREIGN KEY", "CHECK", "PRIMARY KEY"], constraints
+    assert [kind for _, kind in constraints] == ["FOREIGN KEY", "PRIMARY KEY", "CHECK"], constraints
     assert db.execute("SELECT DISTINCT index_name FROM information_schema.indexes ORDER BY 1") == [("p_w",)]
     assert db.execute("SELECT COUNT(*) FROM information_schema.views") == [(0,)]
     db.execute("INSERT INTO child VALUES (99, 1)")

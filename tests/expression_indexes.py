@@ -100,7 +100,7 @@ def generated_columns(dsadb):
     case(db, "ALTER TABLE t DROP COLUMN g", [])
     case(db, "UPDATE t SET b = 'w' WHERE id = 1", [])
     case(db, "SELECT * FROM t WHERE id = 1", [(1, 7, "w", "W")])
-    case(db, "ALTER TABLE t DROP COLUMN b", "column is used by a generated column")
+    case(db, "ALTER TABLE t DROP COLUMN b", "cannot drop column b of table t because other objects depend on it")
     shown = db.execute("SHOW CREATE TABLE t")[0][1]
     check('"h" TEXT GENERATED ALWAYS AS (upper(b))' in shown, True, shown)
     db.close()

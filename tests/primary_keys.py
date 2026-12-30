@@ -213,7 +213,7 @@ def fixed(library):
     case("DELETE FROM t WHERE a = 11 AND b = 'x'", [])
     case("SELECT * FROM child", [(None, 99)])
     # Dropping and adding a primary key.
-    case("ALTER TABLE t DROP CONSTRAINT t_pkey", "a foreign key references this PRIMARY KEY")
+    case("ALTER TABLE t DROP CONSTRAINT t_pkey", "cannot drop constraint t_pkey on table t because other")
     case("DROP TABLE child", [])
     case("ALTER TABLE t DROP CONSTRAINT t_pkey", [])
     case(constraints % "t", [])
@@ -247,7 +247,7 @@ def fixed(library):
     case("ALTER TABLE t ADD CONSTRAINT t_pkey UNIQUE (c)", "duplicate constraint name")
     # The table's own INTEGER key drops as any key does (refs_n holds this
     # one), and comes back with a rollback.
-    case("ALTER TABLE n DROP CONSTRAINT n_key", "a foreign key references this PRIMARY KEY")
+    case("ALTER TABLE n DROP CONSTRAINT n_key", "cannot drop constraint n_key on table n because other")
     case("CREATE TABLE free_n (id INTEGER CONSTRAINT free_key PRIMARY KEY)", [])
     case("BEGIN", [])
     case("ALTER TABLE free_n DROP CONSTRAINT free_key", [])
@@ -256,7 +256,12 @@ def fixed(library):
     case(constraints % "free_n", [("free_key", "PRIMARY KEY")])
     case("ALTER TABLE n ADD CONSTRAINT n_key CHECK (v > 0)", "duplicate constraint name")
     case("ALTER TABLE n ADD PRIMARY KEY (v)", "the table already has a primary key")
-    case("ALTER TABLE t DROP COLUMN a", "column is used by a UNIQUE constraint")
+    # A key column goes with its key, as in PostgreSQL; a rollback brings both back.
+    case("BEGIN", [])
+    case("ALTER TABLE t DROP COLUMN a", [])
+    case(constraints % "t", [])
+    case("ROLLBACK", [])
+    case(constraints % "t", [("t_pkey", "PRIMARY KEY")])
     # Upserts on any key.
     case("CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, n INTEGER, UNIQUE (a, b))", [])
     case("INSERT INTO u VALUES (1, 1, 'x', 0)", [])

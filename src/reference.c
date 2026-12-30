@@ -222,6 +222,33 @@ int db_primary_referenced(db_t *db, const db_table_t *t)
     return 0;
 }
 
+/* The first foreign key that needs a key of t: u, or with u NULL the
+ * INTEGER primary key, as db_unique_referenced and db_primary_referenced
+ * judge; 0 when none does. */
+int db_key_dependent(db_t *db, const db_table_t *t, const db_unique_t *u, db_table_t **child, size_t *index)
+{
+    size_t cursor, i;
+    const void *key;
+    void *value;
+    db_table_t *other;
+    db_foreign_key_t *fk;
+    if (!db->foreign_keys) return 0;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        other = *(db_table_t **)value;
+        for (i = 0; i < ds_vec_size(&other->foreign_keys); i++) {
+            fk = fk_at(other, i);
+            if (fk->parent != t) continue;
+            if (u ? is_primary(fk, t) || referenced_key(fk, t) != u : !is_primary(fk, t) || referenced_unique(fk, t))
+                continue;
+            *child = other;
+            *index = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 const char *db_foreign_key_target(const db_foreign_key_t *fk)
 {
     db_unique_t *u;

@@ -176,7 +176,8 @@ def fixed(dsadb, root):
     db.execute("ALTER TABLE p ADD CONSTRAINT p_key PRIMARY KEY (id)")
     db.execute("CREATE TABLE c (pid INTEGER REFERENCES p (id))")
     db.execute("INSERT INTO c VALUES (3)")
-    check("references" in (fails(db, "ALTER TABLE p DROP CONSTRAINT p_key") or ""), True, "a referenced key stays")
+    check("other objects depend on it" in (fails(db, "ALTER TABLE p DROP CONSTRAINT p_key") or ""), True,
+          "a referenced key stays")
     check(fails(db, "INSERT INTO c VALUES (99)") is not None, True, "the foreign key reads the key")
     # TEXT and two columns stay UNIQUE maps; the plans say so.
     db.execute("CREATE TABLE t (name TEXT NOT NULL, a INTEGER NOT NULL, b INTEGER NOT NULL)")

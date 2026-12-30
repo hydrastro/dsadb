@@ -4905,7 +4905,10 @@ static void test_alter_columns(void)
     db_finalize(s);
     expect_error(db, "INSERT INTO t(id, note) VALUES (5, 'too long note')", DB_CONSTRAINT);
     expect_error(db, "SELECT qty FROM t", DB_NOT_FOUND);
-    expect_error(db, "ALTER TABLE t DROP COLUMN id", DB_CONSTRAINT);
+    /* The primary key goes with its column, as in PostgreSQL. */
+    execute(db, "BEGIN");
+    execute(db, "ALTER TABLE t DROP COLUMN id");
+    execute(db, "ROLLBACK");
     expect_error(db, "ALTER TABLE t ADD COLUMN must INT NOT NULL", DB_CONSTRAINT);
     expect_error(db, "ALTER TABLE t ADD COLUMN bad INT PRIMARY KEY", DB_SYNTAX);
     expect_error(db, "ALTER TABLE t ALTER COLUMN missing SET NOT NULL", DB_NOT_FOUND);
@@ -5038,7 +5041,9 @@ static void test_unique_constraints(void)
     CHECK(execute(db, "INSERT INTO u VALUES (7, 'e@x', 7, 7, 7)") == 1);
     /* Column changes shift the constrained positions. */
     execute(db, "ALTER TABLE u ADD COLUMN extra TEXT DEFAULT 'x'");
-    expect_error(db, "ALTER TABLE u DROP COLUMN email", DB_CONSTRAINT);
+    execute(db, "BEGIN");
+    execute(db, "ALTER TABLE u DROP COLUMN email");
+    execute(db, "ROLLBACK");
     execute(db, "CREATE TABLE v(skip INT, k INT UNIQUE)");
     execute(db, "INSERT INTO v VALUES (1, 1), (2, 2)");
     execute(db, "ALTER TABLE v DROP COLUMN skip");
@@ -5774,7 +5779,7 @@ static void test_foreign_keys(void)
     expect_error(db, "DELETE FROM p WHERE id = 3", DB_CONSTRAINT); /* SET DEFAULT 30 would dangle */
     expect_error(db, "DROP TABLE p", DB_CONSTRAINT);
     expect_error(db, "TRUNCATE p", DB_CONSTRAINT);
-    expect_error(db, "ALTER TABLE c DROP COLUMN pid", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE c DROP COLUMN pid", DB_CONSTRAINT); /* tag reads it: CASCADE drops both */
     expect_error(db, "ALTER TABLE p DROP COLUMN u", DB_CONSTRAINT);
     expect_error(db, "CREATE TABLE bad(a INT REFERENCES missing)", DB_NOT_FOUND);
     expect_error(db, "CREATE TABLE bad(a INT REFERENCES p(v))", DB_CONSTRAINT);
@@ -5929,7 +5934,7 @@ static void test_constraint_changes(void)
     expect_error(db, "ALTER TABLE c ADD FOREIGN KEY (pid) REFERENCES p", DB_CONSTRAINT);
     expect_error(db, "ALTER TABLE p DROP CONSTRAINT p_pkey", DB_CONSTRAINT);
     expect_error(db, "ALTER TABLE p DROP CONSTRAINT missing", DB_NOT_FOUND);
-    expect_error(db, "ALTER TABLE p DROP CONSTRAINT pu CASCADE", DB_SYNTAX);
+    expect_error(db, "ALTER TABLE p DROP CONSTRAINT missing CASCADE", DB_NOT_FOUND);
     execute(db, "ALTER TABLE p DROP CONSTRAINT IF EXISTS missing");
     expect_error(db, "ALTER TABLE p ADD PRIMARY KEY (u)", DB_CONSTRAINT);
     execute(db, "BEGIN");
@@ -6087,7 +6092,9 @@ static void test_indexes(void)
     expect_error(db, "CREATE INDEX x ON t (missing)", DB_NOT_FOUND);
     expect_error(db, "CREATE INDEX x ON t (a, a)", DB_CONSTRAINT);
     expect_error(db, "DROP INDEX missing", DB_NOT_FOUND);
-    expect_error(db, "ALTER TABLE t DROP COLUMN a", DB_CONSTRAINT);
+    execute(db, "BEGIN");
+    execute(db, "ALTER TABLE t DROP COLUMN a");
+    execute(db, "ROLLBACK");
     execute(db, "DROP INDEX IF EXISTS missing");
     execute(db, "CREATE INDEX IF NOT EXISTS t_a ON t (b)");
     execute(db, "CREATE UNIQUE INDEX t_u ON t (u)");
@@ -8359,7 +8366,10 @@ static void test_sequences(void)
     execute(db, "ROLLBACK");
     CHECK(execute(db, "INSERT INTO t (v) VALUES ('i')") == 1);
     scalar(db, "SELECT id FROM t WHERE v = 'i'", DB_INTEGER, 1001);
-    expect_error(db, "ALTER TABLE t DROP COLUMN id", DB_CONSTRAINT);
+    execute(db, "BEGIN");
+    execute(db, "ALTER TABLE t DROP COLUMN id");
+    execute(db, "ROLLBACK");
+    scalar(db, "SELECT id FROM t WHERE v = 'i'", DB_INTEGER, 1001);
     expect_error(db, "ALTER TABLE t ALTER COLUMN v RESTART", DB_CONSTRAINT);
     expect_error(db, "CREATE TABLE two(a INT GENERATED ALWAYS AS IDENTITY, b INT GENERATED ALWAYS AS IDENTITY)",
                  DB_CONSTRAINT);

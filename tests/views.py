@@ -497,7 +497,7 @@ def fixed_cases(engine):
     error("UPDATE pay SET yearly = 1", -8, "column yearly of view pay is not updatable")
     error("INSERT INTO pay VALUES ('x', 1, 12)", -8, "column yearly of view pay is not updatable")
     ok("UPDATE pay SET monthly = 5 WHERE who = 'ann' RETURNING *", [("ann", 5, 60)])
-    error("UPDATE pay SET monthly = -1", -8, "CHECK constraint failed: emp_check")
+    error("UPDATE pay SET monthly = -1", -8, "CHECK constraint failed: emp_salary_check")
     error("INSERT INTO pay (monthly) VALUES (1)", -8)
     for view in ("crowd", "pairs", "unique_depts", "top"):
         error("DELETE FROM %s" % view, -8, "view %s is not updatable" % view)

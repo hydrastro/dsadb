@@ -164,7 +164,7 @@ def foreign_probes(cli, work):
         run(cli, *args, "-e", "INSERT INTO a_leaf VALUES (9,NULL,7)", fails="23503")
         run(cli, *args, "-e", "INSERT INTO z_parent VALUES (300,17,19,99)", fails="23503")
         run(cli, *args, "-e", "INSERT INTO m_tree VALUES (9,99)", fails="23503")
-        run(cli, *args, "-e", 'DROP INDEX "Parent Key"', fails="references this UNIQUE index")
+        run(cli, *args, "-e", 'DROP INDEX "Parent Key"', fails="other objects depend on it")
         # Rules still work on an indexed checkpoint read through paged
         # mode. Writer-support for paged ALTER is not asserted here.
         run(cli, *args, "--vacuum-indexed")

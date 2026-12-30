@@ -11862,8 +11862,8 @@ static void alter_columns(parser_t *p)
                 p->stmt->if_exists = 1;
             }
             p->stmt->constraint_name = identifier(p);
-            if (take_keyword(p, "cascade"))
-                parse_fail(p, DB_SYNTAX, "DROP CONSTRAINT ... CASCADE is not supported");
+            /* CASCADE drops the foreign keys that need the key (db.c). */
+            if (take_keyword(p, "cascade")) p->stmt->drop_behavior = DROP_CASCADE;
             else take_keyword(p, "restrict");
             return;
         }

@@ -423,6 +423,17 @@ static db_status_t drop_identity(db_stmt_t *s, db_change_t *change)
     return DB_OK;
 }
 
+/* PostgreSQL's 2BP01 for a key that a foreign key needs, without
+ * CASCADE (db.c drops those with it). */
+static db_status_t key_needed(db_t *db, const db_table_t *t, const char *name, int index)
+{
+    char message[220];
+    if (index) sprintf(message, "cannot drop index %.63s because other objects depend on it", name);
+    else sprintf(message, "cannot drop constraint %.63s on table %.63s because other objects depend on it", name,
+                 db_bare_name(t->name));
+    return db_fail_state(db, "2BP01", DB_CONSTRAINT, 0, message);
+}
+
 db_status_t db_drop_constraint(db_stmt_t *s, db_change_t *change)
 {
     db_t *db;
@@ -458,9 +469,7 @@ db_status_t db_drop_constraint(db_stmt_t *s, db_change_t *change)
         db_unique_t *u;
         u = unique_at(t, i);
         if (u->index || strcmp(u->name, name)) continue;
-        if (db_unique_referenced(db, t, u))
-            return db_fail(db, DB_CONSTRAINT, 0, u->primary ? "a foreign key references this PRIMARY KEY" :
-                           "a foreign key references this UNIQUE constraint");
+        if (db_unique_referenced(db, t, u)) return key_needed(db, t, u->name, 0);
         ds_vec_init(&change->items, sizeof(db_unique_t *), &db->context);
         if (ds_vec_reserve(&change->items, 1) != DS_OK) return db_alloc_error(db);
         ds_vec_erase(&t->uniques, i, NULL);
@@ -489,8 +498,7 @@ db_status_t db_drop_constraint(db_stmt_t *s, db_change_t *change)
         db_keymap_t *kept;
         char *kept_name;
         if (t->disk) return db_fail(db, DB_STATE, 0, "paged database is read-only");
-        if (db_primary_referenced(db, t))
-            return db_fail(db, DB_CONSTRAINT, 0, "a foreign key references this PRIMARY KEY");
+        if (db_primary_referenced(db, t)) return key_needed(db, t, pk, 0);
         kept_name = t->primary_name ? t->primary_name : db_copy(db, pk, strlen(pk));
         kept = kept_name ? (db_keymap_t *)db_alloc(db, sizeof(*kept)) : NULL;
         if (kept) ds_vec_init(&change->items, sizeof(db_keymap_t *), &db->context);
@@ -683,8 +691,7 @@ db_status_t db_drop_index(db_stmt_t *s, db_change_t *change)
         db_unique_t *u;
         u = unique_at(t, i);
         if (!u->index || strcmp(u->name, s->constraint_name)) continue;
-        if (db_unique_referenced(db, t, u))
-            return db_fail(db, DB_CONSTRAINT, 0, "a foreign key references this UNIQUE index");
+        if (db_unique_referenced(db, t, u)) return key_needed(db, t, u->name, 1);
         ds_vec_init(&change->items, sizeof(db_unique_t *), &db->context);
         if (ds_vec_reserve(&change->items, 1) != DS_OK) return db_alloc_error(db);
         ds_vec_erase(&t->uniques, i, NULL);

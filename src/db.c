@@ -6818,6 +6818,8 @@ static db_status_t alter_sequence(db_stmt_t *stmt, db_change_t *record)
     return DB_OK;
 }
 
+static db_status_t column_needed(db_t *db, const char *table, const char *column);
+
 static db_status_t alter_table_columns(db_stmt_t *stmt, db_change_t *record)
 {
     db_column_t *definition;
@@ -6830,9 +6832,10 @@ static db_status_t alter_table_columns(db_stmt_t *stmt, db_change_t *record)
         found = (db_table_t **)ds_rh_map_get(&stmt->db->catalog, &stmt->table_name);
         if (found && db_check_mentions(stmt, *found, stmt->old_column))
             return db_fail(stmt->db, DB_CONSTRAINT, 0, "column is used by a CHECK constraint");
+        if (found && db_generated_mentions(stmt, *found, stmt->old_column) == 1)
+            return column_needed(stmt->db, stmt->table_name, stmt->old_column);
         if (found && db_generated_mentions(stmt, *found, stmt->old_column))
-            return db_fail(stmt->db, DB_CONSTRAINT, 0, db_generated_mentions(stmt, *found, stmt->old_column) == 2 ?
-                           "column is used by an index on an expression" : "column is used by a generated column");
+            return db_fail(stmt->db, DB_CONSTRAINT, 0, "column is used by an index on an expression");
     }
     db_value_clear(&fill);
     if (definition && (definition->clock_default == 1 || db_uuid_time_default(definition)) &&
@@ -7953,21 +7956,105 @@ static db_change_t *push_change(db_t *db)
     return (db_change_t *)ds_vec_back(&db->journal);
 }
 
-/* DROP COLUMN ... CASCADE, before the column goes: the CHECK and UNIQUE
- * constraints, indexes and foreign keys that use the column, here and in
- * the tables that reference it. The primary key, an identity, a period
- * or a generated column that uses the column still refuse the drop. */
-static db_status_t cascade_column(db_stmt_t *stmt)
+static db_status_t column_dependents(db_stmt_t *stmt);
+static db_status_t write_changes(db_stmt_t *stmt);
+
+/* DROP COLUMN ... CASCADE: the generated columns that read the column go
+ * first, each with its own constraints and indexes, as PostgreSQL's. */
+static db_status_t drop_generated_readers(db_stmt_t *stmt)
+{
+    db_table_t **found;
+    const db_generated_t *g;
+    const db_column_t *c;
+    char *dropped, *name;
+    size_t i;
+    db_status_t status;
+    dropped = stmt->old_column;
+    status = DB_OK;
+    for (;;) {
+        found = (db_table_t **)ds_rh_map_get(&stmt->db->catalog, &stmt->table_name);
+        if (!found || (*found)->view_text) break;
+        name = NULL;
+        for (i = 0; !name && i < ds_vec_size(&(*found)->generated); i++) {
+            g = (const db_generated_t *)ds_vec_at(&(*found)->generated, i);
+            c = (const db_column_t *)ds_vec_at(&(*found)->columns, g->column);
+            if (db_hidden_column(c) || !strcmp(c->name, dropped) || !db_text_mentions(stmt, g->text, dropped)) continue;
+            name = db_arena_copy(stmt, c->name, strlen(c->name));
+            if (!name) status = db_alloc_error(stmt->db);
+        }
+        if (!name) break;
+        stmt->old_column = name;
+        status = column_dependents(stmt);
+        if (status == DB_OK) status = write_changes(stmt);
+        stmt->old_column = dropped;
+        if (status != DB_OK) break;
+    }
+    return status;
+}
+
+/* DROP CONSTRAINT ... CASCADE, before the key goes: the foreign keys
+ * that need it, of any table. */
+static db_status_t key_dependents(db_stmt_t *stmt)
+{
+    db_t *db;
+    db_table_t **found, *t, *child;
+    db_unique_t *u;
+    db_change_t *record;
+    const char *key;
+    char pk[72];
+    size_t i, at;
+    db_status_t status;
+    db = stmt->db;
+    key = stmt->table_name;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+    if (!found || !stmt->constraint_name) return DB_OK;
+    t = *found;
+    u = NULL;
+    for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+        u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
+        if (!u->index && !strcmp(u->name, stmt->constraint_name)) break;
+    }
+    if (i == ds_vec_size(&t->uniques)) {
+        u = NULL;
+        if (t->primary == DB_NONE) return DB_OK;
+        db_primary_name(t, pk);
+        if (strcmp(pk, stmt->constraint_name)) return DB_OK;
+    }
+    while (db_key_dependent(db, t, u, &child, &at)) {
+        record = push_change(db);
+        if (!record) return db_alloc_error(db);
+        status = db_drop_foreign_key(db, child, at, record);
+        if (status != DB_OK) { ds_vec_pop(&db->journal, NULL); return status; }
+    }
+    return DB_OK;
+}
+
+/* PostgreSQL's 2BP01 for DROP COLUMN without CASCADE: something outside
+ * the table's own constraints and indexes needs the column. */
+static db_status_t column_needed(db_t *db, const char *table, const char *column)
+{
+    char message[200];
+    sprintf(message, "cannot drop column %.63s of table %.63s because other objects depend on it", column,
+            db_bare_name(table));
+    return db_fail_state(db, "2BP01", DB_CONSTRAINT, 0, message);
+}
+
+/* DROP COLUMN, before the column goes, as PostgreSQL's: the table's own
+ * CHECK constraints that read it, its identity, its keys (the primary
+ * key, UNIQUE and EXCLUDE constraints) and indexes that hold it and its
+ * foreign keys on it go with it; other tables' foreign keys that
+ * reference it need CASCADE, which drops them too (2BP01 without). */
+static db_status_t column_dependents(db_stmt_t *stmt)
 {
     db_t *db;
     db_table_t **found, *t, *other, *saved;
     db_change_t *record;
     const char *key;
-    char *saved_name;
+    char *saved_name, pk[72];
     const void *k;
     void *v;
     size_t cursor, i, j, column;
-    int uses;
+    int uses, referenced;
     db_status_t status;
     db = stmt->db;
     key = stmt->table_name;
@@ -7984,10 +8071,12 @@ static db_status_t cascade_column(db_stmt_t *stmt)
         for (i = 0; i < ds_vec_size(&other->foreign_keys); i++) {
             db_foreign_key_t *fk;
             fk = *(db_foreign_key_t **)ds_vec_at(&other->foreign_keys, i);
-            for (uses = 0, j = 0; j < fk->count; j++)
-                if ((fk->parent == t && fk->parent_columns[j] == column) || (other == t && fk->columns[j] == column))
-                    uses = 1;
-            if (!uses) continue;
+            for (uses = referenced = 0, j = 0; j < fk->count; j++) {
+                if (fk->parent == t && fk->parent_columns[j] == column) referenced = 1;
+                if (other == t && fk->columns[j] == column) uses = 1;
+            }
+            if (!uses && !referenced) continue;
+            if (other != t && stmt->drop_behavior != DROP_CASCADE) return column_needed(db, t->name, stmt->old_column);
             record = push_change(db);
             if (!record) return db_alloc_error(db);
             status = db_drop_foreign_key(db, other, i--, record);
@@ -8011,12 +8100,40 @@ static db_status_t cascade_column(db_stmt_t *stmt)
         if (status != DB_OK) ds_vec_pop(&db->journal, NULL);
         else i--;
     }
+    if (status == DB_OK && t->identity && t->identity_column == column) {
+        /* An identity column: its generator goes first (DROP IDENTITY). */
+        char *target;
+        int add;
+        record = push_change(db);
+        if (!record) status = db_alloc_error(db);
+        else {
+            target = stmt->identity_target;
+            add = stmt->identity_add;
+            stmt->identity_target = stmt->old_column;
+            stmt->identity_add = -1;
+            status = db_drop_constraint(stmt, record);
+            stmt->identity_target = target;
+            stmt->identity_add = add;
+            if (status != DB_OK) ds_vec_pop(&db->journal, NULL);
+        }
+    }
+    if (status == DB_OK && t->primary == column) {
+        /* The INTEGER primary key's column: the key goes first. */
+        record = push_change(db);
+        if (!record) status = db_alloc_error(db);
+        else {
+            db_primary_name(t, pk);
+            stmt->constraint_name = pk;
+            status = db_drop_constraint(stmt, record);
+            if (status != DB_OK) ds_vec_pop(&db->journal, NULL);
+        }
+    }
     for (i = 0; status == DB_OK && i < ds_vec_size(&t->uniques); i++) {
         db_unique_t *u;
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
         for (uses = 0, j = 0; j < u->count; j++) if (u->columns[j] == column) uses = 1;
         for (j = 0; j < u->include_count; j++) if (u->include[j] == column) uses = 1;
-        if (!uses || u->primary) continue;
+        if (!uses) continue;
         record = push_change(db);
         if (!record) { status = db_alloc_error(db); break; }
         stmt->constraint_name = u->name;
@@ -8126,11 +8243,8 @@ static db_status_t drop_dependents(db_stmt_t *stmt, size_t mark)
             if (found < 0) return db_alloc_error(db);
         }
         if (!found) return DB_OK;
-        if (stmt->drop_behavior != DROP_CASCADE && stmt->kind == ST_DROP_COLUMN) {
-            sprintf(message, "%s %.63s depends on column %.63s; use DROP COLUMN ... CASCADE",
-                    db_is_trigger(t) ? "trigger" : "view", t->name, stmt->old_column);
-            return db_fail(db, DB_CONSTRAINT, 0, message);
-        }
+        if (stmt->drop_behavior != DROP_CASCADE && stmt->kind == ST_DROP_COLUMN)
+            return column_needed(db, stmt->table_name, stmt->old_column);
         if (stmt->drop_behavior != DROP_CASCADE) {
             sprintf(message, "%s %.63s depends on %.63s; use DROP ... CASCADE",
                     db_is_trigger(t) ? "trigger" : "view", t->name, dropped);
@@ -8448,11 +8562,19 @@ static db_status_t execute_changes(db_stmt_t *stmt)
             return db_fail(db, DB_STATE, 0, "the view's INSTEAD OF triggers changed; prepare again");
         if (instead) return execute_instead(stmt);
     }
+    if (stmt->kind == ST_DROP_CONSTRAINT && stmt->drop_behavior == DROP_CASCADE) {
+        implicit = begin_implicit(db);
+        mark = ds_vec_size(&db->journal);
+        status = key_dependents(stmt);
+        if (status == DB_OK) status = write_changes(stmt);
+        return end_implicit(db, implicit, mark, status);
+    }
     if (stmt->kind == ST_DROP_COLUMN) {
         /* Views and triggers that need the column are refused or dropped. */
         implicit = begin_implicit(db);
         mark = ds_vec_size(&db->journal);
-        status = stmt->drop_behavior == DROP_CASCADE ? cascade_column(stmt) : DB_OK;
+        status = stmt->drop_behavior == DROP_CASCADE ? drop_generated_readers(stmt) : DB_OK;
+        if (status == DB_OK) status = column_dependents(stmt);
         if (status == DB_OK) status = write_changes(stmt);
         if (status == DB_OK) status = drop_dependents(stmt, mark);
         return end_implicit(db, implicit, mark, status);
