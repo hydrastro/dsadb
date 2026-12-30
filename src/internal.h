@@ -1167,6 +1167,9 @@ typedef enum db_op {
      * jsonb_object_agg's argument: items(j, kind), the n-th member's key,
      * value or text (key order) or element, and the (key, value) pair. */
     OP_JSONB_ITEMS, OP_JSONB_ITEM_KEY, OP_JSONB_ITEM_VALUE, OP_JSONB_ITEM_TEXT, OP_JSONB_PAIR,
+    /* json_split(j, kind): a json value's items read once, as a JSONB
+     * array those queries read by position (jsonb_sql.c). */
+    OP_JSON_SPLIT,
     OP_JSON_IN,                    /* CAST(x AS json): a document's text, or a string checked as JSON. */
     OP_TO_JSONB,
     OP_PAIR,                       /* Binary set function arguments (Y, X). */

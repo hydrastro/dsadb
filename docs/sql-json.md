@@ -401,7 +401,10 @@ do: `->`, `#>` and `json_extract_path` give the part's text exactly
 and the `_text` forms a string's own text, `json_each`,
 `json_array_elements` and `json_object_keys` take the members in their
 order with repeated keys kept (`->` finds the last), and
-`json_strip_nulls` writes the rest compactly. A quoted string given to
+`json_strip_nulls` writes the rest compactly. `json_each` and its kin
+read the value's items once, into a JSONB array the query reads by
+position, so a value of many items costs time in proportion to its
+length. A quoted string given to
 `json_typeof`, `json_array_length`, `json_extract_path[_text]` or
 `json_strip_nulls` is a json value. `json_scalar` gives json. The
 errors (22023 for a part of the wrong kind, 22P02 for text that is no

@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def load(path, name="dsadb"):
@@ -952,6 +953,20 @@ def json_reads(dsadb):
          'cannot call json_object_keys on a scalar')
     case(db, 'SELECT \'{"a":\'::json -> \'a\'',
          'invalid input syntax for type json')
+    db.close()
+    # A long value's items are read once, not once for each of them.
+    db = dsadb.connect(memory_limit=256 << 20)
+    started = time.monotonic()
+    case(db, ("SELECT count(*), sum(value::text::integer), max(o) FROM json_array_elements(('[' || repeat('1, ', "
+              "59999) || '1]')::json) WITH ORDINALITY AS e (value, o)"),
+         [(60000, 60000, 60000)])
+    case(db, ("SELECT count(*), count(DISTINCT key), sum(value::integer) FROM json_each_text((SELECT '{' || "
+              "string_agg('\"k' || (i % 30000) || '\": ' || i, ', ') || '}' FROM generate_series(1, 60000) AS g "
+              "(i))::json)"),
+         [(60000, 30000, 1800030000)])
+    elapsed = time.monotonic() - started
+    if elapsed > 30:
+        raise AssertionError("json items of a long value took %.1f s" % elapsed)
     db.close()
 
 

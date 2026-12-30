@@ -4067,6 +4067,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "jsonb_exists_any", OP_JSONB_EXISTS_ANY, 2, 2 }, { "jsonb_exists_all", OP_JSONB_EXISTS_ALL, 2, 2 },
         { "dsadb_jsonb_items", OP_JSONB_ITEMS, 2, 2 }, { "dsadb_jsonb_key", OP_JSONB_ITEM_KEY, 2, 2 },
         { "dsadb_jsonb_value", OP_JSONB_ITEM_VALUE, 2, 2 }, { "dsadb_jsonb_text", OP_JSONB_ITEM_TEXT, 2, 2 },
+        { "dsadb_json_split", OP_JSON_SPLIT, 2, 2 },
         { "jsonb_contains", OP_JSONB_CONTAINS, 2, 2 }, { "jsonb_contained", OP_JSONB_CONTAINED, 2, 2 },
         { "jsonb_concat", OP_JSONB_CONCAT, 2, 2 },
         { "jsonb_path_exists", OP_JSONB_PATH_EXISTS_FN, 2, 4 }, { "jsonb_path_match", OP_JSONB_PATH_MATCH_FN, 2, 4 },
@@ -17446,7 +17447,9 @@ static db_derived_t *options_source(parser_t *p, char **alias_out)
  *    FROM (SELECT (j) AS "jsonb value") AS "jsonb values", LATERAL
  *    (SELECT "jsonb position" FROM generate_series(1, COALESCE(
  *     dsadb_jsonb_items("jsonb value", kind), 0)) AS ...) AS ...)
- * with a key, a value or its text as the function gives them. */
+ * with a key, a value or its text as the function gives them. The json_
+ * spellings read dsadb_json_split(CAST((j) AS JSON), kind) as the
+ * document: its items' texts, read once (jsonb_sql.c). */
 /* Whether n bytes of text are a lowercase word, in any case. */
 static int ascii_word(const char *text, const char *word, size_t n)
 {
@@ -17713,7 +17716,17 @@ static db_derived_t *jsonb_set_source(parser_t *p, char **alias)
         "dsadb_jsonb_key(\"jsonb value\", \"jsonb position\")",
         "dsadb_jsonb_value(\"jsonb value\", \"jsonb position\")"};
     static const char *const kinds[] = {"0", "0", "1", "2", "3", "0"};
-    /* The json spellings read the json value as written (jsonb_sql.c). */
+    /* The json spellings read the json value as written, its items once
+     * (json_split, jsonb_sql.c): an element's or a value's text, a key
+     * then its value for each member. */
+    static const char *const json_columns[] = {
+        "CAST(dsadb_jsonb_text(\"jsonb value\", \"jsonb position\") AS JSON)",
+        "dsadb_jsonb_text(\"jsonb value\", \"jsonb position\")",
+        "dsadb_jsonb_text(\"jsonb value\", 2 * \"jsonb position\" - 1), "
+        "CAST(dsadb_jsonb_text(\"jsonb value\", 2 * \"jsonb position\") AS JSON)",
+        "dsadb_jsonb_text(\"jsonb value\", 2 * \"jsonb position\" - 1), "
+        "dsadb_jsonb_text(\"jsonb value\", 2 * \"jsonb position\")",
+        "dsadb_jsonb_text(\"jsonb value\", \"jsonb position\")"};
     static const char *const json_kinds[] = {"10", "11", "12", "13", "14"};
     static const char *const fixed[][2] = {{"value", NULL}, {"value", NULL}, {"key", "value"}, {"key", "value"},
                                            {"jsonb_object_keys", NULL}, {"jsonb_path_query", NULL}};
@@ -17773,14 +17786,14 @@ static db_derived_t *jsonb_set_source(parser_t *p, char **alias)
                                    kind < 4 ? (kind == 2 ? "jsonb_each" : "jsonb_each_text") :
                                    kind == 4 ? "jsonb_object_keys" : "jsonb_path_query");
     if (p->status != DB_OK) return NULL;
-    size = 640 + 2 * strlen(*alias) + (end - begin);
+    size = 900 + 2 * strlen(*alias) + (end - begin);
     for (i = 0; i < width; i++) size += 2 * strlen(names[i]) + 4;
     text = (char *)db_arena_alloc(p->stmt, size);
     if (!text) { p->status = db_alloc_error(p->stmt->db); return NULL; }
     at = append_word(text, "(SELECT ");
-    at = append_word(at, columns[kind]);
+    at = append_word(at, json ? json_columns[kind] : columns[kind]);
     if (ordinality) at = append_word(at, ", CAST(\"jsonb position\" AS BIGINT)");
-    at = append_word(at, " FROM (SELECT CAST((");
+    at = append_word(at, json ? " FROM (SELECT dsadb_json_split(CAST((" : " FROM (SELECT CAST((");
     if (kind == 5) at = append_word(at, "jsonb_path_query_array(");
     map.count = 1;
     map.start = start;
@@ -17789,11 +17802,16 @@ static db_derived_t *jsonb_set_source(parser_t *p, char **alias)
     map.size[0] = end - begin;
     at = append_text(at, p->sql + begin, end - begin, 0);
     if (kind == 5) at = append_word(at, ")");
-    at = append_word(at, json ? ") AS JSON)" : ") AS JSONB)");
+    if (json) {
+        at = append_word(at, ") AS JSON), ");
+        at = append_word(at, json_kinds[kind]);
+        at = append_word(at, ")");
+    } else at = append_word(at, ") AS JSONB)");
     at = append_word(at, " AS \"jsonb value\") AS \"jsonb values\", LATERAL (SELECT \"jsonb position\" FROM "
                          "generate_series(1, COALESCE(dsadb_jsonb_items(\"jsonb value\", ");
-    at = append_word(at, json ? json_kinds[kind] : kinds[kind]);
-    at = append_word(at, "), 0)) AS \"jsonb series\"(\"jsonb position\")) AS \"jsonb positions\") AS ");
+    at = append_word(at, json ? "0" : kinds[kind]);
+    at = append_word(at, json && (kind == 2 || kind == 3) ? "), 0) / 2" : "), 0)");
+    at = append_word(at, ") AS \"jsonb series\"(\"jsonb position\")) AS \"jsonb positions\") AS ");
     at = append_text(at, *alias, strlen(*alias), 1);
     at = append_word(at, " (");
     for (i = 0; i < width; i++) {

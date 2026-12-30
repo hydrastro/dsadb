@@ -38,7 +38,7 @@ int db_jsonb_argument(int op, size_t k)
     case OP_JSONB_PATH_QUERY_FIRST: case OP_JSONB_PATH_QUERY_ARRAY:
         /* The target, the path (text), $variables, silent. */
         return k == 0 || k == 2 ? DB_JSONB : DB_NULL;
-    case OP_JSONPATH_IN: case OP_JSON_IN:
+    case OP_JSONPATH_IN: case OP_JSON_IN: case OP_JSON_SPLIT:
         return DB_NULL;
     default:
         return k == 0 ? DB_JSONB : DB_NULL;
@@ -88,6 +88,8 @@ static int other_argument(int op, size_t k, int actual)
         return loose(actual, DB_INTEGER) || actual == DB_BIGINT;
     case OP_JSON_IN:
         return loose(actual, DB_TEXT) || actual == DB_JSONB;
+    case OP_JSON_SPLIT:
+        return k ? loose(actual, DB_INTEGER) : loose(actual, DB_TEXT) || actual == DB_JSONB;
     default:
         return loose(actual, DB_TEXT);
     }
@@ -1834,6 +1836,100 @@ static db_status_t jt_item(db_stmt_t *s, const db_instruction_t *ins, const jt_t
     return DB_OK;
 }
 
+/* json_split (j, kind): the items of a json value read once, into a
+ * JSONB array the query reads by position, refused as PostgreSQL's are:
+ * for 10 json_array_elements, 15 json_populate_recordset and 16
+ * json_to_recordset (each element an object) its elements' texts as
+ * written; for 11 json_array_elements_text as ->> reads them (a string's
+ * text, null as null); for 12 json_each and 13 json_each_text each
+ * member's key, then its value so; for 14 json_object_keys the keys. Of
+ * a JSONB document, 17 jsonb_populate_recordset and 18
+ * jsonb_to_recordset check it is an array of objects, and give it. */
+static db_status_t text_document(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *text,
+                                 db_value_t *out);
+
+static db_status_t json_split(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    static const char *const sets[] = {"json_populate_recordset", "json_to_recordset", "jsonb_populate_recordset",
+                                       "jsonb_to_recordset"};
+    char message[96];
+    jt_item_t it;
+    jbuild_t b;
+    jt_t root, x;
+    db_value_t count;
+    db_status_t status;
+    size_t at;
+    long kind;
+    int k, first, valid, object;
+    kind = args[1].type == DB_INTEGER ? args[1].u.basic.integer : 0;
+    if (kind < 10 || kind > 18) return db_fail(s->db, DB_ERROR, ins->offset, "unknown json_split kind");
+    if (kind >= 17) {
+        db_value_t document;
+        db_jsonb_t doc, e;
+        size_t i, n;
+        if (args[0].type == DB_TEXT) {
+            status = text_document(s, ins, &args[0], &document);
+            if (status != DB_OK) return status;
+            db_jsonb_of(&document, &doc);
+        } else db_jsonb_of(&args[0], &doc);
+        if (db_jsonb_kind(&doc) != DB_JSONB_ARRAY) {
+            sprintf(message, "cannot call %s on a non-array", sets[kind - 15]);
+            return refuse(s, ins, message);
+        }
+        n = db_jsonb_count(&doc);
+        for (i = 0; i < n; i++)
+            if (!db_jsonb_element(&doc, i, &e) || db_jsonb_kind(&e) != DB_JSONB_OBJECT) {
+                sprintf(message, "argument of %s must be an array of objects", sets[kind - 15]);
+                return refuse(s, ins, message);
+            }
+        return part(s, &doc, out);
+    }
+    if (args[0].type != DB_TEXT) return db_fail(s->db, DB_TYPE, ins->offset, "json_split reads a json value");
+    root.s = args[0].u.basic.text.data;
+    root.n = args[0].u.basic.text.size;
+    valid = db_json_valid(s->db, root.s, root.n);
+    if (valid < 0) return db_alloc_error(s->db);
+    if (!valid) return db_fail_state(s->db, "22P02", DB_TYPE, ins->offset, "invalid input syntax for type json");
+    root.start = 0;
+    root.end = jt_end(root.s, root.n, &root.start);
+    k = jt_kind(&root);
+    if (kind <= 14) {
+        status = jt_items(s, ins, &root, kind, &count);
+        if (status != DB_OK) return status;
+    } else if (k != DB_JSONB_ARRAY) {
+        sprintf(message, "cannot call %s on %s", sets[kind - 15], k == DB_JSONB_OBJECT ? "an object" : "a scalar");
+        return refuse(s, ins, message);
+    }
+    object = k == DB_JSONB_OBJECT;
+    builder(s, &b);
+    put(&b, "[", 1);
+    first = 1;
+    at = root.start + 1;
+    x = root;
+    while (!b.failed && jt_next(root.s, root.end, object, &at, &it)) {
+        x.start = it.value;
+        x.end = it.value_end;
+        if (kind >= 15 && jt_kind(&x) != DB_JSONB_OBJECT) {
+            drop(&b);
+            sprintf(message, "argument of %s must be an array of objects", sets[kind - 15]);
+            return refuse(s, ins, message);
+        }
+        if (object) {
+            /* A key as written: a JSON string, its escapes read once
+             * the array is encoded. */
+            comma(&b, &first);
+            put(&b, root.s + it.key, it.key_end - it.key);
+            if (kind == 14) continue;
+        }
+        comma(&b, &first);
+        if ((kind == 11 || kind == 13) && (jt_kind(&x) == DB_JSONB_STRING || jt_kind(&x) == DB_JSONB_NULL))
+            put(&b, root.s + x.start, x.end - x.start);
+        else put_string(&b, root.s + x.start, x.end - x.start);
+    }
+    put(&b, "]", 1);
+    return finish(s, &b, ins->offset, out);
+}
+
 /* The reads of a json value, its text as written (22P02 if it is no
  * JSON); NULL where nothing is there. */
 static db_status_t json_text_read(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
@@ -1996,6 +2092,7 @@ db_status_t db_jsonb_function(db_stmt_t *s, const db_instruction_t *ins, const d
     if (op == OP_TO_JSONB || op == OP_TO_JSON || op == OP_ROW_TO_JSON) return build(s, ins, args, out);
     if (op == OP_JSON_OBJECT_ARRAYS) return object_of_arrays(s, ins, args, out);
     if (op == OP_JSON_IN) return json_in(s, ins, &args[0], out);
+    if (op == OP_JSON_SPLIT) return json_split(s, ins, args, out);
     if (op >= OP_JSONB_PATH_EXISTS && op <= OP_JSONPATH_IN) return db_jsonpath_function(s, ins, args, out);
     /* A json value's reads: its text as written. */
     if (args[0].type == DB_TEXT && json_text_reader(op) && op != OP_JSONB_PRETTY &&
