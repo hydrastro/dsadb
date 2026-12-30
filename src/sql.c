@@ -25550,11 +25550,633 @@ static void recursive_first(parser_t *p)
     j->derived = NULL;
 }
 
+/* ---- set-returning calls of a grouped query ----------------------------
+ *
+ * PostgreSQL expands a select list's set-returning calls after grouping
+ * and windows: SELECT a, generate_series(1, a) FROM t GROUP BY a gives
+ * each group's rows, SELECT unnest(array_agg(v)) FROM t the aggregate's
+ * elements. Such a query, each call a whole item, is read as
+ *
+ *   SELECT "dsadb grouped"."dsadb c1", generate_series(1, "dsadb grouped"."dsadb c2")
+ *   FROM (SELECT a, a FROM t GROUP BY a) AS "dsadb grouped"("dsadb c1", "dsadb c2")
+ *
+ * the other items and the calls' arguments computed by the grouped query
+ * in their order (so its parameters keep theirs), a literal argument
+ * left where it is (INTERVAL '1 day', 2), and the select list's names
+ * those the items have. */
+
+#define GROUPED_ITEMS 64
+
+static void select_rows(parser_t *p);
+
+/* Whether p is a call of an aggregate function. */
+static int aggregate_word(const parser_t *p)
+{
+    static const char *const words[] = {
+        "count", "sum", "avg", "min", "max", "array_agg", "string_agg", "listagg", "json_agg", "jsonb_agg",
+        "json_object_agg", "jsonb_object_agg", "bool_and", "bool_or", "every", "bit_and", "bit_or", "bit_xor",
+        "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp", "corr", "covar_pop",
+        "covar_samp", "regr_slope", "regr_intercept", "regr_count", "regr_r2", "regr_avgx", "regr_avgy",
+        "regr_sxx", "regr_syy", "regr_sxy", "percentile_cont", "percentile_disc", "mode", "median",
+        "range_agg", "range_intersect_agg", "collect", "fusion", "intersection", "count_if",
+        "approx_count_distinct", "any_value", "xmlagg"
+    };
+    size_t i;
+    if (p->token != TK_NAME || p->quoted || !followed_by(p, TK_LPAREN, NULL)) return 0;
+    for (i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+        if (keyword(p, words[i])) return 1;
+    return 0;
+}
+
+/* Whether look ends a query's select list or body here (prev: the token
+ * before it, so that IS DISTINCT FROM goes on). */
+static int grouped_list_end(const parser_t *look, int body, int prev_distinct)
+{
+    if (look->token == TK_END || look->token == TK_SEMI) return 1;
+    if (look->token != TK_NAME || look->quoted) return 0;
+    if (keyword(look, "for") && (followed_by(look, TK_END, "system_time") || followed_by(look, TK_END, "portion")))
+        return 0;
+    return (!body && ((keyword(look, "from") && !prev_distinct) || keyword(look, "where") ||
+                      keyword(look, "group") || keyword(look, "having") || keyword(look, "window") ||
+                      keyword(look, "qualify") || keyword(look, "into"))) ||
+           keyword(look, "order") || keyword(look, "limit") || keyword(look, "offset") ||
+           keyword(look, "fetch") || keyword(look, "union") || keyword(look, "intersect") ||
+           keyword(look, "except") || keyword(look, "for");
+}
+
+/* Past the parenthesized or bracketed group at look's "(" or "[". */
+static void grouped_skip(parser_t *look)
+{
+    size_t depth;
+    depth = 0;
+    do {
+        if (look->token == TK_LPAREN || look->token == TK_LBRACKET) depth++;
+        else if (look->token == TK_RPAREN || look->token == TK_RBRACKET) depth--;
+        advance(look);
+    } while (look->status == DB_OK && depth && look->token != TK_END);
+}
+
+static int opens(const parser_t *look)
+{
+    return look->token == TK_LPAREN || look->token == TK_LBRACKET;
+}
+
+static int closes(const parser_t *look)
+{
+    return look->token == TK_RPAREN || look->token == TK_RBRACKET;
+}
+
+/* Whether look is :: (two colons). */
+static int cast_colons(const parser_t *look)
+{
+    return look->token == TK_COLON && look->end < look->size && look->sql[look->end] == ':';
+}
+
+/* Whether an argument's text, look to end, is a literal alone: a number
+ * or string (perhaps signed or typed, INTERVAL '1 day'), NULL, TRUE or
+ * FALSE, cast with :: to a type. */
+static int literal_argument(parser_t look, size_t end)
+{
+    if (look.token == TK_MINUS || look.token == TK_PLUS) advance(&look);
+    if (look.token == TK_NUMBER || look.token == TK_WIDE || look.token == TK_DECIMAL || look.token == TK_FLOAT ||
+        look.token == TK_STRING)
+        advance(&look);
+    else if (look.token == TK_NAME && !look.quoted &&
+             (keyword(&look, "null") || keyword(&look, "true") || keyword(&look, "false")))
+        advance(&look);
+    else if (look.token == TK_NAME && !look.quoted && followed_by(&look, TK_STRING, NULL)) {
+        advance(&look);
+        advance(&look);
+        /* INTERVAL '1' DAY [TO SECOND] */
+        while (look.status == DB_OK && look.start < end && look.token == TK_NAME && !look.quoted &&
+               (keyword(&look, "year") || keyword(&look, "month") || keyword(&look, "day") ||
+                keyword(&look, "hour") || keyword(&look, "minute") || keyword(&look, "second") ||
+                keyword(&look, "to")))
+            advance(&look);
+    } else return 0;
+    while (look.status == DB_OK && look.start < end && cast_colons(&look)) {
+        advance(&look);
+        advance(&look);
+        if (look.token != TK_NAME) return 0;
+        advance(&look);
+        if (look.token == TK_LPAREN) grouped_skip(&look);
+    }
+    return look.status == DB_OK && look.start >= end;
+}
+
+/* Whether text, start to end, calls a set-returning function at its own
+ * level (not in a nested query). */
+static int calls_srf(const parser_t *p, size_t start, size_t end)
+{
+    parser_t look;
+    look = *p;
+    look.position = start;
+    advance(&look);
+    while (look.status == DB_OK && look.start < end && look.token != TK_END) {
+        if (look.token == TK_LPAREN) {
+            parser_t after;
+            after = look;
+            advance(&after);
+            if (starts_query(&after) || keyword(&after, "values")) {
+                grouped_skip(&look);
+                continue;
+            }
+        }
+        if (srf_name(&look) && followed_by(&look, TK_LPAREN, NULL)) return 1;
+        advance(&look);
+    }
+    return look.status != DB_OK;
+}
+
+/* Whether text, start to end, holds a parameter (? or $n). */
+static int has_parameter(const parser_t *p, size_t start, size_t end)
+{
+    parser_t look;
+    look = *p;
+    look.position = start;
+    advance(&look);
+    while (look.status == DB_OK && look.start < end && look.token != TK_END) {
+        if (look.token == TK_PARAMETER) return 1;
+        advance(&look);
+    }
+    return 0;
+}
+
+/* Whether an item is a parameter alone, perhaps with an alias. */
+static int bare_parameter(const parser_t *p, size_t start, size_t end)
+{
+    parser_t look;
+    look = *p;
+    look.position = start;
+    advance(&look);
+    if (look.status != DB_OK || look.token != TK_PARAMETER) return 0;
+    advance(&look);
+    if (look.token == TK_NAME && !look.quoted && keyword(&look, "as")) advance(&look);
+    if (look.token == TK_NAME) advance(&look);
+    return look.status == DB_OK && look.start >= end;
+}
+
+/* The text of a call's arguments into the outer list (literals) or the
+ * grouped query's (the rest, each a column), between its parentheses at
+ * open and close. 0 for named or VARIADIC arguments. */
+static int grouped_arguments(parser_t *p, size_t open, size_t close, text_buffer_t *outer, text_buffer_t *inner,
+                             size_t *columns, int *inner_parameter)
+{
+    parser_t look;
+    size_t depth, start;
+    int first;
+    look = *p;
+    look.position = open + 1;
+    advance(&look);
+    first = 1;
+    while (look.status == DB_OK && look.start < close) {
+        int named;
+        start = look.start;
+        depth = 0;
+        named = keyword(&look, "variadic");
+        while (look.status == DB_OK && look.start < close && (depth || look.token != TK_COMMA)) {
+            if (opens(&look)) depth++;
+            else if (closes(&look)) depth--;
+            else if (!depth && look.token == TK_EQ && look.end < look.size && look.sql[look.end] == '>') named = 1;
+            else if (!depth && look.token == TK_COLON && look.end < look.size && look.sql[look.end] == '=') named = 1;
+            advance(&look);
+        }
+        if (look.status != DB_OK || named) return 0;
+        if (!first) text_put(outer, ", ");
+        first = 0;
+        {
+            parser_t arg;
+            size_t end;
+            end = look.start < close ? look.start : close;
+            while (end > start && space((unsigned char)p->sql[end - 1])) end--;
+            arg = *p;
+            arg.position = start;
+            advance(&arg);
+            if (literal_argument(arg, end)) text_add(outer, p->sql + start, end - start);
+            else if (bare_parameter(p, start, end)) {
+                /* Where it is, typed by the call, while it keeps its place. */
+                if (p->sql[start] == '?' && *inner_parameter) return 0;
+                text_add(outer, p->sql + start, end - start);
+            } else if (calls_srf(p, start, end)) return 0;
+            else {
+                char name[48];
+                if (p->sql[start] != '$' && has_parameter(p, start, end)) *inner_parameter = 1;
+                if (*columns) text_put(inner, ", ");
+                text_add(inner, p->sql + start, end - start);
+                sprintf(name, "\"dsadb grouped\".\"dsadb c%lu\"", (unsigned long)++*columns);
+                text_put(outer, name);
+            }
+        }
+        if (look.token == TK_COMMA) advance(&look);
+    }
+    return look.status == DB_OK;
+}
+
+/* Words an item may use outside its calls that name no column: CASE
+ * and the like, types, interval fields, the words of EXTRACT, TRIM,
+ * SUBSTRING, OVERLAY and POSITION. */
+static int grouped_word(const parser_t *p)
+{
+    static const char *const words[] = {
+        "case", "when", "then", "else", "end", "and", "or", "not", "is", "null", "true", "false", "in",
+        "between", "like", "ilike", "similar", "escape", "at", "time", "zone", "distinct", "from", "array",
+        "row", "cast", "as", "with", "without", "precision", "varying", "unknown", "symmetric", "asymmetric",
+        "year", "month", "day", "hour", "minute", "second", "to", "epoch", "dow", "doy", "isodow", "isoyear",
+        "week", "quarter", "decade", "century", "millennium", "microseconds", "milliseconds", "julian",
+        "timezone", "timezone_hour", "timezone_minute", "both", "leading", "trailing", "for", "placing",
+        "collate", "interval", "date", "timestamp", "local"
+    };
+    size_t i;
+    if (p->quoted) return 0;
+    for (i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+        if (keyword(p, words[i])) return 1;
+    return 0;
+}
+
+/* Whether a token ends a value (an alias may follow it). */
+static int value_token(int token)
+{
+    return token == TK_RPAREN || token == TK_RBRACKET || token == TK_STRING || token == TK_NUMBER ||
+           token == TK_DECIMAL || token == TK_FLOAT || token == TK_WIDE || token == TK_NAME;
+}
+
+/* An item with set-returning calls into the outer list: the calls with
+ * their arguments as grouped_arguments writes them, and what else of the
+ * rows it reads (a column, an aggregate call, a parameter, a subquery) a
+ * column of the grouped query; the rest (operators, CASE, casts, scalar
+ * functions of them, an alias) as it is. 0 if it cannot be. */
+static int grouped_item(parser_t *p, size_t start, size_t end, text_buffer_t *outer, text_buffer_t *inner,
+                        size_t *columns, int *inner_parameter)
+{
+    parser_t look;
+    size_t copied;
+    int prev, after_as;
+    look = *p;
+    look.position = start;
+    advance(&look);
+    copied = start;
+    prev = TK_END;
+    after_as = 0;
+    while (look.status == DB_OK && look.start < end) {
+        size_t lift;
+        lift = 0;
+        if (look.token == TK_NAME && !look.quoted && !after_as && srf_name(&look) &&
+            followed_by(&look, TK_LPAREN, NULL)) {
+            size_t open, close;
+            advance(&look);
+            open = look.start;
+            grouped_skip(&look);
+            if (look.status != DB_OK) return 0;
+            for (close = look.start; close > open && p->sql[close - 1] != ')'; close--) {}
+            text_add(outer, p->sql + copied, open + 1 - copied);
+            if (!grouped_arguments(p, open, close - 1, outer, inner, columns, inner_parameter)) return 0;
+            copied = close - 1;
+            prev = TK_RPAREN;
+            continue;
+        }
+        if (look.token == TK_PARAMETER) {
+            /* Where it is while it keeps its place. */
+            if (p->sql[look.start] == '?' && *inner_parameter) return 0;
+        } else if (look.token == TK_LPAREN) {
+            parser_t after;
+            after = look;
+            advance(&after);
+            if (starts_query(&after) || keyword(&after, "values")) {
+                lift = look.start;
+                grouped_skip(&look);
+            }
+        } else if (look.token == TK_NAME) {
+            int known;
+            /* A type, a typed literal's type, a field ((call).key). */
+            known = after_as || prev == TK_COLON || prev == TK_DOT || followed_by(&look, TK_STRING, NULL);
+            if (!known && !look.quoted && followed_by(&look, TK_LPAREN, NULL)) {
+                if (aggregate_word(&look)) {
+                    /* name (...) [FILTER (...)] [WITHIN GROUP (...)] */
+                    lift = look.start;
+                    advance(&look);
+                    grouped_skip(&look);
+                    if (keyword(&look, "filter") && followed_by(&look, TK_LPAREN, NULL)) {
+                        advance(&look);
+                        grouped_skip(&look);
+                    }
+                    if (keyword(&look, "within") && followed_by(&look, TK_END, "group")) {
+                        advance(&look);
+                        advance(&look);
+                        grouped_skip(&look);
+                    }
+                    if (keyword(&look, "over")) return 0;
+                } else known = 1;
+            }
+            if (!lift && !known && grouped_word(&look)) known = 1;
+            if (!lift && !known && prev == TK_RPAREN && keyword(&look, "over")) return 0;
+            if (!lift && !known) {
+                parser_t next;
+                next = look;
+                advance(&next);
+                if (next.start >= end && value_token(prev) && prev != TK_NAME) known = 1;   /* An alias. */
+                else {
+                    /* A column, perhaps qualified. */
+                    lift = look.start;
+                    advance(&look);
+                    while (look.status == DB_OK && look.token == TK_DOT && followed_by(&look, TK_NAME, NULL)) {
+                        advance(&look);
+                        advance(&look);
+                    }
+                    if (look.token == TK_DOT) return 0;
+                }
+            }
+            if (!lift) after_as = !look.quoted && keyword(&look, "as");
+        } else after_as = 0;
+        if (lift) {
+            char name[48];
+            size_t stop;
+            if (look.status != DB_OK) return 0;
+            stop = look.start < end ? look.start : end;
+            while (stop > lift && space((unsigned char)p->sql[stop - 1])) stop--;
+            /* An aggregate of a set-returning call is PostgreSQL's error. */
+            if (calls_srf(p, lift, stop)) return 0;
+            if (has_parameter(p, lift, stop)) *inner_parameter = 1;
+            text_add(outer, p->sql + copied, lift - copied);
+            if (*columns) text_put(inner, ", ");
+            text_add(inner, p->sql + lift, stop - lift);
+            sprintf(name, "\"dsadb grouped\".\"dsadb c%lu\"", (unsigned long)++*columns);
+            text_put(outer, name);
+            copied = stop;
+            prev = TK_RPAREN;
+            after_as = 0;
+            continue;
+        }
+        prev = look.token;
+        advance(&look);
+    }
+    if (look.status != DB_OK) return 0;
+    text_add(outer, p->sql + copied, end - copied);
+    return 1;
+}
+
+/* Its ORDER BY, when one follows for this query (tail): each item an
+ * output's position or name, or else the grouped query's column. 1 when
+ * written (or there is none), 0 when it cannot be. */
+static int grouped_order(parser_t *p, size_t at, int distinct, text_buffer_t *order, text_buffer_t *inner,
+                         size_t *columns, size_t *order_end)
+{
+    parser_t look;
+    look = *p;
+    look.position = at;
+    advance(&look);
+    *order_end = 0;
+    if (p->tail_stmt != p->stmt || !keyword(&look, "order") || !followed_by(&look, TK_END, "by")) return 1;
+    advance(&look);
+    advance(&look);
+    text_put(order, " ORDER BY ");
+    while (look.status == DB_OK) {
+        size_t start, end, depth;
+        int plain;
+        parser_t first;
+        start = look.start;
+        first = look;
+        depth = 0;
+        while (look.status == DB_OK && look.token != TK_END && look.token != TK_SEMI &&
+               (depth || (look.token != TK_COMMA && !grouped_list_end(&look, 1, 0) && !closes(&look) &&
+                                                  !(look.token == TK_NAME && !look.quoted &&
+                                                    (keyword(&look, "asc") || keyword(&look, "desc") ||
+                                                     keyword(&look, "nulls") || keyword(&look, "using") ||
+                                                     keyword(&look, "collate")))))) {
+            if (opens(&look)) depth++;
+            else if (closes(&look)) depth--;
+            else if (look.token == TK_PARAMETER) return 0;
+            advance(&look);
+        }
+        if (look.status != DB_OK) return 0;
+        end = look.start;
+        while (end > start && space((unsigned char)p->sql[end - 1])) end--;
+        /* A position, or a name the select list may give. */
+        advance(&first);
+        plain = first.start >= end;
+        if (plain) text_add(order, p->sql + start, end - start);
+        else {
+            char name[48];
+            if (distinct || calls_srf(p, start, end)) return 0;
+            if (*columns) text_put(inner, ", ");
+            text_add(inner, p->sql + start, end - start);
+            sprintf(name, "\"dsadb grouped\".\"dsadb c%lu\"", (unsigned long)++*columns);
+            text_put(order, name);
+        }
+        /* ASC, DESC, NULLS FIRST or LAST as written. */
+        start = look.start;
+        while (look.status == DB_OK && look.token == TK_NAME && !look.quoted &&
+               (keyword(&look, "asc") || keyword(&look, "desc") || keyword(&look, "nulls") ||
+                keyword(&look, "first") || keyword(&look, "last")))
+            advance(&look);
+        if (look.status != DB_OK) return 0;
+        if (look.start > start) {
+            text_put(order, " ");
+            text_add(order, p->sql + start, look.start - start);
+        }
+        if (look.token == TK_NAME && !look.quoted && (keyword(&look, "using") || keyword(&look, "collate")))
+            return 0;
+        if (look.token != TK_COMMA) break;
+        text_put(order, ", ");
+        advance(&look);
+    }
+    *order_end = look.start;
+    return look.status == DB_OK;
+}
+
+/* The grouped query (above) at p, after SELECT: 1 when read so, 0 when
+ * it is no such query or one of another form, which reads as usual. */
+static int grouped_srf_query(parser_t *p)
+{
+    parser_t look, q;
+    text_buffer_t outer, inner, order;
+    size_t starts[GROUPED_ITEMS], ends[GROUPED_ITEMS], count, list_end, body_end, order_end, i;
+    size_t columns, map[GROUPED_ITEMS];
+    int distinct, grouped, any, prev, calls[GROUPED_ITEMS], inner_parameter;
+    look = *p;
+    distinct = 0;
+    if (keyword(&look, "distinct")) {
+        if (followed_by(&look, TK_END, "on")) return 0;
+        distinct = 1;
+        advance(&look);
+    } else if (keyword(&look, "all")) advance(&look);
+    if (keyword(&look, "top")) return 0;
+    count = 0;
+    grouped = any = 0;
+    prev = TK_END;
+    /* The select list's items, each at its own depth up to a comma. */
+    while (look.status == DB_OK && !grouped_list_end(&look, 0, 0)) {
+        size_t depth;
+        int distinct_word;
+        if (count == GROUPED_ITEMS) return 0;
+        starts[count] = look.start;
+        calls[count] = 0;
+        if (look.token == TK_STAR) return 0;
+        depth = 0;
+        prev = TK_END;
+        distinct_word = 0;
+        while (look.status == DB_OK && look.token != TK_END && look.token != TK_SEMI &&
+               (depth || (look.token != TK_COMMA && !grouped_list_end(&look, 0, distinct_word)))) {
+            if (opens(&look)) {
+                parser_t after;
+                after = look;
+                advance(&after);
+                if (look.token == TK_LPAREN && (starts_query(&after) || keyword(&after, "values"))) {
+                    grouped_skip(&look);
+                    prev = TK_RPAREN;
+                    continue;
+                }
+                depth++;
+            } else if (closes(&look)) {
+                if (!depth) break;
+                depth--;
+            } else if (look.token == TK_STAR && prev == TK_DOT) return 0;
+            else if (srf_name(&look) && followed_by(&look, TK_LPAREN, NULL)) {
+                any = 1;
+                calls[count] = look.start == starts[count] && !calls[count] ? 1 : 2;
+            } else if (aggregate_word(&look) || (prev == TK_RPAREN && keyword(&look, "over"))) grouped = 1;
+            distinct_word = look.token == TK_NAME && !look.quoted && keyword(&look, "distinct");
+            prev = look.token;
+            advance(&look);
+        }
+        if (look.status != DB_OK || (closes(&look) && !depth)) return 0;
+        ends[count++] = look.start;
+        if (look.token != TK_COMMA) break;
+        advance(&look);
+    }
+    if (look.status != DB_OK || !any || !count) return 0;
+    list_end = look.start;
+    /* The rest of the query: its FROM, WHERE, GROUP BY, HAVING, WINDOW
+     * and QUALIFY, at its own depth. */
+    while (look.status == DB_OK && !grouped_list_end(&look, 1, 0)) {
+        if (opens(&look)) {
+            grouped_skip(&look);
+            continue;
+        }
+        if (closes(&look)) break;
+        if (look.token == TK_NAME && !look.quoted) {
+            if (keyword(&look, "group") || keyword(&look, "having") || keyword(&look, "window") ||
+                keyword(&look, "qualify"))
+                grouped = 1;
+            else if (keyword(&look, "connect") || (keyword(&look, "start") && followed_by(&look, TK_END, "with")) ||
+                     keyword(&look, "into"))
+                return 0;
+        }
+        advance(&look);
+    }
+    if (look.status != DB_OK || !grouped) return 0;
+    body_end = look.start;
+    while (body_end > list_end && space((unsigned char)p->sql[body_end - 1])) body_end--;
+    order_end = 0;
+    memset(&outer, 0, sizeof(outer));
+    memset(&inner, 0, sizeof(inner));
+    memset(&order, 0, sizeof(order));
+    outer.db = inner.db = order.db = p->stmt->db;
+    columns = 0;
+    inner_parameter = 0;
+    if (distinct) text_put(&outer, "DISTINCT ");
+    for (i = 0; i < count; i++) {
+        size_t end;
+        int bare;
+        end = ends[i];
+        while (end > starts[i] && space((unsigned char)p->sql[end - 1])) end--;
+        if (i) text_put(&outer, ", ");
+        map[i] = 0;
+        /* A parameter alone stays in the outer list, which a derived
+         * table's column of no type cannot hold, while the parameters
+         * before it do too, so that each keeps its place. */
+        bare = bare_parameter(p, starts[i], end);
+        if (bare && p->sql[starts[i]] == '?' && inner_parameter) break;
+        if (!bare && !calls[i] && has_parameter(p, starts[i], end)) inner_parameter = 1;
+        if (bare) text_add(&outer, p->sql + starts[i], end - starts[i]);
+        else if (calls[i]) {
+            if (!grouped_item(p, starts[i], end, &outer, &inner, &columns, &inner_parameter)) break;
+        } else {
+            char name[48];
+            if (columns) text_put(&inner, ", ");
+            text_add(&inner, p->sql + starts[i], end - starts[i]);
+            map[i] = ++columns;
+            sprintf(name, "\"dsadb grouped\".\"dsadb c%lu\"", (unsigned long)columns);
+            text_put(&outer, name);
+        }
+    }
+    if (i == count && !grouped_order(p, look.start, distinct, &order, &inner, &columns, &order_end)) i = 0;
+    if (i < count || outer.failed || inner.failed || order.failed) {
+        int failed;
+        failed = outer.failed || inner.failed || order.failed;
+        db_free(p->stmt->db, outer.data);
+        db_free(p->stmt->db, inner.data);
+        db_free(p->stmt->db, order.data);
+        if (failed) p->status = db_alloc_error(p->stmt->db);
+        return failed;
+    }
+    if (!columns) {
+        text_put(&inner, "NULL");
+        columns = 1;
+    }
+    text_put(&outer, " FROM (SELECT ");
+    text_add(&outer, inner.data, inner.size);
+    db_free(p->stmt->db, inner.data);
+    text_put(&outer, " ");
+    text_add(&outer, p->sql + list_end, body_end - list_end);
+    text_put(&outer, ") AS \"dsadb grouped\"(");
+    for (i = 0; i < columns; i++) {
+        char name[32];
+        sprintf(name, "%s\"dsadb c%lu\"", i ? ", " : "", (unsigned long)i + 1);
+        text_put(&outer, name);
+    }
+    text_put(&outer, ")");
+    if (order.size) text_add(&outer, order.data, order.size);
+    db_free(p->stmt->db, order.data);
+    if (outer.failed) {
+        db_free(p->stmt->db, outer.data);
+        p->status = db_alloc_error(p->stmt->db);
+        return 1;
+    }
+    q = *p;
+    q.sql = db_arena_copy(p->stmt, outer.data, outer.size);
+    db_free(p->stmt->db, outer.data);
+    if (!q.sql) {
+        p->status = db_alloc_error(p->stmt->db);
+        return 1;
+    }
+    q.size = strlen(q.sql);
+    q.position = 0;
+    advance(&q);
+    select_rows(&q);
+    if (q.status == DB_OK && p->stmt->left_derived && p->stmt->left_derived->query &&
+        ds_vec_size(&p->stmt->projections) == count) {
+        /* The items keep their names, which the grouped query gave them. */
+        db_stmt_t *g;
+        g = p->stmt->left_derived->query;
+        for (i = 0; i < count; i++) {
+            db_projection_t *item;
+            const db_projection_t *from;
+            if (!map[i] || map[i] > ds_vec_size(&g->projections)) continue;
+            item = (db_projection_t *)ds_vec_at(&p->stmt->projections, i);
+            from = (const db_projection_t *)ds_vec_at(&g->projections, map[i] - 1);
+            item->name = from->name;
+            item->named = from->named;
+        }
+    }
+    if (q.status == DB_OK && order_end) {
+        take_keyword(&q, "order");
+        order_clause(&q);
+    }
+    if (q.status == DB_OK && q.token != TK_END) parse_fail(&q, DB_SYNTAX, "invalid set-returning function");
+    p->status = q.status;
+    p->queries = q.queries;
+    if (p->status != DB_OK) return 1;
+    if (order_end) body_end = order_end;
+    while (p->status == DB_OK && p->token != TK_END && p->start < body_end) advance(p);
+    return 1;
+}
+
 static void select_rows(parser_t *p)
 {
     hierarchy_t *saved;
     distinct_on_t *on;
     srf_list_t srf, *outer_srf;
+    if (grouped_srf_query(p)) return;
     on = NULL;
     memset(&srf, 0, sizeof(srf));
     saved = p->hier;

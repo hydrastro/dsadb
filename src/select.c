@@ -1,4 +1,6 @@
 #include "internal.h"
+
+#include <limits.h>
 #include "jsonb.h"
 #include <stdio.h>
 #include <dsa/algorithms/hash.h>
@@ -558,9 +560,10 @@ static db_status_t left_scan(db_stmt_t *s, const db_value_t **row)
             }
             return DB_ROW;
         }
-        g->cell[0].type=g->type;
+        g->cell[0].type = g->type == DB_DATE ? DB_DATE : DB_INTEGER;
         if (g->type==DB_DATE) g->cell[0].u.temporal.day=g->current;
         else g->cell[0].u.basic.integer=g->current;
+        if (g->type == DB_BIGINT) db_widen(&g->cell[0], DB_BIGINT);
         if (g->ordinal_name) {
             size_t k;
             unsigned char *digits;
@@ -571,7 +574,9 @@ static db_status_t left_scan(db_stmt_t *s, const db_value_t **row)
             }
         }
         *row=g->cell;
-        if ((g->step>0 && g->current>DB_INTEGER_MAX-g->step) ||
+        if (g->type == DB_BIGINT ? (g->step > 0 && g->current > LONG_MAX - g->step) ||
+                                   (g->step < 0 && g->current < LONG_MIN - g->step) :
+            (g->step>0 && g->current>DB_INTEGER_MAX-g->step) ||
             (g->step<0 && g->current<DB_INTEGER_MIN-g->step)) g->done=1;
         else {
             g->current+=g->step;

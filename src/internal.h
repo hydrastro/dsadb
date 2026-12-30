@@ -2895,6 +2895,7 @@ typedef struct db_series {
 /* The series' next value, value + interval, as the series' type: a DATE
  * series' steps must be whole days. 0 past the datetime range. */
 db_status_t db_series_step(db_stmt_t *s, db_series_t *g, db_value_t *next);
+void db_series_settle(db_stmt_t *s);
 
 typedef enum db_set_op {
     SET_INPUT, SET_UNION, SET_INTERSECT, SET_EXCEPT

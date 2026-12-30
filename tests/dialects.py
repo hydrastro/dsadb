@@ -214,8 +214,10 @@ def rules():
     same(db, "SELECT ?, GENERATE_SERIES(1, 2) FROM t WHERE id = ?", [(5, 1), (5, 2)], (5, 1))
     same(db, "SELECT UNNEST(ARRAY[1]) + 1", [(2,)])
     same(db, "SELECT UNNEST(ARRAY[1]), UNNEST(ARRAY[2, 3])", [(1, 2), (None, 3)])
-    fails(db, "SELECT a, GENERATE_SERIES(1, a) FROM t GROUP BY a", "0A000")
-    fails(db, "SELECT COUNT(*), UNNEST(ARRAY[1]) FROM t", "0A000")
+    # Grouped ones expand after grouping, as PostgreSQL's do.
+    same(db, "SELECT COUNT(*), SUM(g) FROM (SELECT a, GENERATE_SERIES(1, a) AS g FROM t GROUP BY a) AS z",
+         [(30, 265)])
+    same(db, "SELECT COUNT(*), UNNEST(ARRAY[1]) FROM t", [(2, 1)])
     fails(db, "SELECT GENERATE_SERIES(1, ?) FROM (SELECT * FROM t WHERE id = ?) AS z", "0A000", (2, 1))
     # GENERATE_SERIES after other FROM items reads them (PostgreSQL's implicit LATERAL).
     db.execute("CREATE TABLE gs (id INTEGER PRIMARY KEY, n INTEGER)")

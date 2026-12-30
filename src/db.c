@@ -5504,6 +5504,12 @@ static void retype_correlated(db_derived_t *d)
     int type;
     q = d->query;
     if (!recheck_programs(q)) return;
+    if (q->series && q->series->type == DB_UNKNOWN) {
+        /* A series of the rows before it: their bounds' types settle its
+         * (an INTEGER series when they stay unknown, as parameters do). */
+        db_series_settle(q);
+        if (!recheck_programs(q)) return;
+    }
     retype_nested(q);
     if (!recheck_programs(q)) return;
     /* A VALUES query's columns unify its rows' types, outer ones now known. */
@@ -5588,7 +5594,8 @@ void db_correlate_types(db_derived_t *d, const db_value_t *types)
         d->query->binding_types_valid = 0;
         changed = 1;
     }
-    if (changed && !d->query->compound) retype_correlated(d);
+    if ((changed || (d->query->series && d->query->series->type == DB_UNKNOWN)) && !d->query->compound)
+        retype_correlated(d);
     else if (changed) retype_compound(d);
 }
 
@@ -12212,6 +12219,12 @@ static db_status_t start_temporal_series(db_stmt_t *s, db_series_t *g)
         g->direction = 0;
         return DB_OK;
     }
+    if (v[2].type == DB_TEXT) {
+        /* A literal step ('1 day'): an interval, as PostgreSQL reads it. */
+        rc = db_pgi_parse(s->db, v[2].u.basic.text.data, v[2].u.basic.text.size, 0, 6, 0, &next);
+        if (rc != DB_OK) return rc;
+        v[2] = next;
+    }
     if (!db_is_any_interval(v[2].type))
         return db_fail(s->db, DB_TYPE, 0, "a series of datetimes steps by an interval");
     g->value = v[0];
@@ -12250,7 +12263,12 @@ static db_status_t start_series(db_stmt_t *s)
         rc=db_eval(s,g->program[i],NULL,&v);
         if (rc!=DB_OK) return rc;
         if (v.type==DB_NULL) empty=1;
-        else if (v.type!=(i==2 ? DB_INTEGER : g->type))
+        else if (g->type != DB_DATE && (v.type == DB_INTEGER || v.type == DB_BIGINT)) {
+            /* INTEGER or BIGINT bounds and steps, within the series' type. */
+            if (!db_value_long(&v, &args[i]) ||
+                (g->type == DB_INTEGER && (args[i] < DB_INTEGER_MIN || args[i] > DB_INTEGER_MAX)))
+                return db_fail_state(s->db, "22003", DB_RANGE, 0, "integer out of range");
+        } else if (v.type!=(i==2 ? DB_INTEGER : g->type))
             return db_fail(s->db,DB_TYPE,0,"invalid series argument type");
         else args[i]=v.type==DB_DATE ? v.u.temporal.day : v.u.basic.integer;
     }

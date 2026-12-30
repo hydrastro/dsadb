@@ -8096,6 +8096,45 @@ static db_status_t compile_merge(db_stmt_t *s)
     s->table_version = s->table->version;
     return status;
 }
+/* Whether a program reads an enclosing query's row. */
+static int reads_outer(db_program_t *program)
+{
+    const db_instruction_t *code;
+    size_t i;
+    code = (const db_instruction_t *)ds_vec_data(&program->code);
+    for (i = 0; i < ds_vec_size(&program->code); i++)
+        if (code[i].op == OP_OUTER) return 1;
+    return 0;
+}
+
+/* GENERATE_SERIES's type from its bounds': an INTEGER series, or one of
+ * DATEs or TIMESTAMPs (with a time zone when either end has one). */
+void db_series_settle(db_stmt_t *s)
+{
+    int type;
+    size_t i;
+    if (s->series->type == DB_UNKNOWN) s->series->type = DB_INTEGER;
+    type = s->series->program[0]->type;
+    if (s->series->type != DB_INTEGER || (type != DB_DATE && type != DB_TIMESTAMP && type != DB_TIMESTAMP_TZ)) {
+        /* A BIGINT bound or step makes a BIGINT series, as in PostgreSQL. */
+        for (i = 0; s->series->type == DB_INTEGER && i < 3 && s->series->program[i]; i++)
+            if (s->series->program[i]->type == DB_BIGINT) s->series->type = DB_BIGINT;
+        ((db_column_t *)ds_vec_at(&s->table->columns, 0))->type = s->series->type;
+        return;
+    }
+    if (s->series->program[1] && db_zone_mixed(type, s->series->program[1]->type)) type = DB_TIMESTAMP_TZ;
+    if (type == DB_DATE && s->series->program[2] && db_is_any_interval(s->series->program[2]->type)) {
+        /* Dates by an interval: PostgreSQL's timestamptz series under
+         * interval_model postgresql (prepared again when it changes). */
+        s->resolves = 1;
+        s->resolution_serial = s->db->resolution_serial;
+        if (s->db->settings[DB_SETTING_INTERVAL_MODEL]) type = DB_TIMESTAMP_TZ;
+    }
+    s->series->type = (db_type_t)type;
+    ((db_column_t *)ds_vec_at(&s->table->columns, 0))->type = s->series->type;
+    s->series->temporal = 1;
+}
+
 
 db_status_t db_compile(db_stmt_t *s)
 {
@@ -8252,26 +8291,14 @@ db_status_t db_compile(db_stmt_t *s)
                     return db_fail(s->db,DB_TYPE,code[j].offset,"series bounds must be independent of input rows");
             s->series->program[i]=program;
         }
-        if (s->series->type == DB_INTEGER &&
-            (s->series->program[0]->type == DB_DATE || s->series->program[0]->type == DB_TIMESTAMP ||
-             s->series->program[0]->type == DB_TIMESTAMP_TZ)) {
-            int type;
-            /* A TIMESTAMP WITH TIME ZONE at either end makes the series one. */
-            type = s->series->program[0]->type;
-            if (s->series->program[1] && db_zone_mixed(type, s->series->program[1]->type))
-                type = DB_TIMESTAMP_TZ;
-            if (type == DB_DATE && s->series->program[2] && db_is_any_interval(s->series->program[2]->type)) {
-                /* Dates by an interval: PostgreSQL's timestamptz series
-                 * under interval_model postgresql (prepared again when it
-                 * changes). */
-                s->resolves = 1;
-                s->resolution_serial = s->db->resolution_serial;
-                if (s->db->settings[DB_SETTING_INTERVAL_MODEL]) type = DB_TIMESTAMP_TZ;
-            }
-            s->series->type = (db_type_t)type;
-            ((db_column_t *)ds_vec_at(&s->table->columns, 0))->type = s->series->type;
-            s->series->temporal = 1;
-        }
+        for (i = 0; i < 3 && s->series->program[i]; i++)
+            if (s->series->program[i]->type == DB_UNKNOWN && reads_outer(s->series->program[i])) break;
+        if (s->series->type == DB_INTEGER && i < 3 && s->series->program[i]) {
+            /* Bounds of the rows before it (LATERAL): typed when those
+             * are, which settles the series (db_series_settle). */
+            s->series->type = DB_UNKNOWN;
+            ((db_column_t *)ds_vec_at(&s->table->columns, 0))->type = DB_UNKNOWN;
+        } else db_series_settle(s);
     }
     status = s->left_refs ? bind_left_refs(s) : DB_OK;
     if (status == DB_OK) status = bind_joins(s);

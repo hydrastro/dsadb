@@ -3346,6 +3346,73 @@ def zone_fields(dsadb):
     db.close()
 
 
+def grouped_set_calls(dsadb):
+    """Set-returning calls in the select list of a grouped or windowed
+    query expand after grouping and windows, as PostgreSQL's do: each
+    group's rows for its own, an aggregate's array unnested, a series
+    between a group's bounds, calls inside larger items, parameters before
+    and inside them, ORDER BY of an aggregate; and generate_series of a
+    FROM item's columns (dates, timestamps, a text step, a BIGINT bound)."""
+    db = dsadb.connect()
+    for sql in ("SET default_null_order = nulls_last_on_asc_first_on_desc", "SET interval_model = postgresql",
+                "SET timestamptz_model = postgresql", "SET at_time_zone = postgresql"):
+        run(db, sql)
+    case(db, "SET TIME ZONE 'UTC'", [])
+    case(db, "CREATE TEMPORARY TABLE gt (a INTEGER, v INTEGER, d DATE)", [])
+    case(db, "INSERT INTO gt VALUES (1, 10, DATE '2020-01-01'), (2, 20, DATE '2020-01-03'), "
+             "(2, 30, DATE '2020-01-02'), (3, NULL, DATE '2020-01-05')", [])
+    days = [("2020-01-0%d" % i,) for i in range(1, 6)]
+    for sql, want, params in (
+            ("SELECT a, generate_series(1, a) FROM gt GROUP BY a ORDER BY a, 2",
+             [(1, 1), (2, 1), (2, 2), (3, 1), (3, 2), (3, 3)], None),
+            ("SELECT a, generate_series(1, a) AS g FROM gt GROUP BY a ORDER BY a, g DESC",
+             [(1, 1), (2, 2), (2, 1), (3, 3), (3, 2), (3, 1)], None),
+            ("SELECT count(*), unnest(ARRAY[1, 2]) FROM gt", [(4, 1), (4, 2)], None),
+            ("SELECT unnest(array_agg(v ORDER BY v)) FROM gt", [(10,), (20,), (30,), (None,)], None),
+            ("SELECT CAST(CAST(generate_series(min(d), max(d), INTERVAL '1 day') AS DATE) AS TEXT) FROM gt",
+             days, None),
+            ("SELECT CAST(CAST(generate_series(min(d), max(d), '1 day') AS DATE) AS TEXT) AS day FROM gt",
+             days, None),
+            ("SELECT a, count(*) AS n, unnest(array_agg(v)) AS x FROM gt GROUP BY a HAVING count(*) > 1 "
+             "ORDER BY 1, 3", [(2, 2, 20), (2, 2, 30)], None),
+            ("SELECT a, unnest(array_agg(v)), unnest(ARRAY['p', 'q', 'r']) FROM gt GROUP BY a ORDER BY 1, 2, 3",
+             [(1, 10, "p"), (1, None, "q"), (1, None, "r"), (2, 20, "p"), (2, 30, "q"), (2, None, "r"),
+              (3, None, "p"), (3, None, "q"), (3, None, "r")], None),
+            ("SELECT DISTINCT unnest(ARRAY[a, a]) FROM gt GROUP BY a ORDER BY 1", [(1,), (2,), (3,)], None),
+            ("SELECT (jsonb_each(jsonb_object_agg(a, v))).key FROM (SELECT a, max(v) AS v FROM gt GROUP BY a) "
+             "AS s ORDER BY 1", [("1",), ("2",), ("3",)], None),
+            ("SELECT row_number() OVER (ORDER BY a) AS rn, generate_series(1, 2) AS g "
+             "FROM (SELECT DISTINCT a FROM gt) AS s ORDER BY 1, 2",
+             [(1, 1), (1, 2), (2, 1), (2, 2), (3, 1), (3, 2)], None),
+            ("SELECT a, generate_series(1, a) FROM gt GROUP BY a ORDER BY count(*) DESC, 1, 2",
+             [(2, 1), (2, 2), (1, 1), (3, 1), (3, 2), (3, 3)], None),
+            ("SELECT sum(v), unnest(ARRAY[1, 2]) + 1 FROM gt", [(60, 2), (60, 3)], None),
+            ("SELECT a, generate_series(1, a) + a FROM gt GROUP BY a ORDER BY 1, 2",
+             [(1, 2), (2, 3), (2, 4), (3, 4), (3, 5), (3, 6)], None),
+            ("SELECT a, generate_series(1, 2) FROM gt GROUP BY a ORDER BY 1, 2 LIMIT 3",
+             [(1, 1), (1, 2), (2, 1)], None),
+            ("SELECT a, generate_series(a, 3) FROM gt GROUP BY a UNION ALL SELECT 9, 9 ORDER BY 1, 2",
+             [(1, 1), (1, 2), (1, 3), (2, 2), (2, 3), (3, 3), (9, 9)], None),
+            ("SELECT count(*) AS n, generate_series(1, count(*)) AS k FROM gt",
+             [(4, 1), (4, 2), (4, 3), (4, 4)], None),
+            ("SELECT CAST(pg_typeof(generate_series(1, count(*))) AS TEXT) FROM gt LIMIT 1", [("bigint",)], None),
+            ("SELECT a, generate_series(1, a) FROM gt WHERE v > ? GROUP BY a HAVING count(*) >= ? ORDER BY 1, 2",
+             [(2, 1), (2, 2)], (5, 2)),
+            ("SELECT ?, a, generate_series(1, a) FROM gt GROUP BY a ORDER BY 2, 3",
+             [(7, 1, 1), (7, 2, 1), (7, 2, 2), (7, 3, 1), (7, 3, 2), (7, 3, 3)], (7,)),
+            ("SELECT a, generate_series(?, a) FROM gt GROUP BY a ORDER BY 1, 2", [(2, 2), (3, 2), (3, 3)], (2,)),
+            ("SELECT CAST(g AS TEXT) FROM gt, generate_series(gt.d, gt.d + 1, INTERVAL '1 day') AS g "
+             "WHERE gt.a = 1 ORDER BY 1", [("2020-01-01 00:00:00+00",), ("2020-01-02 00:00:00+00",)], None),
+            ("SELECT g FROM gt, generate_series(gt.a, gt.a + 1) AS g WHERE gt.a = 3 ORDER BY 1", [(3,), (4,)], None),
+            ("SELECT CAST(g AS TEXT) FROM gt, generate_series(CAST(gt.d AS TIMESTAMP), "
+             "CAST(gt.d AS TIMESTAMP) + INTERVAL '2 hours', '1 hour') AS g WHERE gt.a = 1 ORDER BY 1",
+             [("2020-01-01 00:00:00",), ("2020-01-01 01:00:00",), ("2020-01-01 02:00:00",)], None)):
+        case(db, sql, want, params)
+    case(db, "SELECT sum(unnest(ARRAY[1, 2])) FROM gt",
+         "aggregate function calls cannot contain set-returning function calls")
+    db.close()
+
+
 def json_records(dsadb):
     """jsonb_to_record and jsonb_to_recordset with a column definition
     list: members cast to the columns' types, JSON columns as they are,
@@ -5316,6 +5383,7 @@ def main():
         numeric_math(dsadb)
         numeric_results(dsadb)
         zone_fields(dsadb)
+        grouped_set_calls(dsadb)
         json_records(dsadb)
         json_populate(dsadb)
         group_keys(dsadb)

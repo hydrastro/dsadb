@@ -693,6 +693,8 @@ REPLACE` serves the statements that start after it.
 SELECT id, UNNEST(tags) AS tag FROM posts;
 SELECT GENERATE_SERIES(1, 10);
 SELECT day, GENERATE_SERIES(1, quantity) AS unit FROM orders WHERE day = ?;
+SELECT GENERATE_SERIES(MIN(day), MAX(day), '1 day') AS d FROM orders;   -- each day
+SELECT customer, UNNEST(ARRAY_AGG(item)) FROM orders GROUP BY customer;
 ```
 
 UNNEST, GENERATE_SERIES, STRING_TO_TABLE, REGEXP_SPLIT_TO_TABLE,
@@ -706,8 +708,27 @@ gives three rows). A call may sit inside a larger item (`unnest(a) * 2`,
 json spellings) give a record of key and value, read whole (`(k,1)`), by
 field (`(jsonb_each(j)).key`) or as `(jsonb_each(j)).*`. The calls are read
 after the select list, so its later items take no parameters when a call
-does (0A000), nor do the FROM items then. Outside grouped and windowed
-queries; an aggregate of a call fails as in PostgreSQL.
+does (0A000), nor do the FROM items then; an aggregate of a call fails as
+in PostgreSQL.
+
+In a grouped or windowed query (GROUP BY, HAVING, an aggregate or a
+window function in the select list) the calls expand after grouping and
+windows, as PostgreSQL's do: `SELECT a, generate_series(1, a) FROM t
+GROUP BY a` gives each group's rows, `unnest(array_agg(v))` an
+aggregate's elements. The query is read as the grouped query of the other
+items and the calls' arguments (an item's columns, aggregates,
+parameters and subqueries, its literals left in place) and a select list
+over its rows that makes the calls; ORDER BY may name an output, give
+its position, or be an expression of the grouped query
+(`ORDER BY count(*) DESC`). Parameters keep their places. Not taken
+there, failing as before: DISTINCT ON, TOP, `*`, a window function in a
+call's item, and a call inside another's arguments.
+
+`generate_series` reads the FROM items before it (`FROM t,
+generate_series(t.starts, t.ends, '1 day')`): its type is that of its
+bounds once theirs are known, dates and timestamps too, a BIGINT bound
+or step making a BIGINT series and a text step an interval, as in
+PostgreSQL.
 
 STRING_TO_TABLE, REGEXP_SPLIT_TO_TABLE, REGEXP_MATCHES and
 GENERATE_SUBSCRIPTS(array, dimension [, reverse]) are FROM items too,
